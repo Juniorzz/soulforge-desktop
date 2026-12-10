@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.81.0
+// @version      3.81.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.81.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.81.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -4722,7 +4722,11 @@
   })();
   async function heroUses(say) {
     const live = liveSave();
-    const sig = advSig(live).split('|').slice(0, 2).join('|');
+    // keyed to what this step really uses: every hero is simulated at least CFG.futureLevels above the party's median
+    // level, so a level-up below that changes nothing here (it used to redo the whole step on every level-up)
+    const lv0 = live.heroes.map((h) => h.baseLevel).sort((a, b) => a - b), L2s = lv0[Math.floor((lv0.length - 1) / 2)] + CFG.futureLevels;
+    const hs = (h) => [h.uid, h.rarity, Math.max(h.baseLevel, L2s), (h.traits || []).map((x) => x.id || x).join('+')].join('.');
+    const sig = [L2s, live.lastHuntMap || live.mapId, live.heroes.map(hs).join(','), (live.roster || []).map(hs).join(',')].join('|');
     if (USES && USES.sig === sig) return USES;
     const order = Object.keys(GAME.MAPS).filter((m) => GAME.MAPS[m].spawns && GAME.MAPS[m].spawns.length && !GAME.MAPS[m].town && !GAME.MAPS[m].dungeon);
     const open = huntMaps(live), front = open[open.length - 1], i = Math.max(0, order.indexOf(front));
