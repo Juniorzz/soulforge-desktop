@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.80.0
+// @version      3.80.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.80.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.80.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -93,6 +93,8 @@
     fragBuyShare: 0.5,      // Black Market: a party hero's missing class fragment is bought (gold only) for up to half the spare gold
     bmBuyShare: 0.1,        // Black Market: buys a gold upgrade on its own when it costs at most 10% of your gold
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
+    bmBuyMinGain: 0.05,     // …and buys on its own only WEAPONS, at most bmBuyShare of your gold (with their forge), for 5%+ more power
+    bmBuySlots: ['weapon'], // (damage is what clears higher stages faster); everything else is only reported
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
@@ -112,7 +114,7 @@
     forgeSafeFrom: 11,      // from here up it would use the protected refine (spends Dust); above the cap below = never uses Dust
     forgeMaxRefineSafe: 10, // protected refine cap
     forgeDustReserve: 0,    // Dust the forge never spends (the reforge uses whatever is left)
-    forgeMaxStars: 5,       // ★ cap for armor and accessories (★5 grants an effect pick); weapons: forgeMaxStarsWeapon
+    forgeMaxStars: 10,      // ★ cap for every piece (the game's): the planner spends where the party gains most per gold, weapons first
     forgeMaxStarsWeapon: 10, // the game's cap. Up to ★3 it never fails; from there the protected ascension is used
     ascendSafeFrom: 3,      // (on a failure it keeps the copy and the stones; only the gold and Tempering Dust are spent)
     weaponFirst: 1.5,       // weapon upgrades count 1.5× when choosing what to spend on: damage clears stages faster
@@ -3481,7 +3483,7 @@
         const o = x.o, gold = liveSave().gold || 0;
         if (o.currency !== 'gold' || !o.marketId || o.mine) continue; // Souls are never spent
         const need = o.price + (x.forge ? x.forge.gold || 0 : 0);
-        if (need > gold * CFG.bmBuyShare || x.gain < CFG.bmMinGain) continue;
+        if (!CFG.bmBuySlots.includes(x.slot) || need > gold * CFG.bmBuyShare || x.gain < CFG.bmBuyMinGain) continue; // weapons only, cheap, a real gain
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: 'gold', marketId: o.marketId } });
         await sleep(800);
         const msg = r && r.error ? `Market: couldn't buy ${itemName(o.item).replace(/<[^>]+>/g, '')} (${gameMsg(r.error)})`
@@ -5440,6 +5442,7 @@
       const s3 = liveSave();
       const msg = `Potions restocked: ${bought.join(', ') || 'nothing bought'} (now ${s3.potions} health, ${s3.manaPotions} mana)`;
       forgeLogAdd(msg); doing(msg);
+      if (lsGet('sfOtim.bmAuto', true)) { try { await bmPeek(); } catch (_) { /* carry on */ } } // already at the Camp: a look at the market costs nothing
     } catch (e) { forgeLogAdd('Potion restock skipped: ' + gameMsg(e.message)); }
     finally {
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* townWatch brings it back */ } CAMP_BY_US = false; }

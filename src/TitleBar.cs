@@ -91,7 +91,18 @@ namespace SoulForgeDesktop
             tabRefreshLater = new System.Windows.Forms.Timer { Interval = 1500 };
             tabRefreshLater.Tick += delegate { tabRefreshLater.Stop(); RefreshTabs(); };
             Activated += delegate { RefreshTabs(); if (Visible) Program.SetActiveTab(Program.Profile); };
-            Shown += delegate
+            // started in the tray (an update restart, Start with Windows): the window is never shown, so the tabs
+            // of the last session come back from here, hidden
+            if (launchedHidden && tabFrom == null) { var once = new System.Windows.Forms.Timer { Interval = 3000 }; once.Tick += delegate { once.Stop(); OnFirstShow(tabFrom); }; once.Start(); }
+            Shown += delegate { OnFirstShow(tabFrom); };
+            RefreshTabs();
+        }
+
+        bool firstShowDone;
+        void OnFirstShow(string tabFrom)
+        {
+            if (firstShowDone) return;
+            firstShowDone = true;
             {
                 Program.TouchTabs(); // the other windows add this tab
                 Program.RememberTab(Program.Profile, true);
@@ -107,13 +118,12 @@ namespace SoulForgeDesktop
                         var open = Program.OpenTabs();
                         bool other = act != null && act != Program.Profile && open.Contains(act);
                         foreach (var q in open) if (q != Program.Profile && q != act && !Program.IsRunning(q)) Program.Launch(q, true);
-                        if (other && !Program.IsRunning(act)) { if (launchedHidden) Program.Launch(act, true); else { WriteTabPos(); Program.Launch(act, false, Program.Profile, false); } } // started in the tray: every tab stays hidden
+                        if (other && !Program.IsRunning(act)) { WriteTabPos(); Program.Launch(act, false, Program.Profile, false, Program.StartMin); } // the tab you were on takes the front (minimized if this start was)
                     }
                 }
                 if (tabFrom != null) Program.Signal(Program.TabAwayEventFor(tabFrom)); // took its place: it hides
                 if (renameOnShow) { renameOnShow = false; BeginInvoke((Action)delegate { BeginRename(Program.Profile); }); }
-            };
-            RefreshTabs();
+            }
         }
 
         void CaptionHandleCreated()

@@ -181,10 +181,12 @@ namespace SoulForgeDesktop
         }
         public static void Launch(string p, bool tray) { Launch(p, tray, null, false); }
         /// <summary>tabFrom: the account whose tab opened this one (the new window takes its place and size).</summary>
-        public static void Launch(string p, bool tray, string tabFrom, bool isNew)
+        public static bool StartMin; // --min: open minimized on the taskbar
+        public static void Launch(string p, bool tray, string tabFrom, bool isNew) { Launch(p, tray, tabFrom, isNew, false); }
+        public static void Launch(string p, bool tray, string tabFrom, bool isNew, bool min)
         {
             string a = (p.Length == 0 ? "" : "--profile \"" + p + "\"") + (tray ? " --tray" : "") +
-                       (tabFrom != null ? " --tabfrom \"" + ArgName(tabFrom) + "\"" : "") + (isNew ? " --new" : "");
+                       (tabFrom != null ? " --tabfrom \"" + ArgName(tabFrom) + "\"" : "") + (isNew ? " --new" : "") + (min ? " --min" : "");
             try { Process.Start(Application.ExecutablePath, a.Trim()); } catch { }
         }
 
@@ -233,7 +235,8 @@ namespace SoulForgeDesktop
                 try { SetCurrentProcessExplicitAppUserModelID("SoulForge.Desktop"); } catch { }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                bool startHidden = Array.IndexOf(args, "--tray") >= 0;
+                bool startHidden = Array.IndexOf(args, "--tray") >= 0; // a background tab: runs hidden behind the front one
+                StartMin = Array.IndexOf(args, "--min") >= 0;
                 int ti = Array.IndexOf(args, "--tabfrom");
                 string tabFrom = ti >= 0 && ti + 1 < args.Length ? args[ti + 1].Trim() : null;
                 if (tabFrom != null && tabFrom.Equals("Main", StringComparison.OrdinalIgnoreCase)) tabFrom = "";
@@ -459,6 +462,7 @@ namespace SoulForgeDesktop
         public MainForm(bool startHidden, string tabFrom, bool isNew)
         {
             this.startHidden = startHidden; launchedHidden = startHidden;
+            if (Program.StartMin) WindowState = FormWindowState.Minimized; // an update restart or Start with Windows: on the taskbar, minimized
             this.tabFrom = tabFrom; this.renameOnShow = isNew;
             Text = AppTitle;
             BackColor = Color.FromArgb(18, 16, 24); // matches the game's dark background: no white flash on load
@@ -997,6 +1001,7 @@ namespace SoulForgeDesktop
 
         // ---------------------------------------------------------------------------------- window / tray
         void ToggleWindow() { if (Visible && WindowState != FormWindowState.Minimized) HideToTray(); else ShowWindow(); }
+        // "HideToTray" now minimizes: the window always keeps its taskbar button, so you can see the app is open
 
         void ShowWindow()
         {
@@ -1012,14 +1017,8 @@ namespace SoulForgeDesktop
         void HideToTray()
         {
             SaveBounds();
-            Hide();
+            WindowState = FormWindowState.Minimized; // stays on the taskbar (the game keeps running; drawing pauses)
             ApplyMemoryTarget();
-            if (!cfg.Bool("toldTray", false))
-            {
-                cfg.Set("toldTray", true);
-                tray.ShowBalloonTip(8000, "Still running in the tray",
-                    "SoulForge and the optimizer keep going here. Click the icon to show it, right-click → Quit to stop.", ToolTipIcon.Info);
-            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1094,7 +1093,7 @@ namespace SoulForgeDesktop
             {
                 using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
                 {
-                    string args = (Program.Profile.Length == 0 ? "" : " --profile \"" + Program.Profile + "\"") + " --tray";
+                    string args = (Program.Profile.Length == 0 ? "" : " --profile \"" + Program.Profile + "\"") + " --min"; // starts minimized on the taskbar
                     if (on) k.SetValue(Program.RunValueFor(Program.Profile), "\"" + Application.ExecutablePath + "\"" + args);
                     else k.DeleteValue(Program.RunValueFor(Program.Profile), false);
                 }
