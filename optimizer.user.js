@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.83.0
+// @version      3.87.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.83.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.87.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -94,7 +94,7 @@
     bmBuyShare: 0.1,        // Black Market: buys a gold upgrade on its own when it costs at most 10% of your gold
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
     bmBuyMinGain: 0.05,     // …and buys on its own any piece with 5%+ more power, all buys of a round together costing at
-                            // most bmBuyShare of your gold (with their forge); weapons rank 1.5× (weaponFirst), so they win when gold is short
+                            // most bmBuyShare of your gold (with their forge); weapons are bought first, the rest with what's left
     bmSoulsMax: 10,         // Souls listings: bought on their own only when priced at most 10 Souls with the same 5%+ gain…
     bmSoulsDay: 30,         // …and at most 30 Souls a day in all. Set bmSoulsMax to 0 to never spend Souls
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
@@ -119,9 +119,12 @@
     forgeMaxStars: 10,      // ★ cap for every piece (the game's): the planner spends where the party gains most per gold, weapons first
     forgeMaxStarsWeapon: 10, // the game's cap. Up to ★3 it never fails; from there the protected ascension is used
     ascendSafeFrom: 3,      // (on a failure it keeps the copy and the stones; only the gold and Tempering Dust are spent)
-    weaponFirst: 1.5,       // weapon upgrades count 1.5× when choosing what to spend on: damage clears stages faster
+    weaponFirst: 1.5,       // (no longer used: weapon upgrades now always go first, the other pieces get what's left)
     forgeEverySec: 1800,    // automatic forge: checks every 30 min
     elevateSlots: ['weapon'], // map materials only go to elevating these slots, one item at a time (the best gain per material); [] = any item
+    matSlack: 0.25,         // gear target: hunts where the missing elevation materials drop if it costs at most 25% of the XP/h
+    cleanSellDust: 20000,   // bag cleanup: with this much Tempering Dust or more, unused gear is SOLD for gold (gold is what upgrades
+                            // run short of); below it, it's scrapped for Dust. Epic+ spares are still transmuted (Ascension Stones)
     forgeAutoMinGain: 0.003, // and only spends if the team improves ≥ ~0.3%
     cmdDelayMs: 150,
     guardMaxFails: 12,      // safety stop: this many game actions failing in a row pauses all automatic work
@@ -313,7 +316,8 @@
   // CHECKS-END
   const GAME_CMDS = ['transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
     'equip', 'unequip', 'applySkillPlan', 'resetSkillPoints', 'setTactics', 'refineSafe',
-    'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial'];
+    'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial',
+    'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths'];
   let GAME_RISK = null; // what changed in the game (text) when the check fails
   /**
    * The game's Update Board ships inside its code. New posts (balance changes) are logged with their summary; the
@@ -365,6 +369,60 @@
     }
   }
 
+  /**
+   * Self-test: runs every feature's core on the live save (nothing is sent to the game) and reports what broke.
+   * Runs after each game update and each script update (and once a day), so a change in the game is caught at once,
+   * not when a feature quietly stops working. Results go to the history and a popup when anything fails.
+   */
+  let SELF_FAIL = [];
+  async function selfTest(force) {
+    const key = (LOADED_BUNDLE || '?') + '|' + VERSION;
+    const prev = lsGet('sfo.selfTest', null);
+    if (!force && prev && prev.key === key && Date.now() - prev.at < 24 * 3600 * 1000) { SELF_FAIL = prev.fails || []; return prev; }
+    const s = liveSave(); if (!s || !GAME) return null;
+    const roles = loadRoles(), focus = lsGet(LS.focus, 'caca'), fails = [], ok = [];
+    const t = async (name, fn) => { try { const r = await fn(); if (r) fails.push(`${name}: ${r}`); else ok.push(name); } catch (e) { fails.push(`${name}: ${e.message}`); } };
+    const { B } = GAME, worn = s.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean));
+    await t('hero stats and gear', () => { const p = optimize(s, roles, focus); return Number.isFinite(teamScore(p.after, p.role)) ? null : 'score is not a number'; });
+    await t('elevate rules', () => {
+      if (!GAME.UX || !GAME.Cae || !GAME.wae) return 'functions not found';
+      const it = worn.find((x) => [...Array(20).keys()].some((i) => GAME.UX(x.defId, i)));
+      if (!it) return null; // nothing can be elevated right now
+      const i = [...Array(20).keys()].find((k) => GAME.UX(it.defId, k)), c = GAME.Cae(it, i);
+      return c && Array.isArray(c.steps) && c.steps.every((x) => Number.isFinite(x.materials) && x.mapId) && GAME.wae(it, i) ? null : 'cost or result unreadable';
+    });
+    await t('map materials', () => {
+      if (!GAME.mapRaw || !GAME.mapTr) return "the game's per-map material list wasn't found";
+      const known = new Set(s.unlockedMaps.flatMap((m) => elevMats(m)));
+      const front = s.unlockedMaps[s.unlockedMaps.length - 1];
+      if (!elevMats(front).length) return 'the newest map shows no materials';
+      // a map material you hold in bulk that no map is known to give = the game renamed or moved materials
+      const stray = Object.entries(s.materials || {}).filter(([k, n]) => n >= 100 && !ELEV_SKIP.has(k) && !known.has(k) && !/^(runa|pergaminho|tomo|bau|ovo|livro|fragmento_classe|trofeu)/.test(k));
+      return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
+    });
+    await t('forge plan', () => { const fp = planForge(s, roles, focus); return Number.isFinite(fp.gain) ? null : 'gain is not a number'; });
+    await t('bag cleanup plan', () => { planClean(s, roles); return null; });
+    await t('gear target', () => { const g = gearTarget(s); return g && g.pieces ? null : 'no pieces found'; });
+    await t('item prices (selling, market)', async () => {
+      const it = s.bag[0] || worn[0]; if (!it) return null;
+      const sim = await loadSim();
+      const v = await sim.call(`self.__sfoVal(${JSON.stringify([it])})`);
+      return v && v[0] && v[0].gold > 0 ? null : "the items' reference value wasn't found";
+    });
+    await t('refine transfer math', () => { const r = transferResult({ refine: 10, stars: 1 }, { refine: 0, stars: 0 }); return r.refine > 0 ? null : 'result is empty'; });
+    await t('game rules and commands', () => (GAME_RISK ? GAME_RISK : null));
+    const res = { key, at: Date.now(), ok: ok.length, fails };
+    lsSet('sfo.selfTest', res);
+    SELF_FAIL = fails;
+    const was = prev && prev.fails ? prev.fails.join('|') : '';
+    if (fails.length) {
+      const msg = `Self-test: ${fails.length} feature(s) broken after the update: ${fails.join(' · ')}. Tell Claude to fix the script.`;
+      if (fails.join('|') !== was || !prev || prev.key !== key) { forgeLogAdd(msg); setTimeout(() => notify(msg), 600); }
+    } else if (!prev || prev.key !== key) forgeLogAdd(`Self-test: all ${ok.length} checks passed (${LOADED_BUNDLE}, optimizer ${VERSION}).`);
+    return res;
+  }
+  setTimeout(function st() { loadGame(() => {}).then(() => selfTest()).catch((e) => log('self-test', e)); setTimeout(st, 6 * 3600 * 1000); }, 120000);
+
   // ------------------------------------- isolated copy of the game formulas
   let GAME = null, GAME_LOADING = null;
   function loadGame(status) {
@@ -413,6 +471,12 @@
     names.UX = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e\),r=[\w$]+\[e\];if\(r\?\.setId\)/g, 'elevate (item)')[1];
     names.Cae = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e\.defId,t\),r=[\w$]+\(e\.defId\),i=n\?/g, 'elevate (cost)')[1];
     names.wae = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e\.defId,t\);if\(!n\)return null;let r=/g, 'elevate (result)')[1];
+    { // optional: a map's raw material drops and the game's per-map renaming (maps 6+ have their own materials)
+      const mr = [...raw.matchAll(/function ([\w$]+)\(e\)\{let t=new Set;for\(let n of [\w$]+\[e\]\?\.spawns\?\?\[\]\)for\(let e of [\w$]+\[n\.monster\]\?\.drops\?\?\[\]\)/g)];
+      const mt = [...raw.matchAll(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\[[\w$]+\(e\)\];if\(!n\)return t;/g)];
+      if (mr.length === 1) names.mapRaw = mr[0][1];
+      if (mt.length === 1) names.mapTr = mt[0][1];
+    }
     names.lt = pick(/function [\w$]+\(e,t\)\{return Math\.max\(0,([\w$]+)\(e\)\)\*5\+t\}/g, 'map index')[1];
     names.jn = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=[\w$]+\(e\)\?\[t\.exclusive,\.\.\.t\.skills\]/g, 'hero skills')[1];
     names.tx = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e,t\),r=Math\.max\(1,Math\.round\(n\*/g, 'reforge (line range)')[1];
@@ -472,6 +536,7 @@
       MAPS: ev(names.MAPS), MAPEL: ev(names.MAPEL), MON: ev(names.MON), BEATS: ev(names.BEATS),
       jn: ev(names.jn), Fn: ev(names.Fn),
       UX: ev(names.UX), Cae: ev(names.Cae), wae: ev(names.wae), lt: ev(names.lt), tx: ev(names.tx), lJ: ev(names.lJ),
+      mapRaw: names.mapRaw ? ev(names.mapRaw) : null, mapTr: names.mapTr ? ev(names.mapTr) : null,
       normTac: names.normTac ? ev(names.normTac) : null,
     };
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
@@ -976,15 +1041,14 @@
     const active = H.map((_, i) => role[i] !== 'off');
     const curIdx = Math.max(...save.unlockedMaps.map((m) => lt(m)));
     const curMap = save.unlockedMaps.find((m) => lt(m) === curIdx);
-    const dropIds = new Set(((GAME.MAPS[curMap] || {}).spawns || []).flatMap((s) => ((GAME.MON[s.monster] || {}).drops || []).map((d) => d.id)));
+    const dropIds = new Set(elevMats(curMap));
     // the game's rule for a map's materials: its drops that are crafting materials (in its material table), minus ore,
     // Dust, Ascension Stones and technique scrolls/tomes. Runes, books, fragments etc. that drop there don't count.
     const skip = new Set(['minerio_de_refino', 'po_de_forja', 'pedra_de_ascensao', 'pergaminho_de_tecnica', 'tomo_de_tecnica']);
-    const isMat = (k) => !skip.has(k) && !!(GAME.F && GAME.F[k]);
+    const isMat = (k) => !skip.has(k); // elevMats already keeps only materials (GAME.F is the classes table, not materials)
     const mats0 = Object.keys(save.materials).filter((k) => dropIds.has(k) && isMat(k)).reduce((a, k) => a + save.materials[k], 0);
     // materials of each map (the same ids repeat across maps); the game spends what you have most of first
-    const matIds = (m) => [...new Set(((GAME.MAPS[m] || {}).spawns || []).flatMap((s) => ((GAME.MON[s.monster] || {}).drops || []).map((d) => d.id)))]
-      .filter(isMat);
+    const matIds = (m) => elevMats(m);
     const curIds = new Set([...dropIds].filter(isMat));
     const curTotal = (bank) => [...curIds].reduce((a, k) => a + (bank[k] || 0), 0);
     const spendSim = (bank, steps) => { // same as the game: takes from each map starting with the material you have most of
@@ -1010,10 +1074,15 @@
     };
 
     // 1) items: local search with everything "upgraded"
-    const veq = H.map((h) => { const e = {}; for (const s of SLOTS) if (h.equipment[s]) e[s] = virt(h.equipment[s]); return e; });
+    // searched twice: with every item imagined elevated to the newest map, and with no elevation (refine and ★ only).
+    // The first alone kept old pieces forever: imagined elevated they beat every newer piece, then the elevation
+    // couldn't be paid for, so nothing changed. The plan keeps whichever candidate ends up strongest.
+    const virtNoElev = (it) => ({ ...it, refine: Math.max(it.refine || 0, CFG.forgeMaxRefine), stars: Math.max(it.stars || 0, Math.min(CFG.forgeMaxStars, copyPool(it, new Set()).length)) });
+    const searchPick = (vf) => {
+    const veq = H.map((h) => { const e = {}; for (const s of SLOTS) if (h.equipment[s]) e[s] = vf(h.equipment[s]); return e; });
     {
       const E = mk(veq);
-      const items = allItems.map(virt);
+      const items = allItems.map(vf);
       const holder = (uid) => { for (let i = 0; i < H.length; i++) for (const s of SLOTS) if (veq[i][s] && veq[i][s].uid === uid) return i; return -1; };
       const can = (i, it) => !req(H[i], it) && !req(H[i], realOf(it.uid));
       const locked = (i, s) => !active[i] || (s === 'weapon' && veq[i].weapon && (H[i].traits || []).some((t) => t.id === 'apego'));
@@ -1041,6 +1110,9 @@
         if (!imp) break;
       }
     }
+    return veq;
+    };
+    const veq = searchPick(virt), veqN = searchPick(virtNoElev);
     const before = mk(H.map((h) => ({ ...h.equipment }))).evalAll();
     const baseScore = teamScore(before, role);
 
@@ -1107,10 +1179,12 @@
             const tryAct = (kind, change, c, extra) => {
               const d0 = kind === 'elevate' ? dmgLog() : 0;
               change();
-              const g = kind === 'elevate' ? dmgLog() - d0 : E.score(E.evalAll()) - cur;
+              const g = kind === 'elevate' ? Math.max(dmgLog() - d0, E.score(E.evalAll()) - cur) : E.score(E.evalAll()) - cur;
               Object.keys(it).forEach((key) => delete it[key]); Object.assign(it, keep);
-              const v = g / (c + 20) * (s === 'weapon' ? CFG.weaponFirst : 1); // weapons first
-              if (g > 1e-5 && (!best || v > best.v)) best = { v, g, i, s, kind, c, ...extra };
+              // weapons strictly first: any weapon upgrade that's affordable and helps beats every other piece's;
+              // the other pieces get what's left (among equals, the best gain per gold)
+              const w = s === 'weapon' ? 1 : 0, v = g / (c + 20);
+              if (g > 1e-5 && (!best || w > best.w || (w === best.w && v > best.v))) best = { v, w, g, i, s, kind, c, ...extra };
             };
             const rk = it.refine || 0;
             const safe = rk >= CFG.forgeSafeFrom;
@@ -1136,7 +1210,7 @@
               const isW = !free && it.uid === elevUid;
               const nx = isW ? nextIdx(it) : -1;
               for (let idx = curIdx; idx >= 0; idx--) {
-                if (isW ? idx !== nx : (idx === curIdx && !free)) continue; // reserved weapon: only the next step
+                if (isW && idx !== nx) continue; // reserved weapon: only the next step
                 if (!UX(it.defId, idx)) continue;
                 const el = { ...wae(it, idx), base: it.defId, elev: true };
                 if (req(H[i], el)) continue;
@@ -1144,6 +1218,7 @@
                 if (c.gold > gold) continue;
                 const nb = spendSim(bank, c.steps);
                 if (!nb) continue;
+                if (!free && !isW && idx === curIdx && elevUid != null && curTotal(nb) < weaponNeed()) continue; // keeps what the weapon needs
                 if (!free && idx < curIdx) {
                   const left = curTotal(nb), had = curTotal(bank);
                   if (isW) { // the step may spend current-map material (repeated ids) only if it saves more than that
@@ -1182,7 +1257,8 @@
     // Keeps whichever ends up better (with little gold, swapping to "promising" items can make it worse).
     const pickA = veq.map((e) => { const o = {}; for (const s of SLOTS) if (e[s]) o[s] = e[s].uid; return o; });
     const pickB = H.map((h) => { const o = {}; for (const s of SLOTS) if (h.equipment[s]) o[s] = h.equipment[s].uid; return o; });
-    const cands = [improve(pickA), improve(pickB)].sort((x, y) => y.score - x.score);
+    const pickC = veqN.map((e) => { const o = {}; for (const s of SLOTS) if (e[s]) o[s] = e[s].uid; return o; });
+    const cands = [improve(pickA), improve(pickB), improve(pickC)].sort((x, y) => y.score - x.score);
     let best = cands[0];
     if (best.score - baseScore <= CFG.minGain) best = { score: baseScore, swaps: [], acts: [], after: before, spend: { gold: 0, ore: 0, oreBuy: 0, gems: 0, mats: 0 } };
     return { curIdx, swaps: best.swaps, acts: best.acts, before, after: best.after, role, gain: best.score - baseScore, spend: best.spend, final: best.score, refInc: mk.refInc };
@@ -1408,6 +1484,19 @@
     // the party is already there for something else: no trip just for Dust
     const there = () => !!S.getState().atCamp || inTown();
     const pause = () => sleep(CFG.cleanPauseMs[0] + Math.random() * (CFG.cleanPauseMs[1] - CFG.cleanPauseMs[0]));
+    // enough Dust banked: sell for gold instead, all at once (Epic+ stay for transmuting: they give Ascension Stones)
+    if (((liveSave().materials || {}).po_de_forja || 0) >= CFG.cleanSellDust) {
+      const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
+      const sellIds = plan.junk.slice(0, max).filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 3).map((j) => j.uid);
+      if (sellIds.length) {
+        status(`Selling ${sellIds.length} unused item(s)…`);
+        await pause();
+        const g0 = liveSave().gold || 0;
+        const r = await S.getState().send({ type: 'sellMany', uids: sellIds, materials: [] });
+        if (r && r.error) res.errs.push('sell: ' + r.error);
+        else { res.done += sellIds.length; res.sold = (res.sold || 0) + sellIds.length; res.gold = (res.gold || 0) + Math.max(0, (liveSave().gold || 0) - g0); }
+      }
+    }
     for (const j of plan.junk.slice(0, max)) {
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
       status(`Dismantling ${res.done + 1}/${Math.min(max, plan.junk.length)}: ${j.name}…`);
@@ -1422,7 +1511,7 @@
     res.errs = [...new Set(res.errs)];
     return res;
   }
-  const cleanMsg = (r) => `Bag: ${r.done} item(s) cleared${r.tx ? ` (${r.tx} transmuted)` : ''} · +${r.dust} Dust${r.stones ? ` · +${r.stones} Ascension Stone(s)` : ''}` + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : '');
+  const cleanMsg = (r) => `Bag: ${r.done} item(s) cleared${r.sold ? ` (${r.sold} sold for ${(r.gold || 0).toLocaleString('en-US')} gold)` : ''}${r.tx ? ` (${r.tx} transmuted)` : ''} · +${r.dust} Dust${r.stones ? ` · +${r.stones} Ascension Stone(s)` : ''}` + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : '');
 
   const pctLog = (g, d = 1) => ((Math.exp(g) - 1) * 100).toFixed(d);
   const transferTxt = (t) => `${t.fromName} (${t.fromOwner}) → ${t.toName} (${t.toOwner}) becomes +${t.result.refine}${t.result.stars ? ' ★' + t.result.stars : ''}, team +${pctLog(t.gain)}% after the forge`;
@@ -1561,11 +1650,47 @@
     return !S.getState().atCamp;
   }
 
-  /** A map's materials as the game counts them for Elevate: its drops that are in the material table, minus forge items. */
+  /** A map's materials as the game counts them for Elevate: the game's own list (its drops that are materials, minus
+   *  ore, Dust, stones and technique items), renamed to that map's own materials for maps 6 and up, as the game does. */
+  function elevMats(m) {
+    if (GAME.mapRaw && GAME.mapTr) return [...new Set(GAME.mapRaw(m).map((id) => GAME.mapTr(m, id)))];
+    const ids = new Set(); for (const sp of ((GAME.MAPS[m] || {}).spawns || [])) for (const d of ((GAME.MON[sp.monster] || {}).drops || [])) if (d && d.id && !ELEV_SKIP.has(d.id) && !/^(bau|ovo|runa|livro|fragmento_classe)_/.test(d.id)) ids.add(d.id);
+    return [...ids];
+  }
   const ELEV_SKIP = new Set(['minerio_de_refino', 'po_de_forja', 'pedra_de_ascensao', 'pergaminho_de_tecnica', 'tomo_de_tecnica']);
+  /**
+   * The gear target the whole trainer aims at: every worn piece at its max refine (+10, +1 per ★) and at the newest
+   * map's tier its hero can wear (the map before counts while the newest one's materials are being farmed).
+   * Returns what's done and what's missing: per map, the materials still needed (lookahead: heroes a few levels on).
+   */
+  function gearTarget(s, lookahead = 0) {
+    if (!GAME || !GAME.UX || !GAME.Cae || !GAME.wae) return null;
+    const { B } = GAME, idx = (m) => GAME.lt(m);
+    const curIdx = Math.max(...s.unlockedMaps.map(idx));
+    const byIdx = {}; for (const m of s.unlockedMaps) byIdx[idx(m)] = m;
+    const out = { pieces: 0, refined: 0, tiered: 0, need: {}, gold: 0, list: [] };
+    for (const h of s.heroes) for (const sl of SLOTS) {
+      const it = h.equipment[sl]; if (!it || !B[it.defId]) continue;
+      out.pieces++;
+      if ((it.refine || 0) >= 10 + (it.stars || 0)) out.refined++;
+      const ups = []; for (let i = 0; i <= curIdx; i++) if (GAME.UX(it.defId, i)) ups.push(i);
+      const tier = ups.length ? ups[0] - 1 : curIdx; // the item's own tier (it elevates to the ones above)
+      const wear = ups.filter((i) => { const w = GAME.wae(it, i); return w && B[w.defId] && (B[w.defId].reqLevel || 0) <= h.baseLevel + lookahead; });
+      const best = wear.length ? Math.max(...wear) : tier;
+      if (tier >= curIdx - 1 || best <= tier) { out.tiered++; continue; }
+      const c = GAME.Cae(it, best);
+      for (const st of c.steps) out.need[st.mapId] = (out.need[st.mapId] || 0) + st.materials;
+      out.gold += c.gold;
+      out.list.push({ hero: h.name, name: B[it.defId].name, to: byIdx[best] || best });
+    }
+    out.short = Object.fromEntries(Object.entries(out.need).map(([m, n]) => [m, Math.max(0, n - mapMatTotal(s, m))]).filter(([, n]) => n > 0));
+    return out;
+  }
+  const gearTargetTxt = (g) => (g ? `Gear target: ${g.refined}/${g.pieces} at max refine, ${g.tiered}/${g.pieces} at the newest wearable tier`
+    + (Object.keys(g.short).length ? ` · still to farm: ${Object.entries(g.short).map(([m, n]) => `${n.toLocaleString('en-US')} ${mapName(m)}`).join(', ')} materials` : '')
+    + (g.gold ? ` · ${Math.round(g.gold / 1000).toLocaleString('en-US')}k gold for the elevations` : '') : '');
   function mapMatTotal(s, m) {
-    const ids = new Set(); for (const sp of ((GAME.MAPS[m] || {}).spawns || [])) for (const d of ((GAME.MON[sp.monster] || {}).drops || [])) if (d && d.id && !ELEV_SKIP.has(d.id) && GAME.F && GAME.F[d.id]) ids.add(d.id);
-    return [...ids].reduce((a, id) => a + ((s.materials || {})[id] || 0), 0);
+    return elevMats(m).reduce((a, id) => a + ((s.materials || {})[id] || 0), 0);
   }
   async function runForge(fp, status) {
     const S = store();
@@ -1953,7 +2078,7 @@
       + '#sfo-btn .sfo-st{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:-3px 0 -3px -4px;border-radius:6px;cursor:pointer;color:#e0524f;background:#e0524f1f;box-shadow:inset 0 0 0 1px #e0524f66}'
       + '#sfo-btn .sfo-st:hover{filter:brightness(1.25)}#sfo-btn .sfo-st svg{width:12px;height:12px;fill:currentColor}'
       + '#sfo-btn.sfo-live .sfo-st{color:#4fd67a;background:#4fd67a1f;box-shadow:inset 0 0 0 1px #4fd67a66}'
-      + '#sfo-btn.sfo-work .sfo-st{color:#f3c64c;background:#f3c64c1f;box-shadow:inset 0 0 0 1px #f3c64c66}';
+      + '#sfo-btn.sfo-work .sfo-st{color:#4fd67a;background:#4fd67a33;box-shadow:inset 0 0 0 1px #4fd67a99}'; // working: green, a bit stronger (yellow read as paused)
     document.head.appendChild(st);
   }  const btnLabel = document.createElement('span');
   btn.textContent = '';
@@ -2009,7 +2134,7 @@
     st.textContent = '#sfo-stat{position:fixed;z-index:99998;max-width:380px;box-sizing:border-box;padding:4px 10px;font-size:12px;line-height:1.35;'
       + 'color:var(--sf-text,#e9e2f5);background:color-mix(in srgb,var(--sf-panel,#221d31) 92%,transparent);border:1px solid #6a5a8c88;border-radius:3px;'
       + 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;box-shadow:0 3px 10px #0008}'
-      + '#sfo-stat b{color:var(--sf-accent,#f3b64c);font-weight:800}#sfo-stat .dn{color:#ff8a7a}';
+      + '#sfo-stat b{color:#4fd67a;font-weight:800}#sfo-stat .dn{color:#ff6b6b;font-weight:800}'; // green = running, red = stopped or paused
     document.head.appendChild(st);
   }
   const statEl = document.createElement('div');
@@ -2026,8 +2151,9 @@
       const working = (BUSY || (typeof ADV_RUNNING !== 'undefined' && ADV_RUNNING)) && NOW.text && Date.now() - NOW.at < 10 * 60 * 1000;
       if (!sv) html = 'Waiting for the game to load…';
       else if (GUARD.reason) html = `<span class="dn">Stopped: ${esc(GUARD.reason)}</span> · click the button to resume`;
-      else if (window.__sfdPause) html = 'Paused: this account is open in another window';
-      else if (!lsGet('sfOtim.adv.on', true)) html = '<b>Paused</b> · nothing runs on its own (Auto to resume)';
+      else if (SELF_FAIL.length && !BUSY) html = `<span class="dn">Broken after a game update:</span> ${esc(SELF_FAIL.map((f) => f.split(':')[0]).join(', '))}`;
+      else if (window.__sfdPause) html = '<span class="dn">Paused:</span> this account is open in another window';
+      else if (!lsGet('sfOtim.adv.on', true)) html = '<span class="dn">Paused</span> · nothing runs on its own (Auto to resume)';
       else if (working) {
         const where = st.atCamp ? ' · at the Camp' : inTown() ? ' · in town' : '';
         html = `<b>Working:</b> ${esc(NOW.text)}${where}`;
@@ -2520,7 +2646,8 @@
   let LAST_SIG = '';
   const sigOf = (s) => (s.mapId || '') + '|' + s.bag.map((x) => x.uid).join(',') + '|' + s.heroes.map((h) => `${h.uid}:${h.baseLevel}:` + SLOTS.map((k) => (h.equipment[k] ? h.equipment[k].uid : '-')).join(',')).join(';');
   async function autoTick() {
-    if (!lsGet(LS.auto, true) || BUSY || pausedWhy() || autoPaused() || Date.now() < lsGet('sfOtim.autoHoldUntil', 0)) return;
+    if (!lsGet(LS.auto, true) || autoPaused() || Date.now() < lsGet('sfOtim.autoHoldUntil', 0)) return;
+    if (BUSY || ADV_RUNNING || pausedWhy()) { whenFree('gear', autoTick); return; } // goes as soon as the current work ends
     const s = liveSave();
     if (!s) return;
     const sig = sigOf(s);
@@ -2552,9 +2679,24 @@
   }
   // Automatic forge: periodically plans refine/★/elevate with what you have and runs it if worthwhile.
   // Combat keeps going with the Camp open, so it doesn't get in the way of farming.
+  // if other work is running it waits for it to end and goes next (it used to skip, and the long party check kept it
+  // from ever running); one waiter at a time, checking once a second (a flag read: no load)
+  // timed jobs (forge, gear swap, market) wait for the work in progress to end and then go, instead of skipping their
+  // turn: the long party check used to make them skip for hours. One waiter per job, a flag read once a second.
+  const WAITING = new Set();
+  async function whenFree(key, fn) {
+    if (WAITING.has(key)) return;
+    WAITING.add(key);
+    try {
+      const t0 = Date.now();
+      while ((BUSY || ADV_RUNNING || pausedWhy() || !liveSave()) && Date.now() - t0 < 3 * 3600 * 1000) await sleep(1000);
+      if (BUSY || ADV_RUNNING || pausedWhy() || autoPaused() || !liveSave()) return;
+      await fn();
+    } finally { WAITING.delete(key); }
+  }
   async function forgeTick() {
-    if (!lsGet(LS.autoForge, false) || BUSY || pausedWhy() || autoPaused() || !liveSave()) return;
-    await improveAll({ manual: false });
+    if (!lsGet(LS.autoForge, false)) return;
+    await whenFree('forge', () => (lsGet(LS.autoForge, false) ? improveAll({ manual: false }) : null));
   }
   /** Everything in one go: (from the button) swaps gear and free points; then transfers, forges, reforges and
    *  (if ticked) cleans the bag. The automatic forge does the same, minus the swap (the automatic gear
@@ -2591,6 +2733,8 @@
         parts.push(`Forge: ${d.swap} swap(s), ${d.ascend} ★, ${d.refine} refine(s), ${d.elevate} elevation(s)${d.oreBought ? ` · ${d.oreBought} ore bought` : ''}${d.oreDust ? ` · ${d.oreDust} ore from Dust` : ''} · ${fp.spend.gold.toLocaleString('en-US')} gold · +${((Math.exp(fp.gain) - 1) * 100).toFixed(1)}%`
           + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : ''));
       }
+      // where the gear stands against the target (max refine + newest wearable tier), when it changed
+      try { const gtx = gearTargetTxt(gearTarget(liveSave())); if (gtx && gtx !== advCfg('gearTargetSaid', '')) { advSet('gearTargetSaid', gtx); parts.push(gtx); } } catch (e) { log('gear target', e); }
       // after the forge (the items are already the final ones), the reforge spends the Dust
       if (liveSave().smithReforge || reforgeNext(liveSave())) {
         setBtn('reforging…'); say('Reforging…');
@@ -3496,7 +3640,7 @@
     try {
       // one budget per round (bmBuyShare of the gold now); weapons first when it can't cover everything
       let budget = (liveSave().gold || 0) * CFG.bmBuyShare;
-      const ranked = [...BM.list].sort((a, b) => b.gain * (b.slot === 'weapon' ? CFG.weaponFirst : 1) - a.gain * (a.slot === 'weapon' ? CFG.weaponFirst : 1));
+      const ranked = [...BM.list].sort((a, b) => ((b.slot === 'weapon') - (a.slot === 'weapon')) || (b.gain - a.gain)); // weapons strictly first
       const slotsTaken = new Set();
       const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {}), soulsDay = sd.day === day ? sd.n || 0 : 0;
       let soulsLeft = Math.min(liveSave().cash || 0, Math.max(0, CFG.bmSoulsDay - soulsDay)); // save.cash = Souls
@@ -3539,7 +3683,8 @@
     // list changes (you opened the Market) and, from time to time, the last list the game kept.
     let lastOffers = null, subbed = false, deb = 0;
     const tick = async () => {
-      if (!lsGet('sfOtim.bmAuto', true) || BUSY) return;
+      if (!lsGet('sfOtim.bmAuto', true)) return;
+      if (BUSY || ADV_RUNNING) { whenFree('market', tick); return; }
       try { if (!GAME) await loadGame(() => {}); } catch (_) { return; }
       bmOffers();
       if (BM_STORE && !subbed) {
@@ -4154,6 +4299,16 @@
       const ch = pool.filter((r) => r.xph >= best.xph * (1 - CFG.chestSlack) && r.chestH >= best.chestH * 1.5 + 0.03).sort((a, b) => b.chestH - a.chestH)[0];
       if (ch) best = { ...ch, chestPick: true, xpLoss: 1 - ch.xph / best.xph, chestBase: best.chestH };
     }
+    // gear target (max refine + newest wearable tier): a map's materials drop only there, so while the party's pieces need
+    // a map's materials, hunt there if it's safe and within CFG.matSlack of the best XP/h (heroes count 5 levels ahead)
+    const gt = gearTarget(save, 5);
+    if (best && gt && Object.keys(gt.short).length) {
+      const top = best.chestPick ? best.xph / (1 - best.xpLoss) : best.xph;
+      const want = Object.entries(gt.short).sort((a, b) => b[1] - a[1]).map(([m]) => m);
+      const mp = pool.filter((r) => want.includes(r.map) && !r.wipes && r.xph >= top * (1 - CFG.matSlack)).sort((a, b) => want.indexOf(a.map) - want.indexOf(b.map) || b.xph - a.xph)[0];
+      if (mp && mp.map !== best.map) best = { ...mp, matPick: true, xpLoss: 1 - mp.xph / top, short: gt.short[mp.map] };
+      else if (mp) best = { ...best, matPick: true, xpLoss: 0, short: gt.short[mp.map] };
+    }
     // evolution comes first: while a party hero needs a fragment, farm where fragments can drop (best XP among those)
     if (best && needFrag.length && !fragOk(save, best.map, best.stage)) {
       const top = best.chestPick ? best.xph / (1 - best.xpLoss) : best.xph;
@@ -4172,8 +4327,8 @@
     const easyBoss = (boss.deaths ?? 0) <= CFG.pushMaxBossDeaths;
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
-    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || best.xph > now.xph * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.chestPick && now.chestH < best.chestH / 1.5) || (best.fragPick && !fragOk(save, now.map, now.stage)))) {
-      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.chestPick ? `hero chests ${best.chestH.toFixed(1)}/h vs ${best.chestBase.toFixed(1)}/h, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (next boss not beatable yet, ${boss.wins}/${boss.runs})` : `best safe XP/h (the frontier hunt wipes)` };
+    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || best.xph > now.xph * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.chestPick && now.chestH < best.chestH / 1.5) || (best.fragPick && !fragOk(save, now.map, now.stage)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
+      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `hero chests ${best.chestH.toFixed(1)}/h vs ${best.chestBase.toFixed(1)}/h, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (next boss not beatable yet, ${boss.wins}/${boss.runs})` : `best safe XP/h (the frontier hunt wipes)` };
     }
     // the codex only steers the choice: the XP/h shown stays the real one
     for (const r of [...rows, best, now].filter(Boolean)) if (r.xphRaw != null && r.xph !== r.xphRaw) { r.xphEff = r.xph; r.xph = r.xphRaw; }
@@ -4342,6 +4497,7 @@
   const NOT_MAT = new Set(['minerio_de_refino', 'po_de_forja', 'pedra_de_ascensao', 'pergaminho_de_tecnica', 'tomo_de_tecnica']);
   /** A map's own materials (what its monsters drop, minus the shared forge materials). */
   function mapMats(m) {
+    if (GAME.mapRaw && GAME.mapTr) return elevMats(m);
     const set = new Set();
     for (const sp of GAME.MAPS[m].spawns) for (const d of ((GAME.MON[sp.monster] || {}).drops || [])) if (d && d.id && !NOT_MAT.has(d.id) && !/^(bau|ovo|runa|livro)_/.test(d.id)) set.add(d.id);
     return [...set];
@@ -4730,9 +4886,11 @@
    * Runs only when the heroes change (about 10-30 s per map).
    */
   // the answer is saved, so a restart (an update, a reboot) reuses it instead of redoing the whole step
+  // tied to how the step works (USES_V, raised only when its rules change) and its settings, not to every script update
+  const USES_V = 2, usesCfgKey = () => [USES_V, CFG.usesMaps, CFG.usesMargin, CFG.futureLevels, CFG.usesComfyBoss].join('/');
   let USES = (() => {
     const u = lsGet('sfo.uses', null);
-    return u && u.v === VERSION ? { ...u, set: new Set(u.set) } : null;
+    return u && (u.v === usesCfgKey() || ['3.82.0', '3.83.0', '3.84.0'].includes(u.v)) ? { ...u, set: new Set(u.set) } : null; // (answers saved by 3.82-3.84 use the same rules)
   })();
   async function heroUses(say) {
     const live = liveSave();
@@ -4766,7 +4924,7 @@
       const comfy = hunted.some((f) => f.hunt.wipes === 0 && f.boss && f.boss.runs && f.boss.wins / f.boss.runs >= CFG.usesComfyBoss);
       if (m !== (live.lastHuntMap || live.mapId) && hunted.length && !comfy) break;
     }
-    USES = { sig, set, maps: done.map(mapName), why: Object.fromEntries(Object.entries(why).map(([u, v]) => [u, [...v]])), at: Date.now(), judged, v: VERSION };
+    USES = { sig, set, maps: done.map(mapName), why: Object.fromEntries(Object.entries(why).map(([u, v]) => [u, [...v]])), at: Date.now(), judged, v: usesCfgKey() };
     lsSet('sfo.uses', { ...USES, set: [...set] });
     return USES;
   }
@@ -5604,5 +5762,5 @@
 
   window.__sfoDebug = { carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
-    get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
+    get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
