@@ -137,6 +137,14 @@ Game messages show in English, through the game's own dictionary.
   - This check runs only when your heroes change, and takes about half a minute.
   - Fusions that still lack partners no longer hold heroes back from other uses.
 
+### Faster party checks (3.81)
+
+- **Measured:** each check scores every possible party per map (about 4,300 on a 33-hero account) on the game page's thread, about 130 ms each; two thirds of that is the game's own hero-stats function. Caching that function was measured and rejected: only 15.5% of its inputs repeat, and the lookup cost more than it saved.
+- **Who's useful** (which heroes a future lineup needs) is saved and survives restarts and updates; it's keyed to the levels it simulates, so ordinary level-ups no longer redo it.
+- **Fusions don't wait** for a new answer: they use the last one, and any hero it didn't judge (new, or with a changed rarity) counts as useful.
+- **Look-ahead stops** at the first upcoming map that even the best party, 12 levels ahead, can't beat comfortably (no wipes, stage boss won 8 times in 10). Every map still counts for travel and farming.
+- **Yielding** back to the game between steps: the browser's 4 ms timer floor (4.9 ms per party) is replaced by a message-channel yield (0.016 ms), about 80 s saved per check on a large roster. The ranking was verified identical before and after on the same save.
+- **Updates:** each account restarts onto new app files at its own idle moment; none sits closed waiting for another.
 ### Upgrades, market, updates (3.79–3.80, app 1.1.x)
 
 - **Weapons first:** weapon upgrades count 1.5× when the forge picks where to spend (damage clears stages faster); the rest goes to the piece with the most gain per gold.
