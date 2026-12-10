@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.81.1
+// @version      3.83.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.81.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.83.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -95,6 +95,8 @@
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
     bmBuyMinGain: 0.05,     // …and buys on its own any piece with 5%+ more power, all buys of a round together costing at
                             // most bmBuyShare of your gold (with their forge); weapons rank 1.5× (weaponFirst), so they win when gold is short
+    bmSoulsMax: 10,         // Souls listings: bought on their own only when priced at most 10 Souls with the same 5%+ gain…
+    bmSoulsDay: 30,         // …and at most 30 Souls a day in all. Set bmSoulsMax to 0 to never spend Souls
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
@@ -2907,7 +2909,14 @@
       if (!isParty.has(h.uid) && h.baseLevel < level) { c.baseLevel = level; c.baseXp = 0; c.skillPts = {}; c.__sim = true; }
       return c;
     };
-    const cands = [...party, ...(save.roster || [])].filter((h) => GAME.F[h.classId]).map(sim);
+    let cands = [...party, ...(save.roster || [])].filter((h) => GAME.F[h.classId]).map(sim);
+    // a stored hero below the party's rarity is skipped when a hero of the same class (same kit, same element) at the
+    // party's rarity or higher exists: it can't beat that twin, so its lineups only cost time. A low-rarity hero with
+    // no such twin (the only tank, the only healer, the only one of an element) is always simulated.
+    if (opts.pruneTwins !== false) {
+      const minR = Math.min(...party.map((h) => h.rarity));
+      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity >= minR || !cands.some((o) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= minR));
+    }
     const roleKey = (hs) => hs.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
     const want = roleKey(party), noHeal = want.split(',').filter((r) => r && r !== 'heal').join(','), noTank = want.split(',').filter((r) => r && r !== 'tank').join(',');
     const lineups = [];
@@ -3297,7 +3306,7 @@
 
   // ------------------------------------------------------------ Black Market (upgrades)
   // For each listed item: puts it in the bag of a copy of the save, runs the same gear optimizer and measures how much
-  // the team improves. Cheap gold upgrades are bought on the spot; Souls are never spent. No popup: the list shows
+  // the team improves. Cheap upgrades are bought on the spot (gold, or Souls listings of CFG.bmSoulsMax Souls or less). No popup: the list shows
   // only when you ask (the Market button).
   const BM_CACHE = new Map(); // listing id + gear signature → result, so an unchanged list isn't scored again
   let BM = null;
@@ -3478,7 +3487,8 @@
       }
     } finally { FRAG_BUYING = false; }
   }
-  /** Buys gold listings that improve the team by 2%+ and cost at most CFG.bmBuyShare of your gold. Never Souls. */
+  /** Buys listings with a 5%+ gain: gold ones for at most CFG.bmBuyShare of your gold, Souls ones only when priced at
+   *  CFG.bmSoulsMax Souls or less (at most CFG.bmSoulsDay a day). */
   let BM_BUYING = false;
   async function bmAutoBuy() {
     if (BM_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
@@ -3488,16 +3498,20 @@
       let budget = (liveSave().gold || 0) * CFG.bmBuyShare;
       const ranked = [...BM.list].sort((a, b) => b.gain * (b.slot === 'weapon' ? CFG.weaponFirst : 1) - a.gain * (a.slot === 'weapon' ? CFG.weaponFirst : 1));
       const slotsTaken = new Set();
+      const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {}), soulsDay = sd.day === day ? sd.n || 0 : 0;
+      let soulsLeft = Math.min(liveSave().cash || 0, Math.max(0, CFG.bmSoulsDay - soulsDay)); // save.cash = Souls
       for (const x of ranked) {
-        const o = x.o;
-        if (o.currency !== 'gold' || !o.marketId || o.mine) continue; // Souls are never spent
-        const need = o.price + (x.forge ? x.forge.gold || 0 : 0);
+        const o = x.o, souls = o.currency === 'souls';
+        if (!o.marketId || o.mine || (o.currency !== 'gold' && !souls)) continue;
+        if (souls && (o.price > CFG.bmSoulsMax || o.price > soulsLeft)) continue; // Souls: only cheap listings, within the day's cap
+        const need = (souls ? 0 : o.price) + (x.forge ? x.forge.gold || 0 : 0); // gold this buy takes (price and its forge)
         if (need > budget || x.gain < CFG.bmBuyMinGain || slotsTaken.has(x.hero + '|' + x.slot)) continue; // cheap, a real gain, one per slot
         budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
-        const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: 'gold', marketId: o.marketId } });
+        const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
+        if (souls && !(r && r.error)) { soulsLeft -= o.price; const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); }
         const msg = r && r.error ? `Market: couldn't buy ${itemName(o.item).replace(/<[^>]+>/g, '')} (${gameMsg(r.error)})`
-          : `Market: bought ${itemName(o.item).replace(/<[^>]+>/g, '')} for ${o.price.toLocaleString('en-US')} gold → ${x.hero} (+${(x.gain * 100).toFixed(1)}%)`;
+          : `Market: bought ${itemName(o.item).replace(/<[^>]+>/g, '')} for ${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'} → ${x.hero} (+${(x.gain * 100).toFixed(1)}%)`;
         forgeLogAdd(msg); setStatus(msg);
         if (!(r && r.error)) { PLAN = null; LAST_SIG = ''; } // the gear optimizer equips it on its next pass
       }
@@ -3514,7 +3528,7 @@
     }
     p.innerHTML = `<div style="display:flex;justify-content:space-between;gap:12px;align-items:center"><b>🛒 Black Market: ${BM.list.length} upgrade(s)</b><button data-x style="background:none;border:0;color:#efe6ff;font-size:16px;cursor:pointer">✕</button></div>
       <ul style="margin:6px 0 4px 16px;padding:0">${bmRows(BM.list)}</ul>
-      <div style="opacity:.75;font-size:12px">Cheap gold upgrades are bought automatically; Souls listings are yours to decide.</div>`;
+      <div style="opacity:.75;font-size:12px">Upgrades with 5%+ more power are bought automatically when cheap (gold: up to 10% of yours; Souls: up to ${CFG.bmSoulsMax}, ${CFG.bmSoulsDay} a day).</div>`;
     p.style.display = 'block';
     p.querySelector('[data-x]').onclick = () => { p.style.display = 'none'; lsSet('sfOtim.bmSeen', BM.list.map((x) => x.o.id).join(',')); };
   }
@@ -5505,7 +5519,7 @@
     dungeons: ['Daily dungeons', `Sweeps what's beaten; enters a new difficulty only at ${Math.round(CFG.dungeonWinMin * 100)}%+ simulated wins`],
     fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
     traits: ['Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one'],
-    chores: ['Daily chores', 'Quest board, free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Never spends Souls'],
+    chores: ['Daily chores', 'Quest board, free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Souls only for cheap market upgrades'],
   };
   const advHead = (k) => (k && ADV_SW[k] ? `<div class="card">${sw('adv:' + k, ADV_SW[k][0], ADV_SW[k][1], advCfg(k, true), !advCfg('on', true))}</div>` : '');
   const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
