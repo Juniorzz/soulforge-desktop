@@ -450,7 +450,7 @@ namespace SoulForgeDesktop
         string scriptId, bridgeId, restoreId;
         State state = State.Starting;
         string stateText = "Starting…";
-        bool startHidden, quitting, recreating;
+        bool startHidden, quitting, recreating, launchedHidden; // launchedHidden: started in the tray (an update restart, Start with Windows)
         bool wasWorking;
         string lastLog = "", lastError = "", lastNoteShown = "";
         DateTime lastBalloon = DateTime.MinValue, pageLoadedAt = DateTime.UtcNow, startedAt = DateTime.UtcNow;
@@ -458,7 +458,7 @@ namespace SoulForgeDesktop
 
         public MainForm(bool startHidden, string tabFrom, bool isNew)
         {
-            this.startHidden = startHidden;
+            this.startHidden = startHidden; launchedHidden = startHidden;
             this.tabFrom = tabFrom; this.renameOnShow = isNew;
             Text = AppTitle;
             BackColor = Color.FromArgb(18, 16, 24); // matches the game's dark background: no white flash on load

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.79.0
+// @version      3.80.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.79.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.80.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -112,7 +112,10 @@
     forgeSafeFrom: 11,      // from here up it would use the protected refine (spends Dust); above the cap below = never uses Dust
     forgeMaxRefineSafe: 10, // protected refine cap
     forgeDustReserve: 0,    // Dust the forge never spends (the reforge uses whatever is left)
-    forgeMaxStars: 3,       // ★ only up to 3: up to there it never fails
+    forgeMaxStars: 5,       // ★ cap for armor and accessories (★5 grants an effect pick); weapons: forgeMaxStarsWeapon
+    forgeMaxStarsWeapon: 10, // the game's cap. Up to ★3 it never fails; from there the protected ascension is used
+    ascendSafeFrom: 3,      // (on a failure it keeps the copy and the stones; only the gold and Tempering Dust are spent)
+    weaponFirst: 1.5,       // weapon upgrades count 1.5× when choosing what to spend on: damage clears stages faster
     forgeEverySec: 1800,    // automatic forge: checks every 30 min
     elevateSlots: ['weapon'], // map materials only go to elevating these slots, one item at a time (the best gain per material); [] = any item
     forgeAutoMinGain: 0.003, // and only spends if the team improves ≥ ~0.3%
@@ -922,6 +925,11 @@
   // --------------------------------------------- forge: refine, ★ and elevate
   const bnF = (lvl) => 1.055 ** Math.max(0, lvl - 1);
   const refineCost = (it, B) => Math.max(5, Math.round(10 * ((it.refine || 0) + 1) * (1 + 0.04 * Math.max(0, (it.refine || 0) - 3) ** 2) * bnF(B[it.base || it.defId].reqLevel)));
+  const ASC_CH = [1, 1, 1, 0.85, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]; // the game's ★ success chances (from ★0)
+  const isWeaponItem = (it) => !!it && GAME.B[it.base || it.defId] && GAME.B[it.base || it.defId].slot === 'weapon';
+  const starCapOf = (it) => isWeaponItem(it) ? CFG.forgeMaxStarsWeapon : CFG.forgeMaxStars;
+  const refCapOf = (it) => 10 + ((it && it.stars) || 0); // the game's refine cap: +10, one more per ★
+  const ascDust = (it, B) => { const n = (it.stars || 0) + 1; return Math.round(15 * n * n * (1 + B[it.base || it.defId].reqLevel / 10) * (1 + it.rarity * 0.5)); };
   const ascendCost = (it, B) => { const n = (it.stars || 0) + 1; return { gems: n, gold: Math.max(50, Math.round(400 * n * n * bnF(B[it.base || it.defId].reqLevel))) }; };
   /**
    * Picks the items imagining all of them already upgraded (refine up to +5, ★ from copies, elevated
@@ -1094,22 +1102,25 @@
               change();
               const g = kind === 'elevate' ? dmgLog() - d0 : E.score(E.evalAll()) - cur;
               Object.keys(it).forEach((key) => delete it[key]); Object.assign(it, keep);
-              const v = g / (c + 20);
+              const v = g / (c + 20) * (s === 'weapon' ? CFG.weaponFirst : 1); // weapons first
               if (g > 1e-5 && (!best || v > best.v)) best = { v, g, i, s, kind, c, ...extra };
             };
             const rk = it.refine || 0;
             const safe = rk >= CFG.forgeSafeFrom;
-            if (rk < (safe ? CFG.forgeMaxRefineSafe : CFG.forgeMaxRefine) && (ore > 0 || CFG.buyOre)) {
+            if (rk < refCapOf(it) && (ore > 0 || CFG.buyOre)) { // up to the game's cap (+10 +1 per ★); protected from forgeSafeFrom
               const tries = refTries(rk); // expected cost counts the failures (and the level drops)
               const buy = CFG.buyOre ? Math.max(0, tries - Math.max(0, ore)) : 0; // ore bought at the Blacksmith
               const c = Math.round(refineCost(it, B) * tries + buy * CFG.orePrice);
               const dneed = safe ? Math.ceil(refDust(it, B) * tries) : 0;
               if (c <= gold && tries <= ore + buy + 1e-9 && dneed <= dust) tryAct('refine', () => { it.refine = rk + 1; }, c, { ore: tries, buy, dust: dneed });
             }
-            if (!it.elev && (it.stars || 0) < CFG.forgeMaxStars) {
+            if (!it.elev && (it.stars || 0) < starCapOf(it)) {
               const cp = copyPool(it, new Set([...chosen, ...usedCopies]));
-              const c = ascendCost(it, B);
-              if (cp.length && c.gems <= gems && c.gold <= gold) tryAct('ascend', () => { it.stars = (it.stars || 0) + 1; }, c.gold, { gems: c.gems, copy: cp[0].uid });
+              const c = ascendCost(it, B), st = it.stars || 0;
+              // from ascendSafeFrom: protected, so a failure costs only gold + Dust; expected cost = cost / chance
+              const p = ASC_CH[st] ?? 0.2, prot = st >= CFG.ascendSafeFrom;
+              const cg = Math.round(prot ? c.gold / p : c.gold), dn = prot ? Math.ceil(ascDust(it, B) / p) : 0;
+              if (cp.length && c.gems <= gems && cg <= gold && dn <= dust) tryAct('ascend', () => { it.stars = st + 1; }, cg, { gems: c.gems, copy: cp[0].uid, dust: dn });
             }
             // elevate: to the current map only the reserved item (CFG.elevateSlots); to earlier maps any item,
             // as long as it doesn't spend the current-map materials the reserved weapon still needs
@@ -1143,7 +1154,7 @@
         const it = target[best.i][best.s];
         const name = B[it.defId].name;
         if (best.kind === 'refine') { it.refine = (it.refine || 0) + 1; ore -= best.ore; oreBuy += best.buy; dust -= best.dust || 0; }
-        else if (best.kind === 'ascend') { it.stars = (it.stars || 0) + 1; gems -= best.gems; usedCopies.add(best.copy); }
+        else if (best.kind === 'ascend') { it.stars = (it.stars || 0) + 1; gems -= best.gems; dust -= best.dust || 0; usedCopies.add(best.copy); }
         else { Object.assign(it, wae(it, best.toMap), { base: it.defId, elev: true, refine: it.refine, stars: it.stars }); bank = best.bank; mats = curTotal(bank); }
         gold -= best.c; cur = E.score(E.evalAll()); // recompute (elevation is measured in damage, not in the score)
         acts.push({ kind: best.kind, hero: best.i, slot: best.s, uid: it.uid, name, to: best.kind === 'refine' ? it.refine : best.kind === 'ascend' ? it.stars : B[it.defId].name, gold: best.c, toMap: best.toMap });
@@ -1367,7 +1378,7 @@
     // ★ copies: for each equipped or candidate item, keeps enough to reach the forge's ★ cap
     const need = new Map();
     const bases = [...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean)), ...items.filter((it) => keep.has(it.uid))];
-    for (const e of bases) { const k = e.defId + '|' + e.rarity; need.set(k, (need.get(k) || 0) + Math.max(0, CFG.forgeMaxStars - (e.stars || 0))); }
+    for (const e of bases) { const k = e.defId + '|' + e.rarity; need.set(k, (need.get(k) || 0) + Math.max(0, starCapOf(e) - (e.stars || 0))); }
     const junk = [];
     let kept = 0;
     for (const it of items) {
@@ -1625,16 +1636,19 @@
         if (kind === 'ascend') {
           const b = it.stars || 0;
           if (b >= a.to) continue;
-          const r = await send({ type: 'ascend', uid: a.uid, protect: false });
+          const prot = b >= CFG.ascendSafeFrom; // protected: a failure keeps the copy and the stones
+          if (prot && (S.getState().save.materials.po_de_forja || 0) - CFG.forgeDustReserve < ascDust(it, GAME.B)) { errs.push(`★ ${a.name}: not enough Dust for a protected ascension`); continue; }
+          const r = await send({ type: 'ascend', uid: a.uid, protect: prot });
           if (r && r.error) { errs.push(`★ ${a.name}: ${r.error}`); continue; }
           await waitFor(() => ((itemOf(a.uid) || {}).stars || 0) > b);
+          if (((itemOf(a.uid) || {}).stars || 0) <= b) { done.ascendMiss = (done.ascendMiss || 0) + 1; continue; } // failed (protected): tries again next round
         } else if (kind === 'refine') {
           // can fail from +5; from +7 up a failure drops 1 level (climbs again). Protected refine
           // (Dust) only from forgeSafeFrom, if within the cap
           let stop = false, ok = false;
           for (let t = 0; t < 30; t++) {
             const b = (itemOf(a.uid) || {}).refine || 0;
-            if (b >= a.to || b >= refCap()) { ok = true; break; }
+            if (b >= a.to || b >= refCapOf(itemOf(a.uid))) { ok = true; break; }
             if (!(await ensureOre(list, a, b))) { errs.push('no ore (and no gold to buy it)'); stop = true; break; }
             const safe = b >= CFG.forgeSafeFrom;
             if (safe && (S.getState().save.materials.po_de_forja || 0) - CFG.forgeDustReserve < refDust(itemOf(a.uid), GAME.B)) { errs.push(`protected refine ${a.name}: not enough Dust`); break; }
@@ -3535,7 +3549,7 @@
     if (save.smithReforge) keep.add(save.smithReforge.uid);
     const need = new Map();
     const bases = [...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean)), ...items.filter((it) => keep.has(it.uid))];
-    for (const e of bases) { const k = e.defId + '|' + e.rarity; need.set(k, (need.get(k) || 0) + Math.max(0, CFG.forgeMaxStars - (e.stars || 0))); }
+    for (const e of bases) { const k = e.defId + '|' + e.rarity; need.set(k, (need.get(k) || 0) + Math.max(0, starCapOf(e) - (e.stars || 0))); }
     const out = [];
     const teamCls = new Set([...save.heroes, ...(save.roster || [])].map((h) => h.classId)); // team + reserve
     for (const it of [...items].sort((a, b) => b.rarity - a.rarity || (b.refine || 0) - (a.refine || 0))) {

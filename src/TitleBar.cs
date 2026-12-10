@@ -107,7 +107,7 @@ namespace SoulForgeDesktop
                         var open = Program.OpenTabs();
                         bool other = act != null && act != Program.Profile && open.Contains(act);
                         foreach (var q in open) if (q != Program.Profile && q != act && !Program.IsRunning(q)) Program.Launch(q, true);
-                        if (other && !Program.IsRunning(act)) { WriteTabPos(); Program.Launch(act, false, Program.Profile, false); }
+                        if (other && !Program.IsRunning(act)) { if (launchedHidden) Program.Launch(act, true); else { WriteTabPos(); Program.Launch(act, false, Program.Profile, false); } } // started in the tray: every tab stays hidden
                     }
                 }
                 if (tabFrom != null) Program.Signal(Program.TabAwayEventFor(tabFrom)); // took its place: it hides
