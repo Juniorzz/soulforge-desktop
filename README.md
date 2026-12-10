@@ -137,6 +137,15 @@ Game messages show in English, through the game's own dictionary.
   - This check runs only when your heroes change, and takes about half a minute.
   - Fusions that still lack partners no longer hold heroes back from other uses.
 
+### Upgrades, market, updates (3.79–3.80, app 1.1.x)
+
+- **Weapons first:** weapon upgrades count 1.5× when the forge picks where to spend (damage clears stages faster); the rest goes to the piece with the most gain per gold.
+- **Ascension to ★10** on every piece (the game's cap). Up to ★3 it never fails; from there the protected ascension is used (a failure keeps the copy and the stones; only gold and Tempering Dust are spent). Ascension needs a copy of the same item and rarity in the bag, which the cleaner now keeps.
+- **Refine to the game's cap:** +10, plus 1 per ★ (protected refine from +11).
+- **Market:** auto-buys any piece with a 5%+ power gain; all buys of a round together cost at most 10% of your gold (including their forging), and weapons rank first when that can't cover everything. The market is read only while the party is already at the Camp or in town (forge and potion trips); never a trip just for it.
+- **Game updates first:** on the game's update screen the optimizer stops sending commands and clicks Reload at once. Every 5 min it also checks whether a new game version was deployed; if so, the game reloads on it before anything else runs.
+- **App updates never interrupt work:** a new optimizer reloads the game, and a new app restarts all accounts, only once the optimizer is idle (not mid-fusion, mid-trip or in a dungeon).
+- **Always on the taskbar:** closing the window minimizes it; quit from the tray menu. Starts with Windows or after an update open minimized, with every tab.
 ### Safety for heroes, compositions, potions (3.74–3.78)
 
 - Heroes used up by fusions or level transfers: a hard check right before each one refuses it if the hero is any of these:

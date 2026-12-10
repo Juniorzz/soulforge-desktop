@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.80.1
+// @version      3.80.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.80.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.80.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -93,8 +93,8 @@
     fragBuyShare: 0.5,      // Black Market: a party hero's missing class fragment is bought (gold only) for up to half the spare gold
     bmBuyShare: 0.1,        // Black Market: buys a gold upgrade on its own when it costs at most 10% of your gold
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
-    bmBuyMinGain: 0.05,     // …and buys on its own only WEAPONS, at most bmBuyShare of your gold (with their forge), for 5%+ more power
-    bmBuySlots: ['weapon'], // (damage is what clears higher stages faster); everything else is only reported
+    bmBuyMinGain: 0.05,     // …and buys on its own any piece with 5%+ more power, all buys of a round together costing at
+                            // most bmBuyShare of your gold (with their forge); weapons rank 1.5× (weaponFirst), so they win when gold is short
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
@@ -3479,11 +3479,16 @@
     if (BM_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
     BM_BUYING = true;
     try {
-      for (const x of BM.list) {
-        const o = x.o, gold = liveSave().gold || 0;
+      // one budget per round (bmBuyShare of the gold now); weapons first when it can't cover everything
+      let budget = (liveSave().gold || 0) * CFG.bmBuyShare;
+      const ranked = [...BM.list].sort((a, b) => b.gain * (b.slot === 'weapon' ? CFG.weaponFirst : 1) - a.gain * (a.slot === 'weapon' ? CFG.weaponFirst : 1));
+      const slotsTaken = new Set();
+      for (const x of ranked) {
+        const o = x.o;
         if (o.currency !== 'gold' || !o.marketId || o.mine) continue; // Souls are never spent
         const need = o.price + (x.forge ? x.forge.gold || 0 : 0);
-        if (!CFG.bmBuySlots.includes(x.slot) || need > gold * CFG.bmBuyShare || x.gain < CFG.bmBuyMinGain) continue; // weapons only, cheap, a real gain
+        if (need > budget || x.gain < CFG.bmBuyMinGain || slotsTaken.has(x.hero + '|' + x.slot)) continue; // cheap, a real gain, one per slot
+        budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: 'gold', marketId: o.marketId } });
         await sleep(800);
         const msg = r && r.error ? `Market: couldn't buy ${itemName(o.item).replace(/<[^>]+>/g, '')} (${gameMsg(r.error)})`
