@@ -1,0 +1,7 @@
+dist/
+release-out/
+.packages/
+.update/
+assets/
+*.old
+bug-report-*.md
