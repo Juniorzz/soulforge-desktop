@@ -1,12 +1,12 @@
-﻿# Publishes a new version to GitHub Releases; every copy of the app updates itself from there.
+# Publishes a new version to GitHub Releases; every copy of the app updates itself from there.
 #   .\release.ps1 -Notes "What changed"
-# - Builds (this quits your running copy; start it again afterwards).
+# - Builds into release-build\ (your running copy in dist\ is left alone; it updates itself like everyone's).
 # - The app's version is AppVersion in src\Updater.cs; the optimizer's is VERSION in optimizer.user.js.
 # - When the app's source didn't change since the last release, the previous release's exe and DLLs are reused
 #   byte for byte, so friends' apps only reload the optimizer instead of restarting (each build of the exe differs).
 param([string]$Notes = '')
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot; $dist = Join-Path $root 'dist'
+$root = $PSScriptRoot; $dist = Join-Path $root 'release-build'
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 $repo = (Get-Content (Join-Path $root 'update-source.txt') -Raw).Trim()
 $app = [regex]::Match((Get-Content "$root\src\Updater.cs" -Raw), 'AppVersion = "([^"]+)"').Groups[1].Value
@@ -18,7 +18,7 @@ $sha = { param($p) (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 $srcHash = (($(Get-ChildItem "$root\src" -File | Sort-Object Name) + (Get-Item "$root\build.ps1")) | ForEach-Object { & $sha $_.FullName }) -join ''
 $srcHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($srcHash))).Replace('-', '').ToLowerInvariant()
 
-& "$root\build.ps1" | Out-Null
+& "$root\build.ps1" -Out $dist | Out-Null
 $bins = 'SoulForgeDesktop.exe', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll'
 $prev = $null
 try { $prev = gh release view --repo $repo --json tagName,assets | ConvertFrom-Json } catch { }

@@ -1,4 +1,4 @@
-﻿// Automatic updates from GitHub Releases (C# 5: no interpolation, no ?.).
+// Automatic updates from GitHub Releases (C# 5: no interpolation, no ?.).
 //
 // The release holds manifest.json { "version": "1.1.0", "files": { "<name>": { "sha256": "...", "size": n } } } and the
 // files themselves as assets. A file is replaced only when its SHA-256 differs from the local one, is downloaded over
@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.1";
+        public const string AppVersion = "1.1.2";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -68,7 +68,7 @@ namespace SoulForgeDesktop
                 debounce.Tick += delegate {
                     debounce.Stop();
                     string h = Sha256File(Path.Combine(ExeDir, "optimizer.user.js"));
-                    if (h.Length > 0 && h != scriptHashLoaded) { scriptHashLoaded = h; AddRecent("Optimizer updated: reloading"); ReloadAll(); }
+                    if (h.Length > 0 && h != scriptHashLoaded) { scriptHashLoaded = h; ReloadWhenIdle(); }
                 };
                 FileSystemEventHandler on = delegate { try { BeginInvoke((Action)delegate { debounce.Stop(); debounce.Start(); }); } catch { } };
                 scriptWatch.Changed += on; scriptWatch.Created += on; scriptWatch.Renamed += delegate { try { BeginInvoke((Action)delegate { debounce.Stop(); debounce.Start(); }); } catch { } };
@@ -76,7 +76,21 @@ namespace SoulForgeDesktop
             }
             catch { }
             // only the main account checks GitHub (the others pick the files up from disk)
-            if (Program.Profile.Length != 0) return;
+            if (Program.Profile.Length != 0)
+            {
+                // new app files are in place: this account closes at its next idle moment, then the main one restarts all
+                var flagTimer = new System.Windows.Forms.Timer { Interval = 15000 };
+                flagTimer.Tick += async delegate {
+                    if (!File.Exists(RestartFlag)) return;
+                    flagTimer.Stop();
+                    AddRecent("App updated: closing when the optimizer is idle");
+                    await WaitIdle(60);
+                    Quit();
+                };
+                flagTimer.Start();
+                return;
+            }
+            try { File.Delete(RestartFlag); } catch { } // a leftover from an interrupted update
             updTimer = new System.Windows.Forms.Timer { Interval = 90 * 1000 };
             updTimer.Tick += delegate { updTimer.Interval = 6 * 3600 * 1000; if (cfg.Bool("autoUpdate", true)) CheckUpdates(false); };
             updTimer.Start();
@@ -95,8 +109,18 @@ namespace SoulForgeDesktop
                 AddRecent(msg);
                 if (msg.StartsWith("restart:"))
                 {
-                    Notify("SoulForge Desktop updated", msg.Substring(8) + ". Restarting all accountsâ€¦", false);
-                    await Task.Delay(3000);
+                    // never mid-work: each account finishes what it's doing (a fusion, a trip, a dungeon), closes, then all restart
+                    Notify("SoulForge Desktop updated", msg.Substring(8) + ". Restarting once the optimizer is idle.", false);
+                    try { File.WriteAllText(RestartFlag, DateTime.UtcNow.ToString("o")); } catch { }
+                    await WaitIdle(60);
+                    var sw = Stopwatch.StartNew();
+                    while (sw.Elapsed.TotalMinutes < 30)
+                    {
+                        bool others = false;
+                        foreach (var p in Program.ListProfiles()) if (p != Program.Profile && Program.IsRunning(p)) { others = true; break; }
+                        if (!others) break;
+                        await Task.Delay(5000);
+                    }
                     RestartAllForUpdate();
                 }
                 else Notify("SoulForge Desktop", msg, false);
@@ -107,6 +131,47 @@ namespace SoulForgeDesktop
                 if (manual) Notify("Updates", "Couldn't check for updates: " + ex.Message, true);
             }
             finally { updBusy = false; }
+        }
+
+        static string RestartFlag { get { return Path.Combine(ExeDir, ".update", "restart"); } }
+        bool reloadPending;
+
+        /// <summary>True while the optimizer is mid-work (fusing, forging, a town trip…) or the party is in a dungeon.</summary>
+        async Task<bool> PageBusy()
+        {
+            try
+            {
+                if (web == null || web.CoreWebView2 == null) return false;
+                string r = await web.CoreWebView2.ExecuteScriptAsync("(()=>{try{const D=window.__sfoDebug,s=D&&D.liveSave&&D.liveSave();return !!(window.__sfoWork||(s&&s.dungeon))}catch(e){return false}})()");
+                return r == "true";
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Waits until the optimizer has been idle for two checks in a row (10 s apart), at most maxMin minutes.</summary>
+        async Task WaitIdle(int maxMin)
+        {
+            var sw = Stopwatch.StartNew();
+            int calm = 0;
+            while (sw.Elapsed.TotalMinutes < maxMin)
+            {
+                if (await PageBusy()) calm = 0; else if (++calm >= 2) return;
+                await Task.Delay(10000);
+            }
+        }
+
+        /// <summary>A new optimizer is on disk: reload the game with it once the current work is done.</summary>
+        async void ReloadWhenIdle()
+        {
+            if (reloadPending) return;
+            reloadPending = true;
+            try
+            {
+                AddRecent("Optimizer updated: reloading when it's idle");
+                await WaitIdle(60);
+                ReloadAll();
+            }
+            finally { reloadPending = false; }
         }
 
         /// <summary>Returns null (nothing new), "restart:&lt;text&gt;" (binaries replaced) or a text (script only).</summary>
@@ -195,6 +260,7 @@ namespace SoulForgeDesktop
             }
             Thread.Sleep(1500); // the engine's helper processes finish writing
             foreach (string f in Directory.GetFiles(ExeDir, "*.old")) try { File.Delete(f); } catch { }
+            try { File.Delete(RestartFlag); } catch { }
         }
     }
 }

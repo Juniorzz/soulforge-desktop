@@ -1,8 +1,9 @@
 # Builds SoulForge Desktop with the C# compiler that ships with Windows (.NET Framework 4.8). No SDK needed.
 # Output: dist\ (SoulForgeDesktop.exe + 3 Microsoft WebView2 DLLs + optimizer.user.js)
+param([string]$Out = '')  # release.ps1 builds into its own folder, so the running app is left alone
 $ErrorActionPreference = 'Stop'
 $root   = $PSScriptRoot
-$dist   = Join-Path $root 'dist'
+$dist   = if ($Out) { $Out } else { Join-Path $root 'dist' }
 $ver    = '1.0.4370.26'                       # pinned WebView2 SDK version
 $pkg    = Join-Path $root ".packages\webview2.$ver"
 

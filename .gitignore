@@ -5,3 +5,4 @@ release-out/
 assets/
 *.old
 bug-report-*.md
+release-build/

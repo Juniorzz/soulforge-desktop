@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.78.0
+// @version      3.79.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.78.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.79.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -241,7 +241,8 @@
   //  - more than CFG.guardMaxPerMin actions go out in a minute (a runaway loop; the normal pace is at most ~400).
   // Clicking the Optimizer button resumes (the app's pause lifts by itself when the other window closes).
   const GUARD = { reason: '', fails: 0, times: [] };
-  const pausedWhy = () => window.__sfdPause || GUARD.reason;
+  let GAME_UPD = ''; // set while the game itself is updating: nothing runs until the new version is loaded
+  const pausedWhy = () => window.__sfdPause || GUARD.reason || GAME_UPD;
   // the Auto button: when paused, nothing runs on its own (gear, forge, market, tactics upkeep, the Advisor); your clicks still work
   const autoPaused = () => !lsGet('sfOtim.adv.on', true);
   let onGuardTrip = () => {};
@@ -3901,9 +3902,11 @@
 
   // for testing in the console: __sfoDebug.runOptimize()
   // ================================================================== server updates, away summary
-  // "Server is updating… Reload": the party keeps hunting on the server, so the sooner the page comes back, the sooner
-  // automatic play resumes. The button is clicked after 20 s, then with a growing wait (40 s, 80 s… up to 5 min) if
-  // the server isn't back yet; the wait resets once the game is running again.
+  // Game updates come first: the optimizer never acts on an outdated game.
+  //  - "Server is updating… Reload": everything stops at once (no new game commands) and Reload is clicked right
+  //    away, then with a growing wait (20 s, 40 s… up to 5 min) while the server is still down.
+  //  - A new game version deployed while this page runs the old one: found by checking the game's page every 5 min
+  //    (its script file names change with each version); everything stops and the game reloads on the new version.
   {
     const RX_UPD = /server is updating|servidor (est[aá] )?(se )?atualizando|new version of soulforge|nova vers[aã]o/i, RX_RELOAD = /^\s*(reload|recarregar)\s*$/i;
     const KEY = 'sfo.reloadTry';
@@ -3917,11 +3920,28 @@
     setInterval(() => {
       const btnR = [...document.querySelectorAll('button')].find((b) => RX_RELOAD.test(b.textContent || '') && b.offsetParent && RX_UPD.test((b.closest('div') && b.closest('div').parentElement || document.body).innerText || ''));
       if (!btnR) { if (liveSave() && sessionStorage.getItem(KEY)) sessionStorage.removeItem(KEY); return; }
+      GAME_UPD = 'the game is updating';
       const st = JSON.parse(sessionStorage.getItem(KEY) || 'null') || { n: 0, seen: Date.now() };
-      if (!sessionStorage.getItem(KEY)) { sessionStorage.setItem(KEY, JSON.stringify(st)); doing('The server is updating: reloading the game in 20 s'); }
-      const wait = Math.min(300, 20 * 2 ** st.n) * 1000;
+      if (!sessionStorage.getItem(KEY)) { sessionStorage.setItem(KEY, JSON.stringify(st)); doing('The game is updating: reloading it first, the optimizer waits'); }
+      const wait = st.n ? Math.min(300, 10 * 2 ** st.n) * 1000 : 0;
       if (Date.now() - st.seen >= wait) { st.n++; st.seen = Date.now(); sessionStorage.setItem(KEY, JSON.stringify(st)); btnR.click(); }
     }, 5000);
+    // a new game version on the server: the page's module script names (assets/index-<hash>.js) differ
+    const mine = () => [...document.querySelectorAll('script[src*="/assets/"]')].map((s) => new URL(s.src, location.href).pathname).sort().join(' ');
+    const loaded = mine();
+    if (loaded) setInterval(async () => {
+      if (GAME_UPD) return;
+      try {
+        const html = await (await fetch(location.origin + '/?v=' + Date.now(), { cache: 'no-store' })).text();
+        const live = [...html.matchAll(/<script[^>]+src="([^"]*\/assets\/[^"]+)"/g)].map((m) => new URL(m[1], location.href).pathname).sort().join(' ');
+        if (live && live !== loaded) {
+          GAME_UPD = 'a new game version is out';
+          doing('A new game version is out: reloading the game first, the optimizer waits');
+          log('game update', loaded, '→', live);
+          setTimeout(() => location.reload(), 1500);
+        }
+      } catch (_) { /* offline: the next check */ }
+    }, 5 * 60 * 1000);
   }
 
   // ================================================================== Advisor
@@ -3962,7 +3982,7 @@
   const mapName = (m) => tr((GAME.MAPS[m] || {}).name || m);
   let TRAVEL = null, DGN = null, GROW = null, ADV_RUNNING = false;
   const isTownNow = () => { const st = store() && store().getState(); const m = st && GAME && GAME.MAPS[st.mapId]; return !!(m && m.town); };
-  const sendCmd = async (cmd) => { await clickPause(); const r = await store().getState().send(cmd); await sleep(CFG.cmdDelayMs); return r || {}; };
+  const sendCmd = async (cmd) => { if (GAME_UPD) return { error: GAME_UPD }; await clickPause(); const r = await store().getState().send(cmd); await sleep(CFG.cmdDelayMs); return r || {}; };
   const waitUntil = async (ok, secs) => { for (let t = 0; t < secs * 5 && !ok(); t++) await sleep(200); return ok(); };
 
   /** Team strength of a save (log scale, same score the gear optimizer uses; gear re-fitted for fairness). */

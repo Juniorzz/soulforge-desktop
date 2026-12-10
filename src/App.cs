@@ -564,7 +564,7 @@ namespace SoulForgeDesktop
                     // troubleshooting only: SFD_DEBUGPORT=9333 exposes DevTools on localhost
                     string dbg = Environment.GetEnvironmentVariable("SFD_DEBUGPORT");
                     int port;
-                    if (int.TryParse(dbg, out port) && port > 1024) opts.AdditionalBrowserArguments += " --remote-debugging-port=" + port;
+                    if (int.TryParse(dbg, out port) && port > 1024) opts.AdditionalBrowserArguments += " --remote-debugging-port=" + (port + Math.Max(0, Program.ListProfiles().IndexOf(Program.Profile))); // one port per account: main 9333, the next 9334…
                     env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(DataDir, "WebView2"), opts);
                 }
                 web = new WebView2();
