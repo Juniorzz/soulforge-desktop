@@ -1,4 +1,4 @@
-# Publishes a new version to GitHub Releases; every copy of the app updates itself from there.
+﻿# Publishes a new version to GitHub Releases; every copy of the app updates itself from there.
 #   .\release.ps1 -Notes "What changed"
 # - Builds (this quits your running copy; start it again afterwards).
 # - The app's version is AppVersion in src\Updater.cs; the optimizer's is VERSION in optimizer.user.js.
@@ -49,5 +49,6 @@ Remove-Item $zipDir -Recurse -Force
 
 $assets = Get-ChildItem $out -File | ForEach-Object { $_.FullName }
 if (-not $Notes) { $Notes = "SoulForge Desktop $app, optimizer $opt" }
-gh release create $tag @assets --repo $repo --title "SoulForge Desktop $app · optimizer $opt" --notes $Notes --latest
+gh release create $tag @assets --repo $repo --title "SoulForge Desktop $app, optimizer $opt" --notes $Notes --latest
 Write-Host "Released $tag"
+

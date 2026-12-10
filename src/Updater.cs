@@ -1,4 +1,4 @@
-// Automatic updates from GitHub Releases (C# 5: no interpolation, no ?.).
+﻿// Automatic updates from GitHub Releases (C# 5: no interpolation, no ?.).
 //
 // The release holds manifest.json { "version": "1.1.0", "files": { "<name>": { "sha256": "...", "size": n } } } and the
 // files themselves as assets. A file is replaced only when its SHA-256 differs from the local one, is downloaded over
@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.0";
+        public const string AppVersion = "1.1.1";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -95,7 +95,7 @@ namespace SoulForgeDesktop
                 AddRecent(msg);
                 if (msg.StartsWith("restart:"))
                 {
-                    Notify("SoulForge Desktop updated", msg.Substring(8) + ". Restarting all accounts…", false);
+                    Notify("SoulForge Desktop updated", msg.Substring(8) + ". Restarting all accountsâ€¦", false);
                     await Task.Delay(3000);
                     RestartAllForUpdate();
                 }
@@ -173,7 +173,7 @@ namespace SoulForgeDesktop
         /// <summary>New binaries are in place: every account quits, then the main one starts again (it reopens its tabs).</summary>
         void RestartAllForUpdate()
         {
-            try { Process.Start(new ProcessStartInfo(Path.Combine(ExeDir, "SoulForgeDesktop.exe"), "--after-update " + Process.GetCurrentProcess().Id) { UseShellExecute = false }); } catch { return; }
+            try { Process.Start(new ProcessStartInfo(Path.Combine(ExeDir, "SoulForgeDesktop.exe"), "--after-update " + Process.GetCurrentProcess().Id + (Visible ? "" : " --tray")) { UseShellExecute = false }); } catch { return; }
             foreach (var p in Program.ListProfiles())
                 if (p != Program.Profile) try { using (var ev = EventWaitHandle.OpenExisting(Program.QuitEventFor(p))) ev.Set(); } catch { }
             Quit();
