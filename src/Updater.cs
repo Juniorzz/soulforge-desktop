@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.4";
+        public const string AppVersion = "1.1.5";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -75,22 +75,22 @@ namespace SoulForgeDesktop
                 scriptWatch.EnableRaisingEvents = true;
             }
             catch { }
+            // new app files are in place (the flag names their version): every account restarts itself onto them at its
+            // own idle moment, so none waits for another or sits closed while another one is busy
+            // (an account that restarted for an update never restarts again for that same flag: no loop, whatever it says)
+            string flagAtStart = StartedByUpdate ? FlagVersion() : null;
+            var flagTimer = new System.Windows.Forms.Timer { Interval = 15000 };
+            flagTimer.Tick += async delegate {
+                string v = FlagVersion();
+                if (v == null || v == AppVersion || v == flagAtStart) return;
+                flagTimer.Stop();
+                AddRecent("App updated to v" + v + ": restarting this account when the optimizer is idle");
+                await WaitIdle(60);
+                RestartSelf();
+            };
+            flagTimer.Start();
             // only the main account checks GitHub (the others pick the files up from disk)
-            if (Program.Profile.Length != 0)
-            {
-                // new app files are in place: this account closes at its next idle moment, then the main one restarts all
-                var flagTimer = new System.Windows.Forms.Timer { Interval = 15000 };
-                flagTimer.Tick += async delegate {
-                    if (!File.Exists(RestartFlag)) return;
-                    flagTimer.Stop();
-                    AddRecent("App updated: closing when the optimizer is idle");
-                    await WaitIdle(60);
-                    Quit();
-                };
-                flagTimer.Start();
-                return;
-            }
-            try { File.Delete(RestartFlag); } catch { } // a leftover from an interrupted update
+            if (Program.Profile.Length != 0) return;
             updTimer = new System.Windows.Forms.Timer { Interval = 90 * 1000 };
             updTimer.Tick += delegate { updTimer.Interval = 6 * 3600 * 1000; if (cfg.Bool("autoUpdate", true)) CheckUpdates(false); };
             updTimer.Start();
@@ -109,19 +109,11 @@ namespace SoulForgeDesktop
                 AddRecent(msg);
                 if (msg.StartsWith("restart:"))
                 {
-                    // never mid-work: each account finishes what it's doing (a fusion, a trip, a dungeon), closes, then all restart
-                    Notify("SoulForge Desktop updated", msg.Substring(8) + ". Restarting once the optimizer is idle.", false);
-                    try { File.WriteAllText(RestartFlag, DateTime.UtcNow.ToString("o")); } catch { }
-                    await WaitIdle(60);
-                    var sw = Stopwatch.StartNew();
-                    while (sw.Elapsed.TotalMinutes < 30)
-                    {
-                        bool others = false;
-                        foreach (var p in Program.ListProfiles()) if (p != Program.Profile && Program.IsRunning(p)) { others = true; break; }
-                        if (!others) break;
-                        await Task.Delay(5000);
-                    }
-                    RestartAllForUpdate();
+                    // never mid-work: each account (this one too, through its flag timer) finishes what it's doing (a fusion,
+                    // a trip, a dungeon) and restarts itself onto the new files
+                    var mv = System.Text.RegularExpressions.Regex.Match(msg, @"v(\d+(?:\.\d+)+)");
+                    Notify("SoulForge Desktop updated", msg.Substring(8) + ". Each account restarts once its optimizer is idle.", false);
+                    try { File.WriteAllText(RestartFlag, mv.Success ? mv.Groups[1].Value : "new"); } catch { }
                 }
                 else Notify("SoulForge Desktop", msg, false);
             }
@@ -235,32 +227,29 @@ namespace SoulForgeDesktop
             }
         }
 
-        /// <summary>New binaries are in place: every account quits, then the main one starts again (it reopens its tabs).</summary>
-        void RestartAllForUpdate()
+        /// <summary>New binaries are in place: this account starts again on them.</summary>
+        static string FlagVersion() { try { string v = File.ReadAllText(RestartFlag).Trim(); return v.Length > 0 ? v : null; } catch { return null; } }
+        void RestartSelf()
         {
-            try { Process.Start(new ProcessStartInfo(Path.Combine(ExeDir, "SoulForgeDesktop.exe"), "--after-update " + Process.GetCurrentProcess().Id + (Visible && WindowState != FormWindowState.Minimized ? "" : " --min")) { UseShellExecute = false }); } catch { return; }
-            foreach (var p in Program.ListProfiles())
-                if (p != Program.Profile) try { using (var ev = EventWaitHandle.OpenExisting(Program.QuitEventFor(p))) ev.Set(); } catch { }
+            // comes back the way it was: in front, minimized on the taskbar, or hidden behind another tab
+            string how = !Visible ? " --tray" : WindowState == FormWindowState.Minimized ? " --min" : "";
+            string a = (Program.Profile.Length == 0 ? "" : "--profile \"" + Program.Profile + "\" ") + "--after-update " + Process.GetCurrentProcess().Id + how;
+            try { Process.Start(new ProcessStartInfo(Path.Combine(ExeDir, "SoulForgeDesktop.exe"), a) { UseShellExecute = false }); } catch { return; }
             Quit();
         }
 
-        /// <summary>Started by an update: waits (up to 90 s) for every old copy to close before opening.</summary>
+        /// <summary>Started by an update: waits (up to 90 s) for this account's old copy to close before opening.</summary>
+        public static bool StartedByUpdate;
         public static void WaitForOldCopies(string[] args)
         {
             int i = Array.IndexOf(args, "--after-update");
             if (i < 0) return;
-            var sw = Stopwatch.StartNew();
-            int me = Process.GetCurrentProcess().Id;
-            while (sw.Elapsed.TotalSeconds < 90)
-            {
-                bool any = false;
-                foreach (var p in Process.GetProcessesByName("SoulForgeDesktop")) if (p.Id != me) { any = true; break; }
-                if (!any) break;
-                Thread.Sleep(500);
-            }
+            StartedByUpdate = true;
+            int pid;
+            if (i + 1 < args.Length && int.TryParse(args[i + 1], out pid))
+                try { using (var old = Process.GetProcessById(pid)) old.WaitForExit(90000); } catch { } // only this account's old copy
             Thread.Sleep(1500); // the engine's helper processes finish writing
-            foreach (string f in Directory.GetFiles(ExeDir, "*.old")) try { File.Delete(f); } catch { }
-            try { File.Delete(RestartFlag); } catch { }
+            foreach (string f in Directory.GetFiles(ExeDir, "*.old")) try { File.Delete(f); } catch { } // the last account to restart frees them
         }
     }
 }

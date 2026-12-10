@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.80.2
+// @version      3.81.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.80.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.81.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -158,7 +158,8 @@
     traitKeepGain: 0.01,    // a bench hero whose trait would add 1%+ to a party hero is kept as a trait carrier
     traitKeepMax: 8,        // at most this many carriers (the best one per trait)
     futureLevels: 12, // look-ahead for rarer stored heroes: simulate this many levels above the party
-    usesMaps: 3, // a hero has a use if a strong lineup on the current map or the next 3 needs them
+    usesMaps: 3, // a hero has a use if a strong lineup on the current map or the next 3 needs them…
+    usesComfyBoss: 0.8, // …stopping at the first map ahead the best lineup can't beat comfortably (no wipes, boss 8/10)
     usesMargin: 0.03, // strong = within 3% of that map's best lineup (team score)
     chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
@@ -176,6 +177,8 @@
   const LS = { roles: 'sfOtim.roles', focus: 'sfOtim.focus', auto: 'sfOtim.auto', autoForge: 'sfOtim.autoForge', autoClean: 'sfOtim.autoClean' };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // hands the thread back to the game for one turn, without the 4 ms floor browsers put on chained zero timers
+  const yieldNow = () => new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
   const clickPause = () => sleep(CFG.clickPauseMs[0] + Math.random() * (CFG.clickPauseMs[1] - CFG.clickPauseMs[0]));
   const log = (...a) => console.log('%c[Optimizer]', 'color:#e0a040', ...a);
   const lsGet = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (_) { return d; } };
@@ -2976,11 +2979,13 @@
     };
 
     // gear → skill points (simulated heroes: all of them; others: their free points) → gear again → score
-    const score = (lineup) => {
+    const score = async (lineup) => {
       const { vs, out, inc, pets, invest } = virtual(lineup);
       let r = optimize(vs, roles, focus, refOverride);
       vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
+      await yieldNow(); // lets the game run between the three steps (each is ~15-50 ms)
       for (const s of optimizeSkills(vs, roles, focus, r.final, true)) vs.heroes[s.hero].skillPts = { ...(s.keep || {}) };
+      await yieldNow();
       r = optimize(vs, roles, focus, refOverride);
       vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
       const used = new Set(vs.heroes.flatMap((h) => SLOTS.map((s) => h.equipment[s] && h.equipment[s].uid)).filter(Boolean));
@@ -2996,9 +3001,9 @@
 
     const res = [];
     for (let i = 0; i < lineups.length; i++) {
-      try { res.push(score(lineups[i])); } catch (e) { log('party planner: lineup skipped', e); }
+      try { res.push(await score(lineups[i])); } catch (e) { log('party planner: lineup skipped', e); }
       if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length})`);
-      await sleep(0); // one lineup at a time, so the game never stalls
+      await yieldNow(); // one lineup at a time, so the game never stalls
     }
     const cur = res.find((r) => !r.inc.length);
     if (!cur) throw new Error("couldn't score the current party");
@@ -4693,7 +4698,15 @@
     }
     return out;
   };
-  const keepUids = () => new Set([...(PARTY ? PARTY.finals.flatMap((f) => f.inc.map((h) => h.uid)) : []), ...(USES ? USES.set : []), ...roleGuards()]);
+  const keepUids = () => new Set([...(PARTY ? PARTY.finals.flatMap((f) => f.inc.map((h) => h.uid)) : []), ...usesKeep(), ...roleGuards()]);
+  // who the last "who has a use" answer protects. It may be older than the roster (it's kept across restarts and
+  // fusions don't wait for a new one): any hero it didn't judge, or whose rarity changed since, counts as useful
+  function usesKeep() {
+    const s = liveSave(), out = new Set(USES ? USES.set : []);
+    const seen = USES && USES.judged ? USES.judged : null;
+    for (const h of s ? [...s.heroes, ...(s.roster || [])] : []) if (!seen || seen[h.uid] !== h.rarity) out.add(h.uid);
+    return out;
+  }
   /**
    * Who has a use: each map's monsters bring their own elements, so a hero who's weak here can be the best pick on
    * the next map. Every lineup is scored (gear re-fitted, the gear optimizer's team score, which counts the map's
@@ -4702,7 +4715,11 @@
    * Also useful: a lineup within the same margin of the best simulated XP/h there (real combat, no more wipes).
    * Runs only when the heroes change (about 10-30 s per map).
    */
-  let USES = null;
+  // the answer is saved, so a restart (an update, a reboot) reuses it instead of redoing the whole step
+  let USES = (() => {
+    const u = lsGet('sfo.uses', null);
+    return u && u.v === VERSION ? { ...u, set: new Set(u.set) } : null;
+  })();
   async function heroUses(say) {
     const live = liveSave();
     const sig = advSig(live).split('|').slice(0, 2).join('|');
@@ -4712,6 +4729,8 @@
     const maps = [...new Set([live.lastHuntMap || live.mapId, ...order.slice(i, i + 1 + CFG.usesMaps)])].filter((m) => GAME.MAPS[m]);
     const lv = live.heroes.map((h) => h.baseLevel).sort((a, b) => a - b), L2 = lv[Math.floor((lv.length - 1) / 2)] + CFG.futureLevels;
     const set = new Set(live.heroes.map((h) => h.uid)), why = {};
+    const judged = Object.fromEntries([...live.heroes, ...(live.roster || [])].map((h) => [h.uid, h.rarity]));
+    const done = [];
     for (const m of maps) {
       say(`Who's useful on ${mapName(m)}?`);
       const s = clone(live); s.mapId = m; s.lastHuntMap = m;
@@ -4723,8 +4742,14 @@
       const minW = Math.min(...hunted.map((f) => f.hunt.wipes));
       const ok = P.finals.filter((f) => f.t >= top - CFG.usesMargin || (f.hunt && f.hunt.wipes <= minW && f.hunt.xph >= bestX * (1 - CFG.usesMargin)));
       for (const f of ok) for (const h of f.vs.heroes) { set.add(h.uid); (why[h.uid] = why[h.uid] || new Set()).add(mapName(m)); }
+      done.push(m);
+      // your rule: a map ahead that even the best lineup (CFG.futureLevels levels up) can't beat comfortably (no wipes,
+      // the stage boss won 8 times in 10) ends the look-ahead: the maps after it are further still
+      const comfy = hunted.some((f) => f.hunt.wipes === 0 && f.boss && f.boss.runs && f.boss.wins / f.boss.runs >= CFG.usesComfyBoss);
+      if (m !== (live.lastHuntMap || live.mapId) && hunted.length && !comfy) break;
     }
-    USES = { sig, set, maps: maps.map(mapName), why: Object.fromEntries(Object.entries(why).map(([u, v]) => [u, [...v]])), at: Date.now() };
+    USES = { sig, set, maps: done.map(mapName), why: Object.fromEntries(Object.entries(why).map(([u, v]) => [u, [...v]])), at: Date.now(), judged, v: VERSION };
+    lsSet('sfo.uses', { ...USES, set: [...set] });
     return USES;
   }
 
@@ -4889,7 +4914,7 @@
   const hasTwin = (s, h, skip) => [...s.heroes, ...(s.roster || [])].some((o) => o.uid !== h.uid && !skip.has(o.uid) && o.subclassId === h.subclassId && o.rarity >= h.rarity);
   function consumeGuard(uids) {
     const s = liveSave(), roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])];
-    const guard = new Set(roleGuards()), carry = carrySet(), uses = USES ? USES.set : new Set();
+    const guard = new Set(roleGuards()), carry = carrySet(), uses = usesKeep();
     for (const uid of uids) {
       const h = all.find((x) => x.uid === uid); if (!h) continue;
       const role = roleOf(h, roles);
@@ -5026,7 +5051,8 @@
   }
   async function ladderFuse(parts, say) {
     if (!advCfg('fuse', true)) return;
-    await heroUses(say); // who has a use on this map or the next ones is never fodder: know that first
+    if (!USES) await heroUses(say); // who has a use is never fodder: the first time, know that first; later the last answer
+    // is used right away (heroes it didn't judge count as useful) and the lineup step brings it up to date
     say('Looking for traits worth keeping…');
     const cr = await traitCarriers();
     if (cr.fresh && cr.fresh.length) { parts.push('Kept for their traits: ' + cr.fresh.join(', ')); cr.fresh = []; advSet('carrySaid', [...cr.set].slice(-50)); }
