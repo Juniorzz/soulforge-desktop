@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.91.2
+// @version      3.91.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.91.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.91.3'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1479,6 +1479,19 @@
       const b = bestFor.get(h.classId + '|' + slotOf(it));
       return b && b.uid === it.uid && (!e || it.rarity > e.rarity);
     });
+    // set pieces: weak alone, but each one counts toward its set's bonus and elevation brings it to the current tier.
+    // The best copy per set and slot stays while a wearer has that set's subclass, unless they already wear an equal
+    // or better copy of that same piece
+    const bestSet = new Map(); // setId|slot → best bag copy
+    for (const x of items) { const d = B[x.defId]; if (!d.setId) continue; const k = d.setId + '|' + d.slot, cur = bestSet.get(k); if (!cur || better(x, cur)) bestSet.set(k, x); }
+    const setPiece = (it) => {
+      const d = B[it.defId]; if (!d.setId || bestSet.get(d.setId + '|' + d.slot) !== it) return false;
+      return wearers.some((h) => {
+        if (h.subclassId !== d.subclassId) return false;
+        const e = (h.equipment || {})[d.slot], ed = e && B[e.defId];
+        return !(ed && ed.setId === d.setId && !better(it, e));
+      });
+    };
     const transferSource = (it) => (it.refine || it.stars) && worn.some((e) => e.uid !== it.uid && slotOf(e) === slotOf(it)
       && clsOf(e) === clsOf(it) && e.rarity > it.rarity && (e.refine || 0) < (it.refine || 0));
     const junk = [];
@@ -1488,7 +1501,7 @@
       const clean = !it.refine && !it.stars && !(it.level ?? 0);
       const k = it.defId + '|' + it.rarity;
       if (keep.has(it.uid) || it.costume || it.ascendOffer || it.locked || (d.classId && CFG.cleanKeepClasses.includes(d.classId))
-        || maybeUpgrade(it) || transferSource(it)) { kept++; continue; }
+        || maybeUpgrade(it) || setPiece(it) || transferSource(it)) { kept++; continue; }
       if (clean && (need.get(k) || 0) > 0) { need.set(k, need.get(k) - 1); kept++; continue; }
       junk.push({ uid: it.uid, r: it.rarity, name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'), dust: Math.round((1 + d.reqLevel / 6) * (1 + 1.5 * it.rarity)) });
     }
