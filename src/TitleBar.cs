@@ -50,6 +50,9 @@ namespace SoulForgeDesktop
         [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
         [StructLayout(LayoutKind.Sequential)] struct TRACKMOUSEEVENT { public int cbSize; public uint dwFlags; public IntPtr hwndTrack; public uint dwHoverTime; }
         [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+        [StructLayout(LayoutKind.Sequential)] struct WINDOWPLACEMENT { public int length, flags, showCmd, minX, minY, maxX, maxY, normL, normT, normR, normB; }
+        [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
+        [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
         [DllImport("user32.dll")] static extern int GetSystemMetricsForDpi(int index, uint dpi);
@@ -446,6 +449,17 @@ namespace SoulForgeDesktop
         void WriteTabPos()
         {
             Rectangle b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            // a maximized window can remember its normal size on another monitor (maximized on the left screen, last
+            // restored on the right one): the next tab would open on that other monitor. Keep it on the one you see.
+            if (WindowState != FormWindowState.Normal)
+            {
+                var wa = Screen.FromHandle(Handle).WorkingArea;
+                if (!wa.Contains(new Point(b.X + b.Width / 2, b.Y + b.Height / 2)))
+                {
+                    int w = Math.Min(b.Width, wa.Width), h = Math.Min(b.Height, wa.Height);
+                    b = new Rectangle(wa.X + (wa.Width - w) / 2, wa.Y + (wa.Height - h) / 2, w, h);
+                }
+            }
             try
             {
                 File.WriteAllText(Program.TabPosPath, Program.ArgName(Program.Profile) + "\n" + b.X + "," + b.Y + "," + b.Width + "," + b.Height + "," +
@@ -492,6 +506,20 @@ namespace SoulForgeDesktop
             {
                 if (WindowState != FormWindowState.Normal) WindowState = FormWindowState.Normal;
                 Bounds = b;
+                // a hidden window that was maximized keeps Windows' own normal position (maybe on another monitor),
+                // and maximizes there: set that position directly, in workspace coordinates
+                try
+                {
+                    var p = new WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(WINDOWPLACEMENT)) };
+                    if (GetWindowPlacement(Handle, ref p))
+                    {
+                        var ps = Screen.PrimaryScreen; int ox = ps.WorkingArea.X - ps.Bounds.X, oy = ps.WorkingArea.Y - ps.Bounds.Y;
+                        p.normL = b.Left - ox; p.normT = b.Top - oy; p.normR = b.Right - ox; p.normB = b.Bottom - oy;
+                        p.flags = 0; p.showCmd = 0; // SW_HIDE: stays hidden (and cloaked) until Show() below
+                        SetWindowPlacement(Handle, ref p);
+                    }
+                }
+                catch { }
             }
             // maximized windows come up maximized directly (no normal-size frame first)
             if (ok && max) WindowState = FormWindowState.Maximized;
