@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.97.3
+// @version      3.98.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.97.3'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.98.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -154,8 +154,8 @@
     transferMinGain: 0.002, // transfer: only done if the team improves ≥ ~0.2%
     reforgeDustReserve: 50, // reforge: Tempering Dust that is never spent
     reforgeMaxPerRun: 8,    // at most 8 reforges per round
-    reforgeMinExp: 0.0005,  // only reforges if the expected gain per attempt is ≥ ~0.05%…
-    reforgeGoldPerPct: 45000, // …and at least 1% per 45,000 gold of cost (Dust counted as gold): the rate elevations pay
+    reforgeMinExp: 0.0005,  // only reforges if the expected gain per attempt is ≥ ~0.05%…
+    reforgeGoldPerPct: 45000, // …and at least 1% per 45,000 gold of cost (Dust counted as gold): the rate elevations pay
     dustComfort: 5000,      // below 5,000 Dust, each Dust counts as dearer (scarce)
     reforgeSamples: 40,     // simulated rolls per item to estimate the expected gain
     clickPauseMs: [700, 2000], // pause before each command, at a human clicking pace
@@ -193,15 +193,15 @@
     chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeMinRarity: 4, // Bond Runes only protect fusions whose result is Immortal or better (a failed Epic->Legendary costs ~17 chests' worth, a Legendary->Immortal one ~112: each rune saves ~6x more there)
-    bookMinRarity: 4, // Skill Books and Technique Tomes only on Immortal+ heroes: they stay on the hero, so only on keepers
+    bookMinRarity: 4, // Skill Books and Technique Tomes only on Immortal+ heroes: they stay on the hero, so only on keepers
     bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
     bmBagLow: 30,
     bmRepriceH: 24,   // Mara: what the optimizer listed and didn't sell in 24 h is listed again…
     bmRepriceX: 0.8,  // …20% cheaper…
-    bmRepriceMax: 2,  // …twice at most; then it goes back to the bag (shop or Dust) and isn't listed again
-    bmDearRarity: 2,  // Epic+ items…
-    bmDearGold: 250000, // …or listings worth 250,000+ gold (100+ Souls): 5% lower each time instead…
-    bmRepriceXDear: 0.95,
+    bmRepriceMax: 2,  // …twice at most; then it goes back to the bag (shop or Dust) and isn't listed again
+    bmDearRarity: 2,  // Epic+ items…
+    bmDearGold: 250000, // …or listings worth 250,000+ gold (100+ Souls): 5% lower each time instead…
+    bmRepriceXDear: 0.95,
     bmRepriceMaxDear: 6, // …up to 6 times (about 26% lower in all)
     bmSwapX: 1.25,    // window full: a candidate worth 1.25x+ the cheapest listing of ours takes its slot
     soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
@@ -783,7 +783,18 @@
   const roleOf = (hero, roles) => roles[hero.uid] || (hero.classId === 'knight' ? 'tank' : hero.classId === 'healer' ? 'heal' : 'dps');
 
   // ----------------------------------------------------------- optimizer
-  function optimize(save, roles, focus, refOverride) {
+  // The gear and skill searches are generators: optimize() / optimizeSkills() run them straight through, while the
+  // …Async versions pause every SLICE_MS so the page keeps answering clicks (same search, same answer either way).
+  const SLICE_MS = 12, NO_CLK = { end: Infinity };
+  const runGen = (g) => { let r; do r = g.next(); while (!r.done); return r.value; };
+  async function runGenAsync(make) {
+    const clk = { end: 0 }, g = make(clk);
+    for (;;) { clk.end = performance.now() + SLICE_MS; const r = g.next(); if (r.done) return r.value; await yieldNow(); }
+  }
+  const late = (clk) => clk.end !== Infinity && performance.now() > clk.end;
+  const optimize = (save, roles, focus, refOverride) => runGen(optimizeGen(NO_CLK, save, roles, focus, refOverride));
+  const optimizeAsync = (save, roles, focus, refOverride) => runGenAsync((clk) => optimizeGen(clk, save, roles, focus, refOverride));
+  function* optimizeGen(clk, save, roles, focus, refOverride) {
     const { X5, req, B } = GAME;
     const H = save.heroes;
     const role = H.map((h) => roleOf(h, roles));
@@ -803,11 +814,19 @@
     const refInc = refOverride || stats.map((st, i) => st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0))
       / Math.max(0.05, intakeMul(st, copies[i], mix)) / CFG.survHorizonS);
     const aoeTargets = CFG.aoeTargets[focus] ?? 3;
-    const ctxFor = (i, sts) => ({
-      ...teamCtx(sts), hunt: focus !== 'chefe',
-      aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool,
-    });
-    const evalAll = (sts) => sts.map((st, i) => ({ st, m: model(st, copies[i], ctxFor(i, sts)) }));
+    // the party context once per try (it was worked out again for every hero), and a hero whose stats and party
+    // context didn't change keeps its last result (model() depends only on those, and on gear that comes with new stats)
+    const memo = [];
+    const evalAll = (sts) => {
+      const tc = teamCtx(sts);
+      return sts.map((st, i) => {
+        const c = memo[i];
+        if (c && c.st === st && c.a === tc.atkMul && c.g === tc.guard) return { st, m: c.m };
+        const m = model(st, copies[i], { ...tc, hunt: focus !== 'chefe', aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool });
+        memo[i] = { st, a: tc.atkMul, g: tc.guard, m };
+        return { st, m };
+      });
+    };
     const total = (rs) => teamScore(rs, role);
 
     // available items: bag + equipped on active heroes
@@ -830,7 +849,7 @@
     let evals = 0;
     // Sets: the bonus only shows up with 2+ items of the same set, so swapping one item at a time can't
     // see it. For each hero and each set, tries equipping combinations of 2+ items together (from the bag or already his).
-    const setPass = () => {
+    const setPass = function* () {
       let any = false;
       for (let i = 0; i < H.length; i++) {
         if (!active[i]) continue;
@@ -861,6 +880,7 @@
             const rs = evalAll(sts), t = total(rs);
             for (const sl of pick) { if (old[sl]) eq[i][sl] = old[sl]; else delete eq[i][sl]; }
             if (t - curTotal > CFG.minGain && (!best || t > best.t)) best = { pick, t, rs };
+            if (late(clk)) yield;
           }
           if (best) { for (const sl of best.pick) eq[i][sl] = m[sl]; cur = best.rs; curTotal = best.t; any = true; }
         }
@@ -896,6 +916,7 @@
             if (mine) eq[i][slot] = mine; else delete eq[i][slot];
             if (j >= 0) eq[j][slot] = cand;
             if (t - curTotal > CFG.minGain && (!best || t > best.t)) best = { cand, j, t, rs, giveBack };
+            if (late(clk)) yield;
           }
           if (best) {
             eq[i][slot] = best.cand;
@@ -907,7 +928,7 @@
       }
       if (!improved) break;
     }
-    if (!setPass()) break;
+    if (!(yield* setPass())) break;
     }
 
     const changes = [];
@@ -934,7 +955,9 @@
    * For each hero: where to spend the free points (no cost) and whether it's worth resetting and
    * redistributing everything (costs gold). Uses the same objective as the gear, with the final gear.
    */
-  function optimizeSkills(save, roles, focus, finalEq, noReset) { // noReset: skip the paid-reset plan (same free-point result)
+  const optimizeSkills = (save, roles, focus, finalEq, noReset) => runGen(optimizeSkillsGen(NO_CLK, save, roles, focus, finalEq, noReset));
+  const optimizeSkillsAsync = (save, roles, focus, finalEq, noReset) => runGenAsync((clk) => optimizeSkillsGen(clk, save, roles, focus, finalEq, noReset));
+  function* optimizeSkillsGen(clk, save, roles, focus, finalEq, noReset) { // noReset: skip the paid-reset plan (same free-point result)
     const { X5, SK, jn, Fn } = GAME;
     const H = save.heroes;
     const role = H.map((h) => roleOf(h, roles));
@@ -947,23 +970,36 @@
     const refInc = st0.map((st, i) => st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0))
       / Math.max(0.05, intakeMul(st, copies[i], mix)) / CFG.survHorizonS);
     const aoeTargets = CFG.aoeTargets[focus] ?? 2;
+    // only hero `who`'s points change while it's being planned: the game's stats for a hero read that hero alone
+    // (plus party traits, classes and pets, which don't change here), so everyone else's stats are worked out once
+    // per hero instead of on every try, and their result is reused while the party context stays the same
+    let who = -1, fixed = null;
+    const memo = [];
     const evalAll = () => {
-      const sts = copies.map((h) => X5(saveCopy, h));
+      const sts = fixed.slice(); sts[who] = X5(saveCopy, copies[who]);
       const tc = teamCtx(sts), hunt = focus !== 'chefe';
-      return sts.map((st, i) => ({ st, m: model(st, copies[i], { ...tc, hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
+      return sts.map((st, i) => {
+        const c = memo[i];
+        if (i !== who && c && c.st === st && c.a === tc.atkMul && c.g === tc.guard) return { st, m: c.m };
+        const m = model(st, copies[i], { ...tc, hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool });
+        memo[i] = { st, a: tc.atkMul, g: tc.guard, m };
+        return { st, m };
+      });
     };
     const out = [];
-    H.forEach((h, i) => {
-      if (role[i] === 'off') return;
+    for (let i = 0; i < H.length; i++) {
+      const h = H[i];
+      if (role[i] === 'off') continue;
       const ids = jn(h).filter((s) => SK[s] && SK[s].maxLevel > 1);
-      if (!ids.length) return;
+      if (!ids.length) continue;
+      who = i; fixed = copies.map((c) => X5(saveCopy, c));
       const cur = { ...copies[i].skillPts };
       const cap = (s) => SK[s].maxLevel - 1;
       const total = Fn(h);
       const spent = ids.reduce((a, s) => a + (cur[s] || 0), 0);
       const free = Math.max(0, total - spent);
       const run = (p) => { copies[i].skillPts = p; const rs = evalAll(); return { t: teamScore(rs, role), rs }; };
-      const greedy = (start, n) => {
+      const greedy = function* (start, n) {
         let p = { ...start };
         for (let k = 0; k < n; k++) {
           let best = null;
@@ -972,6 +1008,7 @@
             const q = { ...p, [s]: (p[s] || 0) + 1 };
             const r = run(q);
             if (!best || r.t > best.t) best = { t: r.t, q };
+            if (late(clk)) yield;
           }
           if (!best) break;
           p = best.q;
@@ -979,7 +1016,7 @@
         return p;
       };
       // move 1 point from one skill to another until it stops improving
-      const polish = (p) => {
+      const polish = function* (p) {
         let t = run(p).t;
         for (let it = 0; it < 300; it++) {
           let best = null;
@@ -990,6 +1027,7 @@
               const q = { ...p, [a]: p[a] - 1, [b]: (p[b] || 0) + 1 };
               const u = run(q).t;
               if (u > t + 1e-6 && (!best || u > best.u)) best = { u, q };
+              if (late(clk)) yield;
             }
           }
           if (!best) break;
@@ -998,10 +1036,11 @@
         return p;
       };
       const base = run(cur);
-      const keep = free ? greedy(cur, free) : cur; // free: only places the free points
+      const keep = free ? yield* greedy(cur, free) : cur; // free: only places the free points
       const keepR = run(keep);
-      if (noReset) { copies[i].skillPts = cur; out.push({ hero: i, uid: h.uid, free, keep: cleanPts(keep) }); return; }
-      const full = [polish(greedy({}, total)), polish({ ...keep })].map((p) => ({ p, ...run(p) })).sort((a, b) => b.t - a.t)[0];
+      if (noReset) { copies[i].skillPts = cur; out.push({ hero: i, uid: h.uid, free, keep: cleanPts(keep) }); continue; }
+      const fromZero = yield* polish(yield* greedy({}, total)), fromKeep = yield* polish({ ...keep });
+      const full = [fromZero, fromKeep].map((p) => ({ p, ...run(p) })).sort((a, b) => b.t - a.t)[0];
       copies[i].skillPts = cur;
       const freePlan = {};
       for (const s of ids) if ((keep[s] || 0) > (cur[s] || 0)) freePlan[s] = keep[s] - (cur[s] || 0);
@@ -1018,7 +1057,7 @@
         };
       }
       out.push(res);
-    });
+    }
     return out;
   }
   async function applyFreeSkills(plan, status) {
@@ -3408,12 +3447,11 @@
     // gear → skill points (simulated heroes: all of them; others: their free points) → gear again → score
     const score = async (lineup) => {
       const { vs, out, inc, pets, invest } = virtual(lineup);
-      let r = optimize(vs, roles, focus, refOverride);
+      // each step pauses every few ms (with today's bigger bags one step took 250-650 ms and froze the page)
+      let r = await optimizeAsync(vs, roles, focus, refOverride);
       vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
-      await yieldNow(); // lets the game run between the three steps (each is ~15-50 ms)
-      for (const s of optimizeSkills(vs, roles, focus, r.final, true)) vs.heroes[s.hero].skillPts = { ...(s.keep || {}) };
-      await yieldNow();
-      r = optimize(vs, roles, focus, refOverride);
+      for (const s of await optimizeSkillsAsync(vs, roles, focus, r.final, true)) vs.heroes[s.hero].skillPts = { ...(s.keep || {}) };
+      r = await optimizeAsync(vs, roles, focus, refOverride);
       vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
       const used = new Set(vs.heroes.flatMap((h) => SLOTS.map((s) => h.equipment[s] && h.equipment[s].uid)).filter(Boolean));
       vs.bag = vs.bag.filter((it) => !used.has(it.uid));
@@ -3732,7 +3770,7 @@
     if (!save || !GAME) return null;
     if (!offers) return { at: Date.now(), list: [], none: 'The game only downloads the listings while the Black Market is open. Open Mara once: the optimizer checks them right away.' };
     const roles = loadRoles(), focus = lsGet(LS.focus, 'caca');
-    const base = optimize(save, roles, focus);
+    const base = await optimizeAsync(save, roles, focus);
     const baseT = teamScore(base.after, base.role);
     const H = save.heroes;
     const list = [];
@@ -3755,7 +3793,7 @@
       if (!H.some((h) => roleOf(h, roles) !== 'off' && !GAME.req(h, it))) continue;
       const v = { ...it, uid: -1000000 - (o.marketId || 0) };
       const sv = { ...save, bag: [...save.bag, v] };
-      const r = optimize(sv, roles, focus, base.refInc);
+      const r = await optimizeAsync(sv, roles, focus, base.refInc);
       const ch = r.changes.find((c) => c.to && c.to.uid === v.uid);
       let gain = ch ? teamScore(r.after, r.role) - baseT : -1, forge = false, who = ch ? H[ch.hero].name : '', slot = ch ? ch.slot : d.slot;
       if (fp0) {
@@ -4806,13 +4844,13 @@
     const matIds = new Set(['minerio_de_refino', 'po_de_forja', 'pedra_de_ascensao']);
     for (const m of Object.values(GAME.MON || {})) for (const d of (m.drops || [])) if (d && d.id && !/^(pergaminho|tomo|bau)_/.test(d.id)) matIds.add(d.id);
     const rich = (sv) => ({ ...sv, gold: 1e9, materials: { ...sv.materials, ...Object.fromEntries([...matIds].map((k) => [k, 1e6])) } });
-    const base = optimize(save, roles, focus), b0 = teamScore(base.after, base.role);
+    const base = await optimizeAsync(save, roles, focus), b0 = teamScore(base.after, base.role);
     let fs0 = null; try { const fp0 = planForge(rich(save), roles, focus); fs0 = teamScore(fp0.after, fp0.role); } catch (_) { /* gear only */ }
     const out = [];
     for (const v of items) {
       await sleep(0); // one item at a time, so the game never stalls
       const sv = { ...save, bag: [...save.bag, v] };
-      const r = optimize(sv, roles, focus, base.refInc), ch = r.changes.find((c) => c.to && c.to.uid === v.uid);
+      const r = await optimizeAsync(sv, roles, focus, base.refInc), ch = r.changes.find((c) => c.to && c.to.uid === v.uid);
       let g = ch ? teamScore(r.after, r.role) - b0 : -1, hero = ch ? ch.hero : -1;
       if (fs0 != null) {
         try { const fp = planForge(rich(sv), roles, focus), sw = (fp.swaps || []).find((x) => x.uid === v.uid); if (sw && teamScore(fp.after, fp.role) - fs0 > g) { g = teamScore(fp.after, fp.role) - fs0; hero = sw.hero; } } catch (_) { /* gear only */ }
@@ -5193,8 +5231,8 @@
   const EL_NAME = { fogo: 'Fire', gelo: 'Ice', raio: 'Lightning', veneno: 'Poison', sombra: 'Shadow', luz: 'Light', terra: 'Earth', agua: 'Water', vento: 'Wind', arcano: 'Arcane', fisico: 'Physical', sangue: 'Blood' };
   const traitName = (t) => { const d = t && GAME.TRAITS && GAME.TRAITS[t.id]; return d ? tr(d.name).replace('{el}', EL_NAME[t.el] || t.el || 'Element') : (t ? t.id : '—'); };
   const petName = (p) => { const d = p && GAME.SPECIES && GAME.SPECIES[p.speciesId]; return d ? tr(d.name) : 'pet'; };
-  const runes = (save) => (save.materials || {}).runa_de_vinculo || 0;
-  // Skill Books and Technique ranks a hero carries (they're lost if the hero is sacrificed): such heroes go last
+  const runes = (save) => (save.materials || {}).runa_de_vinculo || 0;
+  // Skill Books and Technique ranks a hero carries (they're lost if the hero is sacrificed): such heroes go last
   const invested = (h) => Object.values(h.skillBooks || {}).reduce((a, b) => a + b, 0) + (h.technique || 0);
   // The rarest tier Bond Runes are spent on: each tier up, a failure costs ~6-7x more, so runes go to the rarest tier the
   // account can fuse at or is one hero/pet short of (CFG.runeHoldAt), never below CFG.runeMinRarity's result. It moves
@@ -5309,14 +5347,14 @@
         const key = tt.id + '|' + (def.element === 'own' ? '' : tt.el || '');
         if (!memo.has(key)) {
           let g = 0, on = null;
-          for (const h of live.heroes) (h.traits || []).forEach((cur, slot) => {
-            if (cur.id === tt.id) return;
+          for (const h of live.heroes) for (const [slot, cur] of (h.traits || []).entries()) {
+            if (cur.id === tt.id) continue;
             const sv = clone(live); sv.heroes.find((x) => x.uid === h.uid).traits[slot] = def.element === 'own' ? { id: tt.id, el: h.element } : clone(tt);
             let v = 0; try { v = teamValue(sv) - base; } catch (_) { /* skip */ }
             if (v > g) { g = v; on = h.name; }
-          });
+            await yieldNow(); // one gear fit at a time: a whole trait (every hero × slot) froze the page for up to ~0.7 s
+          }
           memo.set(key, { g, on });
-          await sleep(0);
         }
         const m = memo.get(key);
         if (m.g < CFG.traitKeepGain) continue;
@@ -5525,6 +5563,8 @@
       return cg.get(k);
     };
     const total = (a) => petFarm(s, a) + s.heroes.reduce((acc, h) => acc + combat(h, a[h.uid]), 0);
+    // each hero × Legendary+ pet value is a full gear fit: worked out one at a time first, so the page never freezes
+    for (const h of s.heroes) for (const p of pool) if (p && p.rarity >= 3 && !cg.has(h.uid + '|' + p.uid)) { combat(h, p); await yieldNow(); }
     for (let k = 0; k < 6; k++) {
       let best = null; const base = total(assign);
       for (const h of s.heroes) for (const p of pool) {
