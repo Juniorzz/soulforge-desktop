@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.94.0
+// @version      3.95.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.94.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.95.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -191,6 +191,7 @@
     chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeMinRarity: 4, // Bond Runes only protect fusions whose result is Immortal or better (a failed Epic->Legendary costs ~17 chests' worth, a Legendary->Immortal one ~112: each rune saves ~6x more there)
+    bmJunkMinX: 1.5,  // Bag cleanup: junk is listed at Mara (gold) only when it would fetch 1.5x+ the shop price after her 10%; Souls always
     runeHoldAt: 3,    // …and once the account holds this many heroes (or pets) of a rarer tier, runes wait for that tier instead
     ladderPerCycle: 4, // spare-hero ladder fusions per Advisor pass
     townIdleSec: 60, // a party idle in town or at the Camp this long after your last click (Auto on, nothing running) goes back to hunting
@@ -1575,6 +1576,21 @@
     // CFG.cleanSellTrip+ items it goes to the Camp (VIP) or town to sell and comes back; with fewer it waits for a visit
     const wantSell = ((liveSave().materials || {}).po_de_forja || 0) >= CFG.cleanSellDust;
     let openedCamp = false;
+    // the player market first: junk worth more at Mara than at the shop or as Dust goes into her free slots
+    const bmFree = () => { const s = liveSave(); return (s.vip ? 10 : 5) - (((s.blackMarket || {}).listings) || []).length; };
+    const bmOn = lsGet('sfOtim.bmAuto', true);
+    let marketDone = false;
+    const marketFirst = async () => {
+      if (marketDone || !bmOn || !there() || bmFree() <= 0) return;
+      marketDone = true;
+      const out = {};
+      try { await autoSell(status, plan.junk.map((j) => j.uid), out, true); } catch (e) { res.errs.push('market: ' + gameMsg(e.message)); }
+      res.listed = out.listed || 0;
+    };
+    await marketFirst();
+    // away from town: the best Rare+ junk (as many as Mara has free slots) waits for the next visit instead of Dust
+    const unsold = bmUnsold();
+    const hold = new Set(bmOn && !there() ? plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).sort((a, b) => b.r - a.r || (b.dust || 0) - (a.dust || 0)).slice(0, Math.max(0, bmFree())).map((j) => j.uid) : []);
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
       const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2).map((j) => j.uid);
@@ -1582,8 +1598,10 @@
         await waitBossClear(status);
         status(`Going to sell ${sellIds.length} unused item(s)…`);
         try { openedCamp = await toTownOrCamp(); } catch (_) { /* not reachable now */ }
+        await marketFirst();
+        for (let i = sellIds.length - 1; i >= 0; i--) if (!liveSave().bag.some((x) => x.uid === sellIds[i])) sellIds.splice(i, 1); // listed
       }
-      if (sellIds.length && !there()) res.errs.push(`${sellIds.length} item(s) wait to be sold on the next visit to town or the Camp`);
+      if (sellIds.length && !there()) res.errs.push(`${plural(sellIds.length, 'item')} to sell on the next town or Camp visit`);
       else if (sellIds.length) {
         status(`Selling ${sellIds.length} unused item(s)…`);
         await pause();
@@ -1597,6 +1615,7 @@
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
       if (wantSell && j.r < 2) continue; // meant to be sold: never dismantled instead
       if (j.r >= 2 && !there()) continue; // Epic+: transmute only (stones), next time the party is in town or at the Camp
+      if (hold.has(j.uid) && !there()) continue; // Mara first, on the next visit
       status(`Dismantling ${res.done + 1}/${Math.min(max, plan.junk.length)}: ${j.name}…`);
       await pause();
       // a spare copy (another of the same piece exists) is transmuted: twice the Dust, plus Ascension Stones from Epic up
@@ -1611,7 +1630,11 @@
     res.errs = [...new Set(res.errs)];
     return res;
   }
-  const cleanMsg = (r) => `Bag: ${r.done} item(s) cleared${r.sold ? ` (${r.sold} sold for ${(r.gold || 0).toLocaleString('en-US')} gold)` : ''}${r.tx ? ` (${r.tx} transmuted)` : ''} · +${r.dust} Dust${r.stones ? ` · +${r.stones} Ascension Stone(s)` : ''}` + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : '');
+  const cleanMsg = (r) => {
+    const done = r.done ? [`${plural(r.done, 'item')} cleared${r.sold ? ` (${r.sold} sold for ${(r.gold || 0).toLocaleString('en-US')} gold)` : ''}${r.tx ? ` (${r.tx} transmuted)` : ''}`,
+      r.dust ? `+${r.dust} Dust` : '', r.stones ? `+${plural(r.stones, 'Ascension Stone')}` : '', r.listed ? `${plural(r.listed, 'item')} put on the market` : ''].filter(Boolean) : (r.listed ? [`${plural(r.listed, 'item')} put on the market`] : []);
+    return 'Bag: ' + [...done, ...r.errs].join(' · ');
+  };
 
   const pctLog = (g, d = 1) => ((Math.exp(g) - 1) * 100).toFixed(d);
   const transferTxt = (t) => `${t.fromName} (${t.fromOwner}) → ${t.toName} (${t.toOwner}) becomes +${t.result.refine}${t.result.stars ? ' ★' + t.result.stars : ''}, team +${pctLog(t.gain)}% after the forge`;
@@ -1786,6 +1809,10 @@
     out.short = Object.fromEntries(Object.entries(out.need).map(([m, n]) => [m, Math.max(0, n - mapMatTotal(s, m))]).filter(([, n]) => n > 0));
     return out;
   }
+  const plural = (n, w) => `${n.toLocaleString('en-US')} ${w}${n === 1 ? '' : 's'}`;
+  // what a forge pass did, zero counts left out
+  const forgeDone = (d) => [d.swap && plural(d.swap, 'swap'), d.ascend && `${d.ascend} ★`, d.refine && plural(d.refine, 'refine'), d.elevate && plural(d.elevate, 'elevation'),
+    d.oreBought && `${d.oreBought} ore bought`, d.oreDust && `${d.oreDust} ore from Dust`].filter(Boolean).join(', ') || 'nothing to do';
   const gearTargetTxt = (g) => (g ? `Gear target: ${g.refined}/${g.pieces} at max refine, ${g.tiered}/${g.pieces} at the newest wearable tier`
     + (Object.keys(g.short).length ? ` · still to farm: ${Object.entries(g.short).map(([m, n]) => `${n.toLocaleString('en-US')} ${mapName(m)}`).join(', ')} materials` : '')
     + (g.gold ? ` · ${Math.round(g.gold / 1000).toLocaleString('en-US')}k gold for the elevations` : '') : '');
@@ -2395,7 +2422,7 @@
     const rows = String(msg).split(' | ').map((x) => x.trim()).filter(Boolean);
     // the text after the label: one bullet per item (split at top-level commas), a closing "(…)" as a grey detail line
     const items = (s) => { const out = []; let d = 0, cur = ''; for (let i = 0; i < s.length; i++) { const ch = s[i]; d += ch === '(' ? 1 : ch === ')' ? -1 : 0; if (!d && ch === ',' && s[i + 1] === ' ') { out.push(cur.trim()); cur = ''; i++; } else cur += ch; } out.push(cur.trim()); return out.filter(Boolean); };
-    const item = (x) => { const m = /^(.*?)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)$/.exec(x); return m && m[1] ? `${esc(m[1])}<i>${esc(m[2])}</i>` : esc(x); };
+    const item = (x) => { const m = /^(.*?)\s+\(([^()]*(?:\([^()]*\)[^()]*)*)\)$/.exec(x); return m && m[1] ? `${esc(m[1])}<i>${esc(m[2])}</i>` : esc(x); };
     const body = (s) => { const it = items(s); return it.length > 1 ? `<ul>${it.map((x) => `<li>${item(x)}</li>`).join('')}</ul>` : `<span>${item(s)}</span>`; };
     n.querySelector('.nb').innerHTML = rows.map((r) => { const k = r.indexOf(': '); return k > 0 && k < 28 ? `<div class="nr"><b>${esc(r.slice(0, k))}</b>${body(r.slice(k + 2))}</div>` : `<div class="nr">${body(r)}</div>`; }).join('');
     n.style.setProperty('--d', Math.min(24, 5 + rows.length * 2 + msg.length / 40).toFixed(1) + 's');
@@ -2698,7 +2725,7 @@
       const r = await runForge(FORGE, setStatus);
       FORGE = null; PLAN = null;
       render();
-      const fmsg = `Forge: ${r.done.swap} swap(s), ${r.done.ascend} ★, ${r.done.refine} refine(s), ${r.done.elevate} elevation(s)${r.done.oreBought ? `, ${r.done.oreBought} ore bought` : ''}${r.done.oreDust ? `, ${r.done.oreDust} ore from Dust` : ''}.` + (r.errs.length ? ' Skipped: ' + r.errs.join(' · ') : '');
+      const fmsg = `Forge: ${forgeDone(r.done)}.` + (r.errs.length ? ' Skipped: ' + r.errs.join(' · ') : '');
       setStatus(fmsg); notify(fmsg); closeBox();
     } catch (e) { console.error(e); setStatus('Forge stopped: ' + e.message); } finally { BUSY = false; }
   }
@@ -2922,7 +2949,7 @@
         const r = await runForge(fp, say);
         const d = r.done;
         if (d.swap + d.ascend + d.refine + d.elevate === 0 && !r.errs.length) { if (d.later) doing(`Forge: ${d.later} step(s) wait for the next town trip`); } else
-        parts.push(`Forge: ${d.swap} swap(s), ${d.ascend} ★, ${d.refine} refine(s), ${d.elevate} elevation(s)${d.oreBought ? ` · ${d.oreBought} ore bought` : ''}${d.oreDust ? ` · ${d.oreDust} ore from Dust` : ''} · ${fp.spend.gold.toLocaleString('en-US')} gold · +${((Math.exp(fp.gain) - 1) * 100).toFixed(1)}%`
+        parts.push(`Forge: ${forgeDone(d)} · ${fp.spend.gold.toLocaleString('en-US')} gold · +${((Math.exp(fp.gain) - 1) * 100).toFixed(1)}%`
           + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : ''));
       }
       // where the gear stands against the target (max refine + newest wearable tier), when it changed
@@ -3927,7 +3954,9 @@
     return out;
   }
   const median = (a) => { const b = [...a].sort((x, y) => x - y); const m = b.length >> 1; return b.length ? (b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2) : NaN; };
-  async function sellPlan(status) {
+  // items listed once and taken back unsold: not listed again (else junk nobody buys would cycle through Mara forever)
+  const bmUnsold = () => new Set(lsGet('sfo.bmUnsold', []));
+  async function sellPlan(status, extra = []) {
     await loadGame(status);
     status('Going to the Camp and opening Mara to see the listings…');
     let opened = false;
@@ -3938,6 +3967,9 @@
     const offers = (bmOffers() || []).filter((o) => o.item && GAME.B[o.item.defId]);
     const save = liveSave(), roles = loadRoles();
     const cands = sellCandidates(save, roles);
+    // the cleanup's junk too (Rare+), unless it already sat at Mara unsold once
+    const unsold = bmUnsold(), xIds = new Set(extra);
+    for (const it of save.bag) if (xIds.has(it.uid) && it.rarity >= 1 && !it.costume && !it.locked && !unsold.has(it.uid) && !cands.some((c) => c.uid === it.uid)) cands.push(it);
     const lim = save.vip ? 10 : 5;
     const free = Math.max(0, lim - (((save.blackMarket || {}).listings || []).length));
     if (!cands.length) return { rows: [], free, lim };
@@ -3967,8 +3999,10 @@
         est[cur] = { price, comps: comps.length, mem: mem && mem.n, lo, hi, pmin: Math.min(...cp), pmax: Math.max(...cp) };
       }
       const cur = est.souls ? 'souls' : 'gold'; // always Souls when the item accepts Souls
-      return { uid: it.uid, it, est, cur, price: (est[cur] || {}).price, on: false, val: v.gold };
-    }).filter((r) => r.est[r.cur]).sort((a, b) => (b.cur === 'souls') - (a.cur === 'souls') || (b.cur === 'souls' ? b.price - a.price : b.val - a.val));
+      return { uid: it.uid, it, est, cur, price: (est[cur] || {}).price, on: false, val: v.gold, junk: xIds.has(it.uid) };
+    }).filter((r) => r.est[r.cur])
+      // junk only when Mara clearly beats the shop: Souls, or gold worth CFG.bmJunkMinX x the shop price after her 10%
+      .filter((r) => !r.junk || r.cur === 'souls' || r.price * 0.9 >= CFG.bmJunkMinX * r.est.gold.lo).sort((a, b) => (b.cur === 'souls') - (a.cur === 'souls') || (b.cur === 'souls' ? b.price - a.price : b.val - a.val));
     rows.slice(0, free).forEach((r) => { r.on = true; }); // pre-ticks the ones that fit in the free slots (the most valuable)
     return { rows, free, lim };
   }
@@ -5027,7 +5061,7 @@
     }
   }
   /** Lists Rare+ items no character can equip, at the Sell tab's estimated prices, in the free slots. */
-  async function autoSell(say) {
+  async function autoSell(say, extra = [], out = {}, stay = false) {
     if (!(await bmOpen())) return '';
     const S = store(), done = [];
     try {
@@ -5036,19 +5070,23 @@
       let back = 0;
       for (const l of ((liveSave().blackMarket || {}).listings || []).filter((x) => x.expiresAt && Date.now() >= x.expiresAt && !x.hero)) {
         const res = await S.getState().send({ type: 'bmCancel', id: l.id });
-        if (!(res && res.error)) back++;
+        if (!(res && res.error)) { back++; if (l.item) lsSet('sfo.bmUnsold', [...bmUnsold(), l.item.uid].slice(-300)); }
         await sleep(500);
       }
       if (back) done.push(`took back ${back} expired listing(s)`);
-      const plan = await sellPlan(say);
+      const plan = await sellPlan(say, extra);
       for (const r of plan.rows.filter((x) => x.on)) {
         const e = r.est[r.cur];
         if (!liveSave().bag.some((x) => x.uid === r.uid)) continue;
         const res = await S.getState().send({ type: 'bmList', uid: r.uid, price: Math.max(e.lo, Math.min(e.hi, Math.round(r.price))), currency: r.cur });
         await sleep(600);
-        if (!(res && res.error)) done.push(`${itemName(r.it).replace(/<[^>]+>/g, '')} for ${r.price.toLocaleString('en-US')} ${r.cur === 'souls' ? 'Souls' : 'gold'}`);
+        if (!(res && res.error)) { out.listed = (out.listed || 0) + 1; done.push(`${itemName(r.it).replace(/<[^>]+>/g, '')} for ${r.price.toLocaleString('en-US')} ${r.cur === 'souls' ? 'Souls' : 'gold'}`); }
       }
-    } finally { await sleep(800); try { await bmClose(true); } catch (_) { /* carry on */ } }
+    } finally {
+      await sleep(800);
+      // stay: the cleanup still has work at the Camp, so only Mara's window closes
+      try { if (stay) { const x = document.querySelector('.npc-close'); if (x) x.click(); } else await bmClose(true); } catch (_) { /* carry on */ }
+    }
     return done.length ? `Mara: listed ${done.join(', ')}` : '';
   }
 
@@ -6027,7 +6065,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, runeTier,
+  window.__sfoDebug = { VERSION, syncGameSettings, runeTier, sellPlan, runClean,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
