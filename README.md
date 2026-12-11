@@ -17,7 +17,7 @@ Check the game's rules on automation before using it on an account you care abou
 
 ## Updates
 
-The app updates itself from this repository's releases: it checks 90 s after starting and every 2 hours.
+The app updates itself from this repository's releases: it checks 10 s after starting and every 2 hours.
 - Optimizer updates load in place (the game reloads; no restart).
 - App updates replace the exe, then every account closes and reopens with its tabs.
 - Every file is checked against the SHA-256 in the release's manifest before it's used.

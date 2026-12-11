@@ -7,7 +7,7 @@
 //  - optimizer.user.js: swapped in place; every open account notices the change and reloads (no restart).
 //  - the exe or the WebView2 DLLs: the running files are renamed to *.old (Windows allows renaming a running exe),
 //    the new ones put in place, then every account quits and the main one starts again with its tabs.
-// Checks 90 s after start, then every 2 h; tray: "Check for updates" and "Automatic updates" (on by default).
+// Checks 10 s after start, then every 2 h; tray: "Check for updates" and "Automatic updates" (on by default).
 // The repository comes from update-source.txt next to the exe ("owner/repo"); without it, updates are off.
 using System;
 using System.Collections.Generic;
@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.6";
+        public const string AppVersion = "1.1.7";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -91,7 +91,7 @@ namespace SoulForgeDesktop
             flagTimer.Start();
             // only the main account checks GitHub (the others pick the files up from disk)
             if (Program.Profile.Length != 0) return;
-            updTimer = new System.Windows.Forms.Timer { Interval = 90 * 1000 };
+            updTimer = new System.Windows.Forms.Timer { Interval = 10 * 1000 };
             updTimer.Tick += delegate { updTimer.Interval = 2 * 3600 * 1000; if (cfg.Bool("autoUpdate", true)) CheckUpdates(false); };
             updTimer.Start();
         }
