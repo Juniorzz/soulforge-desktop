@@ -7,7 +7,7 @@ browser tab needed. Close the window and it keeps running in the system tray.
 
 1. Download **SoulForgeDesktop.zip** from the latest release: https://github.com/Juniorzz/soulforge-desktop/releases/latest
 2. Unzip it into a folder of your own (for example Documents\SoulForgeDesktop) and run **SoulForgeDesktop.exe**.
-3. Windows may say "Windows protected your PC": the app isn't code-signed. Click **More info → Run anyway**.
+3. Windows may say "Windows protected your PC": the app isn't code-signed. Click **More info â†’ Run anyway**.
 4. Sign in to SoulForge in the window. Your logins and settings stay on your PC (`%USERPROFILE%\.soulforge-desktop`).
 
 Needs Windows 10 or 11 (the WebView2 engine is already part of Windows).
@@ -17,7 +17,7 @@ Check the game's rules on automation before using it on an account you care abou
 
 ## Updates
 
-The app updates itself from this repository's releases: it checks 90 s after starting and every 6 hours.
+The app updates itself from this repository's releases: it checks 90 s after starting and every 2 hours.
 - Optimizer updates load in place (the game reloads; no restart).
 - App updates replace the exe, then every account closes and reopens with its tabs.
 - Every file is checked against the SHA-256 in the release's manifest before it's used.
@@ -43,10 +43,10 @@ the colors apart:
 | Badge | Meaning |
 |---|---|
 | green dot | running, optimizer on |
-| amber dot | optimizer is working (forging, equipping…) |
+| amber dot | optimizer is working (forging, equippingâ€¦) |
 | red dot with **!** | needs attention: hover the icon or open the menu to see why |
 | grey dot | starting / sign-in needed |
-| grey ring | offline, retrying (30 s → 1 → 2 → 5 min) |
+| grey ring | offline, retrying (30 s â†’ 1 â†’ 2 â†’ 5 min) |
 
 **Menu:**
 - the current status, and **Recent activity** (the last 30 events, kept since the app started);
@@ -67,13 +67,13 @@ local storage, as in Chrome. The app also keeps a copy, encrypted for your Windo
 forced shutdown loses something, it's put back on the next start. It only refills missing keys and never
 overwrites what's there. Signing out stays signed out.
 
-**Several accounts.** Tray → **Accounts → Add an account…** opens a new window with its own sign-in, settings,
+**Several accounts.** Tray â†’ **Accounts â†’ Add an accountâ€¦** opens a new window with its own sign-in, settings,
 tray icon and process. Each account's tray icon and title show its name; **Accounts** lists them all, so you can
 open any of them. Measured per client: about 2 cores and 2 GB while its window is visible and full-width, and
-1.2–1.6% of one core and about 200 MB while it sits in the tray. **Remove an account** (only when its window is
+1.2â€“1.6% of one core and about 200 MB while it sits in the tray. **Remove an account** (only when its window is
 closed) deletes that account's data from this PC; your game progress is on the game's server.
 
-**Signing out.** Tray → **Sign out of this account…** removes the sign-in from that window only and returns it to
+**Signing out.** Tray â†’ **Sign out of this accountâ€¦** removes the sign-in from that window only and returns it to
 the sign-in screen. Game and optimizer settings stay. Signing out in the game itself works too.
 
 **Safety stops.** The optimizer pauses all automatic work, instead of retrying forever, when:
@@ -99,7 +99,7 @@ in the corner.
 ## Hands-off play (optimizer 3.37)
 
 The optimizer plays the game; you only open chests, eggs and mail. On top of gear, forge, bag cleaning,
-dungeons, travel, fusion and lineups, the Advisor's **Daily chores** switch (Grow tab → Dungeons view)
+dungeons, travel, fusion and lineups, the Advisor's **Daily chores** switch (Grow tab â†’ Dungeons view)
 covers the rest:
 - **Quest board:** accepts each day's posters right away (progress only counts after accepting) and claims
   them when done.
@@ -121,7 +121,7 @@ Game messages show in English, through the game's own dictionary.
 **Levels and traits from sacrificed heroes (3.38):**
 - **Level transfer** gives the receiver 30% of the donor's total XP, not the donor's level. A Lv 33 donor takes a
   Lv 3 hero to about Lv 25. The donor must be stored, Lv 5 or higher, and of the same or lower rarity. It costs
-  300 × donor level² gold, and the donor is consumed.
+  300 Ã— donor levelÂ² gold, and the donor is consumed.
   - The hero who's currently leveling gets these transfers too.
   - Donors are never heroes the party planner wants or a fusion needs.
 - **Traits** pass only through fusion: you sacrifice 3 stored heroes of the main hero's rarity.
@@ -145,16 +145,16 @@ Game messages show in English, through the game's own dictionary.
 - **Look-ahead stops** at the first upcoming map that even the best party, 12 levels ahead, can't beat comfortably (no wipes, stage boss won 8 times in 10). Every map still counts for travel and farming.
 - **Yielding** back to the game between steps: the browser's 4 ms timer floor (4.9 ms per party) is replaced by a message-channel yield (0.016 ms), about 80 s saved per check on a large roster. The ranking was verified identical before and after on the same save.
 - **Updates:** each account restarts onto new app files at its own idle moment; none sits closed waiting for another.
-### Upgrades, market, updates (3.79–3.80, app 1.1.x)
+### Upgrades, market, updates (3.79â€“3.80, app 1.1.x)
 
-- **Weapons first:** weapon upgrades count 1.5× when the forge picks where to spend (damage clears stages faster); the rest goes to the piece with the most gain per gold.
-- **Ascension to ★10** on every piece (the game's cap). Up to ★3 it never fails; from there the protected ascension is used (a failure keeps the copy and the stones; only gold and Tempering Dust are spent). Ascension needs a copy of the same item and rarity in the bag, which the cleaner now keeps.
-- **Refine to the game's cap:** +10, plus 1 per ★ (protected refine from +11).
+- **Weapons first:** weapon upgrades count 1.5Ã— when the forge picks where to spend (damage clears stages faster); the rest goes to the piece with the most gain per gold.
+- **Ascension to â˜…10** on every piece (the game's cap). Up to â˜…3 it never fails; from there the protected ascension is used (a failure keeps the copy and the stones; only gold and Tempering Dust are spent). Ascension needs a copy of the same item and rarity in the bag, which the cleaner now keeps.
+- **Refine to the game's cap:** +10, plus 1 per â˜… (protected refine from +11).
 - **Market:** auto-buys any piece with a 5%+ power gain; all buys of a round together cost at most 10% of your gold (including their forging), and weapons rank first when that can't cover everything. The market is read only while the party is already at the Camp or in town (forge and potion trips); never a trip just for it.
 - **Game updates first:** on the game's update screen the optimizer stops sending commands and clicks Reload at once. Every 5 min it also checks whether a new game version was deployed; if so, the game reloads on it before anything else runs.
 - **App updates never interrupt work:** a new optimizer reloads the game, and a new app restarts all accounts, only once the optimizer is idle (not mid-fusion, mid-trip or in a dungeon).
 - **Always on the taskbar:** closing the window minimizes it; quit from the tray menu. Starts with Windows or after an update open minimized, with every tab.
-### Safety for heroes, compositions, potions (3.74–3.78)
+### Safety for heroes, compositions, potions (3.74â€“3.78)
 
 - Heroes used up by fusions or level transfers: a hard check right before each one refuses it if the hero is any of these:
   - your best tank or best healer, or your last tank or last healer;
@@ -164,7 +164,7 @@ Game messages show in English, through the game's own dictionary.
 - Fusion log lines now name the partners that were used up.
 - Why: on 12/10 the ladder fused away both accounts' tanks (and the second account's healers). The party planner never tried lineups with a tank, so tanks never counted as useful.
 - Party mixes: the planner tries 3 DPS, 2 DPS + tank, 2 DPS + healer, and DPS + tank + healer. The best lineup of each mix gets the combat check.
-- Bringing in a hero who must level first takes a 10%+ XP/h gain at their target level (CFG.investMinGain). Level transfers only take a donor whose subclass stays in the roster. Transfer math: 30% of the donor's XP arrives, and it costs 300 × Lv² gold.
+- Bringing in a hero who must level first takes a 10%+ XP/h gain at their target level (CFG.investMinGain). Level transfers only take a donor whose subclass stays in the roster. Transfer math: 30% of the donor's XP arrives, and it costs 300 Ã— LvÂ² gold.
 - Potions: below 500 health or mana potions, the optimizer finishes the boss, goes to the Camp or town, tops both up to 3,000, and goes back. The game's own trip back only fires for health potions.
 
 ### Hidden tabs at full speed, trait carriers, tab strip (3.71)
@@ -179,54 +179,54 @@ Game messages show in English, through the game's own dictionary.
 - Pets: each Advisor pass gives the party the best three pets and fuses spare pets four at a time, up to the party pets' rarity. A party pet gets fused once three spares of its rarity exist. Each fusion costs at most 5% of the spare gold (CFG.petGoldShare). Bond Runes stay for heroes.
 - Pet choice: from Legendary up, a pet goes to the hero whose power gains the most, measured with the team score. Below Legendary a pet only gives farm bonuses, valued drops > XP > gold > move speed, with the game's 70% caps.
 - Server update screen: Reload is clicked after 20 s, then after 40 s, 80 s and so on (5 min at most) until the server is back.
-- "While you were away…" summary: Continue is clicked after 3 s.
+- "While you were awayâ€¦" summary: Continue is clicked after 3 s.
 - First live pass: 6 pet fusions (2 up, 4 failed); 27 pets down to 13.
 
 ### Class fragments from the market, gold only (3.69)
 
 - Whenever the market list updates, a party hero's missing class fragment (Lv 35+, unevolved) is bought from a **gold** listing, cheapest first, for at most half the spare gold (CFG.fragBuyShare). Souls listings are never bought. A listing over the cap is logged once and left. The next Advisor pass runs the Trial.
-- Game reference value of a fragment: 500,000 gold; sellers may ask up to 50× that.
-- First live check: 200 listings, 13 class fragments. 12 were for Souls (589–2,000) and 1 for gold (Soul Reaper, 2,000,000). None was for Joran's or Iara's subclass, and Luma's was 2,000 Souls.
+- Game reference value of a fragment: 500,000 gold; sellers may ask up to 50Ã— that.
+- First live check: 200 listings, 13 class fragments. 12 were for Souls (589â€“2,000) and 1 for gold (Soul Reaper, 2,000,000). None was for Joran's or Iara's subclass, and Luma's was 2,000 Souls.
 
 ### Evolution first: farm where class fragments drop (3.68)
 
-- **Class fragments** (game code): one roll per stage-boss kill (0.4%) or alpha kill (0.1%), doubled past 35 stages beaten. At most 200 rolls a day; guaranteed after 500 rolls without one. The subclass is random among all 16. They drop **only on stages whose level is above (stages beaten in total + 1) − 10**, and a higher map doesn't raise the chance.
+- **Class fragments** (game code): one roll per stage-boss kill (0.4%) or alpha kill (0.1%), doubled past 35 stages beaten. At most 200 rolls a day; guaranteed after 500 rolls without one. The subclass is random among all 16. They drop **only on stages whose level is above (stages beaten in total + 1) âˆ’ 10**, and a higher map doesn't raise the chance.
 - **Rule:** while a party hero is Lv 35+, unevolved and missing their fragment, and today's 200 rolls aren't used, the party farms the best-XP stage that can drop fragments (up to 35% less XP/h). This beats the hero-chest and leveling picks; only a comfortable boss push beats it.
-- First run: Sunken Forge 4 (Lv 29, no fragments) → Glass Plain 3 (Lv 38), for 12% less XP/h.
+- First run: Sunken Forge 4 (Lv 29, no fragments) â†’ Glass Plain 3 (Lv 38), for 12% less XP/h.
 
 ### Elevate errors, eye inside the button (3.67)
 
-- **"Faltam materiais de <map>" toasts:** the forge planner counted a map's materials differently from the game. It included any item that drops there (runes, books, fragments…); the game counts only items in its material table, minus ore, Dust, Ascension Stones and technique scrolls/tomes. Plans now use the game's rule. Each elevation is also re-checked live right before it's sent, and skipped quietly (waits for materials) if other errands spent them since the plan.
+- **"Faltam materiais de <map>" toasts:** the forge planner counted a map's materials differently from the game. It included any item that drops there (runes, books, fragmentsâ€¦); the game counts only items in its material table, minus ore, Dust, Ascension Stones and technique scrolls/tomes. Plans now use the game's rule. Each elevation is also re-checked live right before it's sent, and skipped quietly (waits for materials) if other errands spent them since the plan.
 - **The eye is part of the Optimizer button** (placed just right of it), so the two always move and resize together.
 
-### Auto switch on the button, cheap paused view, evolution trials (3.61–3.66)
+### Auto switch on the button, cheap paused view, evolution trials (3.61â€“3.66)
 
-- **The Optimizer button holds the Auto switch.** Its left icon shows the state, and clicking it switches: ▶ green = auto on, ▶ yellow = working now, ❚❚ red = paused, ■ red = safety stop (click to resume). The rest of the button opens the panel as before. The Auto button left the tactics bar.
+- **The Optimizer button holds the Auto switch.** Its left icon shows the state, and clicking it switches: â–¶ green = auto on, â–¶ yellow = working now, âšâš red = paused, â–  red = safety stop (click to resume). The rest of the button opens the panel as before. The Auto button left the tactics bar.
 - **No animated star:** any running animation makes the browser redraw the whole window every frame. Measured: about 80% of a core with the view paused.
 - **Paused game view:** the eye moves with the Optimizer button. The picture refreshes every 5 s (dimmed), so it's never blank or stale. Endless animations (pulsing chest pill, chat glows) freeze; ones that end on their own (toasts, popups, notices) keep running.
   - Main account, idle: **about 55% of a core in total vs about 200% with the view on**. Each account has its own eye.
 - **Leveling and hero chests:** a chest spot must also keep the whole party's XP/h within 15%, not just the leveled hero's.
 - **Evolution trials** (Lv 35 + the subclass fragment): the fragment is read from the save, so a new one is used on the next pass. The trial waits for a nearly-spawned stage boss first. A loss keeps the fragment and retries in 1 h.
 
-### Game render switch, comfortable boss pushes (3.59–3.60)
+### Game render switch, comfortable boss pushes (3.59â€“3.60)
 
-- **Eye button** right of the Optimizer button: pauses the game view. The canvas freezes, dimmed, and the page's endless CSS animations (chat name glows, orbiting souls…) pause. The game keeps playing, and menus, chests, eggs and mail still work. Click again and everything resumes where it was. Remembered per account.
-  - Measured, both accounts, idle: **204% → 47% of one core**, about 300 MB less memory.
+- **Eye button** right of the Optimizer button: pauses the game view. The canvas freezes, dimmed, and the page's endless CSS animations (chat name glows, orbiting soulsâ€¦) pause. The game keeps playing, and menus, chests, eggs and mail still work. Click again and everything resumes where it was. Remembered per account.
+  - Measured, both accounts, idle: **204% â†’ 47% of one core**, about 300 MB less memory.
 - **Unbeaten bosses only when comfortable:** at least 95% simulated wins, at most 0.3 hero deaths per fight, and a hunt to it with no wipes, at most 2 deaths/h, killing at least 60% as fast as the best spot.
 
 ### Reopens where you left, readable notices, 30-min passes (3.58)
 
 - **The app reopens on the tab you were on.** The others come back hidden behind it. A tab restored in the background stays hidden; before this it could show on top.
-- **Advisor passes:** the first one 30 s after launch, then every 30 min. A change (new hero, level, map…) triggers one sooner, never closer than 10 min apart.
-- **Notices:** one row per action, a gold label (Travel, Leveling, Combat setup…) over a short detail, shown longer when there's more to read.
+- **Advisor passes:** the first one 30 s after launch, then every 30 min. A change (new hero, level, mapâ€¦) triggers one sooner, never closer than 10 min apart.
+- **Notices:** one row per action, a gold label (Travel, Leveling, Combat setupâ€¦) over a short detail, shown longer when there's more to read.
 
-### Tabs that stay, rules that don't fight (3.56–3.57)
+### Tabs that stay, rules that don't fight (3.56â€“3.57)
 
-- **Open account tabs are remembered** and come back, behind the first one, when the app starts again. Closing a tab with its × forgets it.
+- **Open account tabs are remembered** and come back, behind the first one, when the app starts again. Closing a tab with its Ã— forgets it.
 - **Tab switch:** the incoming window is shown cloaked, painted, then revealed; the old one hides after that. No white frame.
 - **Rule order for where to hunt:**
   1. A beatable next boss (with a safe hunt to it) always wins, even while a hero is being leveled.
-  2. A hero 10+ levels behind decides the spot (their own XP/h), with the same hero-chest rule (1.5× the chests for up to 15% less XP).
+  2. A hero 10+ levels behind decides the spot (their own XP/h), with the same hero-chest rule (1.5Ã— the chests for up to 15% less XP).
   3. Otherwise the party's best XP/h, ties broken by gold and gear, with the hero-chest rule.
   - Your own move holds all of this for 3 hours (the Auto button ends the hold).
 - **Forge:** town-only work waits for a batched trip unless it's worth 3%+, then it goes at once. No more "0 swaps" log lines.
@@ -236,16 +236,16 @@ Game messages show in English, through the game's own dictionary.
 - **Switching account tabs:** no Windows open/close animation, and the window border and caption are drawn in the strip's dark color, so there's no white flash. A maximized window comes up maximized directly.
 - **Status line:** shows the real last check (saved only when one ran), or "first check in ~N min" on a fresh start.
 
-### Uptime, live status, chests (3.51–3.54)
+### Uptime, live status, chests (3.51â€“3.54)
 
 - **Live status line** under the Optimizer button: what it's doing now, or where the party hunts and when it last checked.
   - In town or at the Camp it says why (the errand), or that you sent the party there and when it goes back.
 - **Fewer town trips:**
   - Gear swaps, elevation and dismantling are done in the field.
-  - Automatic ★, refines and reforges wait for a batched trip (at most one an hour); your own clicks still go at once.
+  - Automatic â˜…, refines and reforges wait for a batched trip (at most one an hour); your own clicks still go at once.
   - Transmuting is done only when the party is already in town.
 - **Never leaves near a boss:** before town, a dungeon or travel, it waits (up to 7 min) while the stage boss is out or 60%+ of its kills are done.
-- **Hero chests:** expected chests per hour use the game's formula (0.02% × min(6, 1 + level/10) per kill, ×10 on a stage-5 boss) with the simulated kills. A spot with 1.5× the chests is taken for up to 15% less XP/h.
+- **Hero chests:** expected chests per hour use the game's formula (0.02% Ã— min(6, 1 + level/10) per kill, Ã—10 on a stage-5 boss) with the simulated kills. A spot with 1.5Ã— the chests is taken for up to 15% less XP/h.
 - **Party planner** also tries all-DPS lineups (no tank, no healer).
 
 ### Status star and notices (3.50)
@@ -268,7 +268,7 @@ Game messages show in English, through the game's own dictionary.
   - Your Boss/Adds choice and any "protect" tactic stay as they are.
   - A change is applied only at 2%+ more XP/h, with no more wipes and **at least as many boss wins**.
 - **Transmute before dismantle:** a spare copy of a piece is transmuted (twice the Dust, plus Ascension Stones from Epic up). Anything else is dismantled as before.
-- **Dust → ore:** when the forge needs ore, spare Dust (above the reserves plus 2,000) is turned into ore (40 Dust each) before gold is spent.
+- **Dust â†’ ore:** when the forge needs ore, spare Dust (above the reserves plus 2,000) is turned into ore (40 Dust each) before gold is spent.
 - **Mara:** expired listings are taken back and listed again at fresh prices.
 - The guild is the Camp, which was already in use.
 
@@ -298,7 +298,7 @@ Game messages show in English, through the game's own dictionary.
   - It never goes above the party's highest rarity.
 - **Bond Runes** only protect fusions whose result is Epic or better.
   - Ladder fusions use runes only if enough stay for the party's next fusion.
-- **The tactics bar (Boss, Adds, ↺, Auto, lock) shows only while the Optimizer panel is open (3.46)**, so it never covers the game's buttons. When automatic play is paused, the Optimizer button says so.
+- **The tactics bar (Boss, Adds, â†º, Auto, lock) shows only while the Optimizer panel is open (3.46)**, so it never covers the game's buttons. When automatic play is paused, the Optimizer button says so.
 - **Play/Pause button on the tactics bar.**
   - **Auto**: playing. Click to pause all automatic play.
   - **Paused**: click to resume, and a check runs right away.
@@ -317,7 +317,7 @@ Game messages show in English, through the game's own dictionary.
 - **Adds first is the default.** Damage dealers hit the nearest enemy (the adds), then the boss. The tank holds the
   boss, and the healer keeps her "protect" tactic.
 - **Boss is a toggle.** Click it for everyone on the boss; click it again to go back to adds first.
-- **↺ restores your own tactics**, and from then on they're left alone.
+- **â†º restores your own tactics**, and from then on they're left alone.
 - **Your choice is kept.** It's reapplied whenever something drifts, such as a new hero in the party, an evolution,
   or the game's default tactics.
 - **Farm/h** tests only the mode you chose.
@@ -341,7 +341,7 @@ Game messages show in English, through the game's own dictionary.
     a dungeon).
   - The simulators run the game's own code, so every plan follows the new balance.
 - **No more freezes.** Heavy checks now hand control back to the game between pieces of work.
-  - Workshop check: an 11 s freeze → at most 0.37 s, and it runs at most every 6 h.
+  - Workshop check: an 11 s freeze â†’ at most 0.37 s, and it runs at most every 6 h.
   - Lineup planner: ~0.2 s hitches.
   - The market only re-scores listings that changed.
 
@@ -361,7 +361,7 @@ Game messages show in English, through the game's own dictionary.
 - **Skill books.** Each book goes to the skill that adds the most simulated XP/h, with no extra wipes. Books are
   kept when nothing adds at least 1%.
 - **Technique tomes.** Ranks go to party heroes, lowest rank first.
-- **★ ascension choices.** Pending choices are picked by team score.
+- **â˜… ascension choices.** Pending choices are picked by team score.
 - **Evolution trials.** A party hero at Lv 35 with the subclass fragment fights the trial; a lost trial is retried
   an hour later.
 - **Black Market.**
@@ -380,9 +380,9 @@ Every account you have open is a tab at the top of the window.
 - **Switch:** click a tab. That account shows in the same place and size; the others keep playing hidden,
   the same as in the tray.
 - **New account:** click **+**. If you have closed accounts, **+** also lists them to open again.
-- **Rename:** double-click the current tab, or right-click any tab → **Rename**. Enter saves, Esc cancels.
+- **Rename:** double-click the current tab, or right-click any tab â†’ **Rename**. Enter saves, Esc cancels.
   The name shows on the tab, the window and the tray icon.
-- **Close:** click **×** on a tab, or middle-click it. That account stops until you open it again with +.
+- **Close:** click **Ã—** on a tab, or middle-click it. That account stops until you open it again with +.
 - **Window:** snap layouts (hover the maximize button), dragging and resizing work like any window.
 
 Each account is still its own process with its own sign-in, so one crashing never touches the others. The
@@ -451,7 +451,7 @@ Elsewhere:
 
 ## Update the optimizer
 
-Replace `dist\optimizer.user.js` with a newer copy, then choose tray menu → **Reload game + script**.
+Replace `dist\optimizer.user.js` with a newer copy, then choose tray menu â†’ **Reload game + script**.
 
 ## Why it's light
 

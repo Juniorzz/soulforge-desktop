@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.89.0
+// @version      3.89.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.89.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.89.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -169,7 +169,7 @@
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeMinRarity: 2, // Bond Runes only protect fusions whose result is Epic or better
     ladderPerCycle: 4, // spare-hero ladder fusions per Advisor pass
-    townIdleSec: 600, // a party idle in town or at the Camp this long (Auto on, nothing running) goes back to hunting
+    townIdleSec: 60, // a party idle in town or at the Camp this long after your last click (Auto on, nothing running) goes back to hunting
     levelGap: 10, // a party hero this many levels under the middle hero hunts where they level fastest
     bookMinGain: 0.01, // a skill book is used when it adds at least 1% simulated XP/h; otherwise it's kept
     craftMinGain: 0.01, // a Workshop piece is made when the team gains at least 1% from it (worst roll, with the forge)
@@ -2159,9 +2159,10 @@
       } else if (sv.dungeon) html = `<b>In a dungeon</b>${sv.dungeon.id ? ': ' + esc(String(sv.dungeon.id).replace(/_/g, ' ')) : ''} · back to hunting when it ends`;
       else if (st.atCamp || inTown()) {
         const ours = CAMP_BY_US && TOWN_WHY;
-        const left = Math.max(0, Math.ceil(((TOWN_SINCE ? TOWN_SINCE : Date.now()) + CFG.townIdleSec * 1000 - Date.now()) / 60000));
+        const since = Math.max(TOWN_SINCE || Date.now(), USER_INPUT_AT);
+        const left = Math.max(0, Math.ceil((since + CFG.townIdleSec * 1000 - Date.now()) / 1000));
         html = ours ? `<b>${st.atCamp ? 'At the Camp' : 'In town'}:</b> ${esc(TOWN_WHY)}`
-          : `<b>${st.atCamp ? 'At the Camp' : 'In town'}</b>, not sent by the optimizer · back to hunting ${left ? `in ${left} min` : 'now'}`;
+          : `<b>${st.atCamp ? 'At the Camp' : 'In town'}</b> · back to hunting ${left ? `in ${left} s (your clicks restart it)` : 'now'}`;
       } else {
         const m = sv.lastHuntMap || sv.mapId;
         // the real last check (saved only when one ran); before the first one, when it comes
@@ -5681,16 +5682,20 @@
   }
 
   // Back to hunting: a party left in town or at the Camp earns nothing. Right after a start (a crash or restart in
-  // the middle of an errand) it goes back within a minute; otherwise after 10 idle minutes there.
+  // the middle of an errand) or any other visit, it goes back after a minute with no clicks from you.
   const STARTED_AT = Date.now();
-  let TOWN_SINCE = 0, TOWN_FIXING = false;
+  let TOWN_SINCE = 0, TOWN_FIXING = false, USER_INPUT_AT = 0;
+  // the player's own clicks and keys (isTrusted: never the optimizer's own synthetic ones) restart the countdown,
+  // so a player busy in town or at the Camp is never pulled away: the party leaves only after CFG.townIdleSec (1 min) without input
+  for (const ev of ['pointerdown', 'keydown', 'wheel']) window.addEventListener(ev, (e) => { if (e.isTrusted) USER_INPUT_AT = Date.now(); }, { capture: true, passive: true });
   async function townWatch() {
     const s = liveSave();
     if (!s || autoPaused() || s.dungeon || !s.lastHuntMap) { TOWN_SINCE = 0; return; }
     const idleThere = inTown() || store().getState().atCamp;
     if (!idleThere || ADV_RUNNING || BUSY || TAC_BUSY || TOWN_FIXING) { if (!idleThere) TOWN_SINCE = 0; return; }
     if (!TOWN_SINCE) TOWN_SINCE = Date.now();
-    const wait = Date.now() - STARTED_AT < 5 * 60 * 1000 ? 60 * 1000 : CFG.townIdleSec * 1000;
+    if (USER_INPUT_AT > TOWN_SINCE) TOWN_SINCE = USER_INPUT_AT; // you're using the game: the minute starts again
+    const wait = CFG.townIdleSec * 1000;
     if (Date.now() - TOWN_SINCE < wait) return;
     TOWN_FIXING = true;
     try {
@@ -5837,7 +5842,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+  window.__sfoDebug = { VERSION, syncGameSettings, carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
