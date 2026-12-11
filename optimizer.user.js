@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.100.2
+// @version      3.100.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.100.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.100.3'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2483,14 +2483,8 @@
   const SIM_RATE = lsGet('sfo.simRate', {});
   async function eta(say, text, kind, units, run) {
     const exp = (SIM_RATE[kind] || 0) * units, t0 = Date.now();
-    // never simulate while parked in town for an errand: the party goes back to the hunt first (a later errand
-    // reopens the Camp in a moment), so minutes of sims never cost minutes of hunting
-    if (TOWN_BATCH > 0 && (TOWN_LEAVE || CAMP_BY_US) && atTownOrCamp() && !liveSave().dungeon) {
-      TOWN_LEAVE = false;
-      try { await leaveCampNow(); } catch (_) { /* townWatch brings it back */ }
-      CAMP_BY_US = false;
-    }
-    const tick =() => { if (say) say(text, exp ? Math.min(0.97, (Date.now() - t0) / exp) : undefined); };
+    await huntWhileThinking(exp);
+    const tick = () => { if (say) say(text, exp ? Math.min(0.97, (Date.now() - t0) / exp) : undefined); };
     tick();
     const iv = say ? setInterval(tick, 1000) : null;
     try { return await run(); } finally {
@@ -3154,10 +3148,16 @@
   // the simulators hold one party at a time (setSave), so checks that run at the same moment (Advisor timer, a tab's
   // button) take turns instead of loading their party over each other's mid-run
   let SIM_Q = Promise.resolve();
-  // long simulations: with VIP (the Camp is one click away) the party hunts while the optimizer thinks, and comes back
-  // for the next town-only step; without VIP (a walk each way) it stays in town until the routine ends
-  const huntWhileThinking = async () => {
-    try { if (CAMP_BY_US && store().getState().atCamp && useCamp() && !document.querySelector('.npc-close')) { TOWN_LEAVE = false; await leaveCampNow(); CAMP_BY_US = false; } } catch (_) { /* carry on */ }
+  // simulations: with VIP (the Camp is one click away) the party hunts while the optimizer thinks, and comes back for
+  // the next town-only step. Without VIP (a walk each way) it stays in town for short ones, and walks back to the hunt
+  // before any expected to take over a minute ("Who's useful" alone can take 20). expMs: the expected duration.
+  const huntWhileThinking = async (expMs = 0) => {
+    try {
+      if (!(CAMP_BY_US || TOWN_LEAVE) || !atTownOrCamp() || (liveSave() || {}).dungeon) return;
+      const camp = store().getState().atCamp && useCamp();
+      if (camp ? document.querySelector('.npc-close') : expMs < 60000) return;
+      TOWN_LEAVE = false; await leaveCampNow(); CAMP_BY_US = false;
+    } catch (_) { /* carry on */ }
   };
   function simTurn(fn) { const run = async () => { await huntWhileThinking(); return fn(); }; const p = SIM_Q.then(run, run); SIM_Q = p.catch(() => {}); return p; }
   async function loadSim() {
@@ -3529,6 +3529,7 @@
     };
 
     const res = [];
+    await huntWhileThinking(lineups.length > 20 ? 120000 : 0);
     for (let i = 0; i < lineups.length; i++) {
       try { res.push(await score(lineups[i])); } catch (e) { log('party planner: lineup skipped', e); }
       if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length})`, CFG.progScoreShare * (i + 1) / lineups.length);
