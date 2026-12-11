@@ -235,9 +235,56 @@
   // hands the thread back to the game for one turn, without the 4 ms floor browsers put on chained zero timers
   const yieldNow = () => new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
   const clickPause = () => sleep(CFG.clickPauseMs[0] + Math.random() * (CFG.clickPauseMs[1] - CFG.clickPauseMs[0]));
-  const log = (...a) => console.log('%c[Optimizer]', 'color:#e0a040', ...a);
+  const log = (...a) => {
+    console.log('%c[Optimizer]', 'color:#e0a040', ...a);
+    const err = a.find((x) => x instanceof Error); // a caught error, logged where it was handled
+    if (err) errLog('caught', a.filter((x) => typeof x === 'string').join(' ') || 'error', errText(err));
+  };
   const lsGet = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (_) { return d; } };
   const lsSet = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+
+  // ------------------------------------------------------ error log (kept across reloads, for fixing later)
+  // Every game action the game refused (with its reason and the command), every optimizer crash and every caught
+  // error, with what was being done and where the party was. The last CFG-free 200 entries; the same error again
+  // within the last 10 entries is counted on its first entry instead of added. Read it with __sfoDebug.errors().
+  const ERR_KEY = 'sfOtim.errLog', ERR_MAX = 200;
+  function errText(e) {
+    if (!(e instanceof Error)) return String(e);
+    const at = String(e.stack || '').split('\n').slice(1, 4).map((s) => s.trim().replace(/^at /, '')).join(' < ');
+    return e.message + (at ? ' @ ' + at : '');
+  }
+  function errLog(kind, what, detail) {
+    try {
+      let ctx = '', act = '', game = '?';
+      try { const s = liveSave(); if (s) ctx = (s.dungeon ? `in a dungeon (${s.dungeon.kind || '?'}${s.dungeon.floor ? ' floor ' + s.dungeon.floor : ''})` : atTownOrCamp() ? 'in town or the Camp' : 'hunting') + ' · ' + s.mapId + ' ' + (s.stage || ''); } catch (_) { /* not loaded yet */ }
+      try { act = NOW.text || ''; } catch (_) { /* not set up yet */ }
+      try { game = LOADED_BUNDLE || '?'; } catch (_) { /* not set up yet */ }
+      const e = { t: Date.now(), v: VERSION, game, kind, what: String(what).slice(0, 160), detail: String(detail || '').slice(0, 500), act: act.slice(0, 120), ctx, n: 1 };
+      const list = lsGet(ERR_KEY, []);
+      const i = list.slice(0, 10).findIndex((x) => x.kind === e.kind && x.what === e.what && x.detail === e.detail);
+      if (i >= 0) { const x = list.splice(i, 1)[0]; x.n = (x.n || 1) + 1; x.last = e.t; x.act = e.act; x.ctx = e.ctx; list.unshift(x); } else list.unshift(e);
+      list.length = Math.min(list.length, ERR_MAX);
+      lsSet(ERR_KEY, list);
+    } catch (_) { /* the log never breaks the optimizer */ }
+  }
+  const errList = (n = 50) => lsGet(ERR_KEY, []).slice(0, n).map((x) => {
+    const tm = (t) => new Date(t).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return `${tm(x.t)}${x.n > 1 ? ` (×${x.n}, last ${tm(x.last)})` : ''} [${x.v} · ${x.game}] ${x.kind}: ${x.what} — ${x.detail}${x.act ? ` | doing: ${x.act}` : ''}${x.ctx ? ` | ${x.ctx}` : ''}`;
+  }).join('\n');
+  // optimizer crashes are reported with console.error('[Optimizer] …', error): those are kept too (once per page)
+  if (!window.__sfoErrHook) {
+    window.__sfoErrHook = true;
+    const ce = console.error.bind(console);
+    console.error = (...a) => {
+      try {
+        if (typeof a[0] === 'string' && a[0].startsWith('[Optimizer]')) {
+          const err = a.find((x) => x instanceof Error);
+          errLog('crash', a[0].replace(/^\[Optimizer\]\s*/, ''), err ? errText(err) : a.slice(1).map(String).join(' '));
+        }
+      } catch (_) { /* never in the way */ }
+      return ce(...a);
+    };
+  }
 
   // ------------------------------------------------------ game store
   function findStore() {
@@ -326,10 +373,11 @@
     while (GUARD.times.length && now - GUARD.times[0] > 60000) GUARD.times.shift();
     if (GUARD.times.length > CFG.guardMaxPerMin) { tripGuard(`more than ${CFG.guardMaxPerMin} game actions in one minute`); return { error: 'paused: ' + GUARD.reason }; }
     let r;
-    try { r = await st.send(cmd); } catch (e) { if (++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (${String(e && e.message || e).slice(0, 60)})`); throw e; }
+    try { r = await st.send(cmd); } catch (e) { errLog('game action threw', cmd && cmd.type, errText(e) + ' | ' + JSON.stringify(cmd).slice(0, 200)); if (++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (${String(e && e.message || e).slice(0, 60)})`); throw e; }
     if (r && r.error) {
       (window.__sfoFails = window.__sfoFails || []).unshift(`${new Date().toLocaleTimeString()} ${cmd && cmd.type}: ${String(r.error).slice(0, 80)}`);
       window.__sfoFails.length = Math.min(window.__sfoFails.length, 20);
+      errLog('game refused', cmd && cmd.type, String(r.error) + ' | ' + JSON.stringify(cmd).slice(0, 200));
       // town-only work refused during a dungeon (the Depths can run for hours) waits; it isn't a malfunction
       const waits = (/cidade ou no acampamento|in a dungeon|masmorra/i.test(String(r.error))) && (liveSave() || {}).dungeon;
       if (!waits && ++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (last: ${cmd && cmd.type}: ${String(r.error).slice(0, 60)})`);
@@ -473,7 +521,12 @@
     if (fails.length) {
       const msg = `Self-test: ${fails.length} feature(s) broken after the update: ${fails.join(' · ')}. Tell Claude to fix the script.`;
       if (fails.join('|') !== was || !prev || prev.key !== key) { forgeLogAdd(msg); setTimeout(() => notify(msg), 600); }
-    } else if (!prev || prev.key !== key) forgeLogAdd(`Self-test: all ${ok.length} checks passed (${LOADED_BUNDLE}, optimizer ${VERSION}).`);
+    } else if (!prev || prev.key !== key) {
+      // errors kept since the last self-test (the error log is for Claude to read and fix)
+      const since = prev ? prev.at : 0, errs = lsGet(ERR_KEY, []).filter((x) => (x.last || x.t) > since);
+      const errTxt = errs.length ? ` ${errs.reduce((a, x) => a + (x.n || 1), 0)} error(s) logged since the last check: ask Claude to read the error log.` : '';
+      forgeLogAdd(`Self-test: all ${ok.length} checks passed (${LOADED_BUNDLE}, optimizer ${VERSION}).` + errTxt);
+    }
     return res;
   }
   setTimeout(function st() { loadGame(() => {}).then(() => selfTest()).catch((e) => log('self-test', e)); setTimeout(st, 6 * 3600 * 1000); }, 120000);
@@ -6612,7 +6665,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
