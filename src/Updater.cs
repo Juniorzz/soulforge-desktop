@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.9";
+        public const string AppVersion = "1.1.10";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -130,25 +130,33 @@ namespace SoulForgeDesktop
         bool reloadPending;
 
         /// <summary>True while the optimizer is mid-work (fusing, forging, a town tripâ€¦) or the party is in a dungeon.</summary>
-        async Task<bool> PageBusy()
+        internal async Task<bool> PageBusy() { return await PageState() != "idle"; }
+
+        /// <summary>"dungeon" while the party is in a dungeon (a reload ends the run), "work" while the optimizer is
+        /// mid-work, else "idle".</summary>
+        async Task<string> PageState()
         {
             try
             {
-                if (web == null || web.CoreWebView2 == null) return false;
-                string r = await web.CoreWebView2.ExecuteScriptAsync("(()=>{try{const D=window.__sfoDebug,s=D&&D.liveSave&&D.liveSave();return !!(window.__sfoWork||(s&&s.dungeon))}catch(e){return false}})()");
-                return r == "true";
+                if (web == null || web.CoreWebView2 == null) return "idle";
+                string r = await web.CoreWebView2.ExecuteScriptAsync("(()=>{try{const D=window.__sfoDebug,s=D&&D.liveSave&&D.liveSave();return s&&s.dungeon?'dungeon':window.__sfoWork?'work':'idle'}catch(e){return 'idle'}})()");
+                return r.Trim('"');
             }
-            catch { return false; }
+            catch { return "idle"; }
         }
 
-        /// <summary>Waits until the optimizer has been idle for two checks in a row (10 s apart), at most maxMin minutes.</summary>
+        /// <summary>Waits until the page has been idle for two checks in a row (10 s apart): at most maxMin minutes of
+        /// optimizer work, but a dungeon run (a Depths climb can last hours) is waited out for up to 12 h.</summary>
         async Task WaitIdle(int maxMin)
         {
             var sw = Stopwatch.StartNew();
+            double work = 0;
             int calm = 0;
-            while (sw.Elapsed.TotalMinutes < maxMin)
+            while (sw.Elapsed.TotalHours < 12)
             {
-                if (await PageBusy()) calm = 0; else if (++calm >= 2) return;
+                string st = await PageState();
+                if (st == "idle") { if (++calm >= 2) return; }
+                else { calm = 0; if (st == "work" && (work += 10.0 / 60) >= maxMin) return; }
                 await Task.Delay(10000);
             }
         }

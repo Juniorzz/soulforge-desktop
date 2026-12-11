@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.4
+// @version      3.101.5
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.4'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.5'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3071,6 +3071,9 @@
   async function improveAll({ manual }) {
     try { await loadGame(manual ? setStatus : () => {}); } catch (e) { if (manual) setStatus('Error: ' + e.message); return; }
     if (GAME_RISK) { setBtn('forge stopped: the game changed'); if (manual) setStatus('Stopped: the game changed (' + GAME_RISK + '). Nothing was done; update the script.'); return; }
+    // the forge, reforge and bag cleaning need the town or the Camp, and leaving a dungeon forfeits it: they wait
+    // for the run to end (the next forge tick after it runs them all)
+    if ((liveSave() || {}).dungeon) { if (manual) setStatus('In a dungeon: the forge waits until the run ends (leaving would forfeit it).'); return; }
     BUSY = true;
     townBatchStart();
     const hm = () => new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });

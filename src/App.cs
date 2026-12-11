@@ -1103,12 +1103,12 @@ namespace SoulForgeDesktop
         }
 
         /// <summary>Every 10 min. Long-lived pages slowly grow memory; reload only when nobody sees it and nothing runs.</summary>
-        void Housekeeping()
+        async void Housekeeping()
         {
             if (web == null || web.CoreWebView2 == null) return;
             if (dupOf.Length > 0) { string a = myAccount; myAccount = ""; CheckAccount(a); } // other client closed? resume
             bool hidden = !Visible || !IsHandleCreated || !IsWindowVisible(Handle) || WindowState == FormWindowState.Minimized;
-            if (hidden && state == State.Idle && (DateTime.UtcNow - pageLoadedAt).TotalHours >= 12)
+            if (hidden && state == State.Idle && (DateTime.UtcNow - pageLoadedAt).TotalHours >= 12 && !await PageBusy())
             {
                 AddRecent("Routine refresh after 12 h (keeps memory in check)");
                 web.CoreWebView2.Reload();
