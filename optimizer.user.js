@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.91.4
+// @version      3.91.5
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.91.4'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.91.5'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -54,8 +54,27 @@
   // endless animations (pulsing chest pill, chat glows…) keep the whole window redrawing every frame: frozen while paused.
   // Ones that end on their own (toasts, popups, notices) keep running, since things wait for them to finish.
   const frozenAnims = new Set();
-  const freezeEndless = () => { try { for (const a of document.getAnimations()) if (a.playState === 'running' && a.effect && a.effect.getTiming().iterations === Infinity) { a.pause(); frozenAnims.add(a); } } catch (_) { /* old engine */ } };
-  const thawEndless = () => { for (const a of frozenAnims) { try { a.play(); } catch (_) { /* gone */ } } frozenAnims.clear(); };
+  // chat emotes are animated WebP images (no CSS animation to pause): each one shows a still of its current frame
+  // instead, and gets its animated picture back when the view is on again. One still per emote, made once
+  const emoteStills = new Map();
+  const freezeEmotes = () => {
+    for (const im of document.querySelectorAll('img.emote:not([data-sfo-anim])')) {
+      const src = im.getAttribute('src') || '';
+      if (!/\.webp(\?|$)/.test(src) || !im.complete || !im.naturalWidth) continue; // not loaded yet: the next round
+      let still = emoteStills.get(src);
+      if (!still) {
+        try {
+          const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight;
+          c.getContext('2d').drawImage(im, 0, 0); still = c.toDataURL('image/png');
+        } catch (_) { continue; }
+        if (emoteStills.size < 300) emoteStills.set(src, still);
+      }
+      im.dataset.sfoAnim = src; im.src = still;
+    }
+  };
+  const thawEmotes = () => { for (const im of document.querySelectorAll('img.emote[data-sfo-anim]')) { im.src = im.dataset.sfoAnim; delete im.dataset.sfoAnim; } };
+  const freezeEndless = () => { try { for (const a of document.getAnimations()) if (a.playState === 'running' && a.effect && a.effect.getTiming().iterations === Infinity) { a.pause(); frozenAnims.add(a); } } catch (_) { /* old engine */ } try { freezeEmotes(); } catch (_) { /* carry on */ } };
+  const thawEndless = () => { for (const a of frozenAnims) { try { a.play(); } catch (_) { /* gone */ } } frozenAnims.clear(); try { thawEmotes(); } catch (_) { /* carry on */ } };
   setInterval(() => { if (!noDraw()) return; freezeEndless(); if (!heldFrames.size) return; const cbs = [...heldFrames.values()]; heldFrames.clear(); for (const cb of cbs) RAF0(cb); }, 5000);
   window.cancelAnimationFrame = function (id) { if (heldFrames.delete(id)) return; CAF0(id); };
   function setRender(on) {
