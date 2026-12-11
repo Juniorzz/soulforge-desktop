@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.98.1
+// @version      3.99.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.98.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.99.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -169,6 +169,10 @@
     potLow: 500,            // potions: below 500 health or mana potions, a restock trip…
     potFill: 3000,          // …tops both up to 3,000 (12 and 15 gold each), after the current fight/boss
     investMinGain: 0.10,    // a lineup that needs a low-level hero leveled first must beat today's by 10%+ XP/h at their target level
+    supportGap: 5,          // your best tank and best healer stay within 5 levels of the party: when one falls further behind it joins
+                            // the party to catch up (one hero at a time), ready for dungeons, trials and the Depths
+    wipeMemoryH: 12,        // a spot where this party really wiped is avoided for 12 h, or until its weakest hero is 3+ levels higher
+    wipeMemoryLv: 3,
     // codex: each monster page (1k/20k/100k kills of a mob, 5/50/500 of a field boss) is +0.4% ATK for good, about +0.3%
     // kill speed; over two days that's worth ~15% of an hour's XP. Pages due in the next few hours count at that value.
     codexPageXpH: 0.15,
@@ -781,6 +785,16 @@
   // ------------------------------------------------------------ roles
   const loadRoles = () => lsGet(LS.roles, {});
   const roleOf = (hero, roles) => roles[hero.uid] || (hero.classId === 'knight' ? 'tank' : hero.classId === 'healer' ? 'heal' : 'dps');
+  // custom party roles (Party tab): 3 slots, each Auto / DPS / Tank / Healer. All Auto = no rule.
+  const TPL_KEY = 'sfo.partyTemplate', TPL_NAME = { any: 'Auto', dps: 'DPS', tank: 'Tank', heal: 'Healer' };
+  const partyTemplate = () => { const t = lsGet(TPL_KEY, null); return Array.isArray(t) && t.some((x) => x !== 'any') ? t : null; };
+  const tplNeed = (tpl, size) => { const n = {}; for (const r of tpl.slice(0, size)) if (r !== 'any') n[r] = (n[r] || 0) + 1; return n; };
+  /** Does this lineup have every role the template asks for? (Auto slots take anyone.) */
+  const fitsTemplate = (heroes, roles, tpl = partyTemplate()) => {
+    if (!tpl) return true;
+    const have = {}; for (const h of heroes) { const r = roleOf(h, roles); have[r] = (have[r] || 0) + 1; }
+    return Object.entries(tplNeed(tpl, heroes.length)).every(([r, n]) => (have[r] || 0) >= n);
+  };
 
   // ----------------------------------------------------------- optimizer
   // The gear and skill searches are generators: optimize() / optimizeSkills() run them straight through, while the
@@ -2620,9 +2634,11 @@
         ${info("Rarity, extra skill points and unlocked skills all count. Gear is re-fitted for each lineup, then the best are checked in simulated hunts and boss fights. With the automatic switch on, the Advisor (Grow tab) swaps lineups for you; the Undo button on the Gear tab puts the last one back.")}</p>
       <div class="card">
         ${sw('advswap', 'Swap lineups automatically', 'Uses a stronger lineup once it is ready, and brings in heroes worth leveling (spare heroes give them XP first)', advCfg('swap', true))}
-        ${sw('partyroles', 'Keep a tank and a healer', 'Only lineups with the same roles as now', lsGet('sfOtim.partyKeepRoles', true))}
+        ${sw('partyroles', 'At most one tank and one healer', 'Never two of either, unless your party roles below ask for them', lsGet('sfOtim.partyKeepRoles', true))}
         ${sw('partyweapon', 'What-if: refined weapon', "New heroes get a weapon refined like the one they replace (refines can't move between classes)", lsGet('sfOtim.partyEqualWeapon', false))}
         <div class="acts" style="margin-top:8px"><button class="b pri" data-act="pt">${ic('play')}Plan party</button><span class="hint">About 1–3 min</span></div></div>
+      <div class="card"><div class="ch"><b>Party roles</b><span>${partyTemplate() ? 'your rule' : 'all Auto: the trainer decides'} ${info('Pick what each slot must be, for example Tank + Healer + DPS, or Tank + 2 DPS. Auto takes anyone. The trainer only uses lineups with these roles and swaps to one if the party lacks them, bringing in at most one low-level hero at a time. With all Auto, it still keeps your best tank and healer within ' + CFG.supportGap + ' levels of the party for dungeons, trials and the Depths.')}</span></div>
+        ${[0, 1, 2].map((i) => { const tp = lsGet(TPL_KEY, null) || []; const v = tp[i] || 'any'; return `<div class="hr"><div class="n"><b>Slot ${i + 1}</b></div><select data-tpl="${i}" aria-label="Party slot ${i + 1} role">${Object.entries(TPL_NAME).map(([k, nm]) => `<option value="${k}"${k === v ? ' selected' : ''}>${nm}</option>`).join('')}</select></div>`; }).join('')}</div>
       <div class="partyres"></div></div>`;
 
     // ---- Boss
@@ -2678,6 +2694,10 @@
       gainSave(gl, (+gl.value || 0) + +b.dataset.d);
     }));
     onSw('partyroles', (v) => lsSet('sfOtim.partyKeepRoles', v));
+    box.querySelectorAll('select[data-tpl]').forEach((sel) => sel.addEventListener('change', () => {
+      const tp = [0, 1, 2].map((i) => (box.querySelector(`select[data-tpl="${i}"]`) || {}).value || 'any');
+      lsSet(TPL_KEY, tp); PARTY = null; ADV_PARTY_SIG = ''; FUTURE = null; render(); // the next check plans with the new roles
+    }));
     onSw('partyweapon', (v) => lsSet('sfOtim.partyEqualWeapon', v));
     onSw('advswap', (v) => advSet('swap', v));
     onSw('bmauto', (v) => { lsSet('sfOtim.bmAuto', v); render(); });
@@ -3378,13 +3398,22 @@
     }
     const roleKey = (hs) => hs.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
     const want = roleKey(party), noHeal = want.split(',').filter((r) => r && r !== 'heal').join(','), noTank = want.split(',').filter((r) => r && r !== 'tank').join(',');
-    const lineups = [];
+    const lineups = [], tpl = partyTemplate(), need = tpl ? tplNeed(tpl, size) : {};
     const pick = (start, acc) => {
       if (acc.length === size) {
         if (new Set(acc.map((h) => h.subclassId)).size !== size) return; // game rule: one hero per subclass
-        // every sensible mix: 3 DPS, 2 DPS + tank, 2 DPS + healer, DPS + tank + healer (never two tanks or two healers);
-        // the best of each mix gets the real combat check, which judges healing and tanking properly
-        if (opts.keepRoles) { const k = roleKey(acc); if (!['', 'tank', 'heal', 'heal,tank'].includes(k)) return; }
+        // the current party is always scored (everything is compared with it), whatever the rules below say
+        if (!acc.every((h) => isParty.has(h.uid))) {
+          // your party roles (Party tab) come first: only lineups with every role you asked for
+          if (tpl && !fitsTemplate(acc, roles, tpl)) return;
+          // every sensible mix: 3 DPS, 2 DPS + tank, 2 DPS + healer, DPS + tank + healer (never two tanks or two healers,
+          // unless your party roles ask for them); the best of each mix gets the real combat check, which judges
+          // healing and tanking properly
+          if (opts.keepRoles) {
+            const n = (r) => acc.filter((h) => roleOf(h, roles) === r).length;
+            if (n('tank') > Math.max(1, need.tank || 0) || n('heal') > Math.max(1, need.heal || 0)) return;
+          }
+        }
         lineups.push(acc.slice());
         return;
       }
@@ -3503,7 +3532,9 @@
       // the real hunt is the ground truth: show the finalists in that order (current party first)
       finals.splice(1, finals.length - 1, ...finals.slice(1).sort((a, b) => b.hunt.xph - a.hunt.xph));
     }
-    const ranked = res.map((r) => ({ names: r.names, sims: r.sims, t: r.t, dps: r.dps, ehp: r.ehp, cur: r === cur }));
+    // with what a swap needs (who goes in and out, pets): the party roles and the tank/healer catch-up pick from these
+    const ranked = res.map((r) => ({ names: r.names, sims: r.sims, t: r.t, dps: r.dps, ehp: r.ehp, cur: r === cur,
+      uids: r.vs.heroes.map((h) => h.uid), inc: r.inc, out: r.out, pets: r.pets, invest: r.invest }));
     return { level, count: lineups.length, keepRoles: !!opts.keepRoles, equalWeapon: !!opts.equalWeapon, cur, finals, ranked, map, savedAt: Date.now() };
   }
 
@@ -4527,6 +4558,35 @@
    * gain the most XP/h: kill XP is capped by the hero's own level, so fast kills on an easier map beat slow kills on
    * the newest one. Every unlocked map and stage is simulated (no wipes allowed); rechecked every 3 levels or hour.
    */
+  // Real wipes. Simulations can call a spot safe that isn't (a fresh hero dies at once, a bad streak…). The game counts
+  // wipes on the stage (stageWipes) and pulls the party back a stage after the second one; the trainer remembers each
+  // real wipe and won't send the same party back there for CFG.wipeMemoryH hours, or until its weakest hero is
+  // CFG.wipeMemoryLv levels stronger.
+  const WIPE_KEY = 'sfo.wipeLog';
+  let WIPE_SEEN = null, TRAVEL_AT = 0;
+  const partyKey = (s) => s.heroes.map((h) => h.uid).sort().join(',');
+  const minLv = (s) => Math.min(...s.heroes.map((h) => h.baseLevel));
+  const mapIdx = (m) => Object.keys(GAME && GAME.MAPS || {}).indexOf(m);
+  function wipeWatch() {
+    const s = liveSave();
+    if (!s || s.dungeon || !s.heroes || !s.heroes.length || !GAME) { WIPE_SEEN = null; return; }
+    const now = { w: s.stageWipes || 0, map: s.lastHuntMap || s.mapId, stage: s.stage || 1, party: partyKey(s), lv: minLv(s) };
+    const p = WIPE_SEEN; WIPE_SEEN = now;
+    if (!p || p.party !== now.party || Date.now() - TRAVEL_AT < 30000) return; // our own moves reset the counter: not a wipe
+    // one more wipe on the stage, or the game's pull-back after the second one (counter back to 0, an earlier spot)
+    const back = mapIdx(now.map) < mapIdx(p.map) || (now.map === p.map && now.stage < p.stage);
+    if (now.w > p.w || (p.w >= 1 && now.w === 0 && back)) {
+      const log = lsGet(WIPE_KEY, []).filter((x) => Date.now() - x.t < 48 * 3600 * 1000).slice(-59);
+      log.push({ t: Date.now(), map: p.map, stage: p.stage, party: p.party, lv: p.lv });
+      lsSet(WIPE_KEY, log);
+    }
+  }
+  /** Did this party really wipe on this spot lately (and hasn't grown stronger since)? */
+  function realWiped(s, map, stage) {
+    const k = partyKey(s), lv = minLv(s);
+    return lsGet(WIPE_KEY, []).some((x) => x.party === k && x.map === map && x.stage === stage
+      && Date.now() - x.t < CFG.wipeMemoryH * 3600 * 1000 && lv < x.lv + CFG.wipeMemoryLv);
+  }
   let LEVEL_SPOT = null;
   async function levelSpot(say) {
     const s = liveSave();
@@ -4552,7 +4612,8 @@
     const per = (r) => (r.sec ? ((r.xpBy || {})[h.uid] || 0) / r.sec * 3600 : 0);
     const totH = (r) => (r.sec ? Object.values(r.xpBy || {}).reduce((a, b) => a + b, 0) / r.sec * 3600 : 0);
     const r1 = await eta(say, `Where does ${h.name} level fastest? (${opts.length} spots)`, 'farm', opts.length * FAST.length, () => sim.farmMany(opts, FAST, CFG.farmSeconds));
-    const ok1 = opts.map((o, i) => ({ o, r: r1[i] })).filter((x) => !x.r.wipes);
+    const hurt = (o) => realWiped(save, o.map, o.stage); // the party really wiped there lately
+    const ok1 = opts.map((o, i) => ({ o, r: r1[i] })).filter((x) => !x.r.wipes && !hurt(x.o));
     const top = ok1.slice().sort((a, b) => per(b.r) - per(a.r)).slice(0, 3);
     // plus the 2 best spots for hero chests, so the chest rule below has them measured properly
     for (const x of ok1.slice().sort((a, b) => chestRate(b.o.map, b.r, b.o.stage) - chestRate(a.o.map, a.r, a.o.stage)).slice(0, 2)) if (!top.includes(x)) top.push(x);
@@ -4560,10 +4621,10 @@
     const r2 = await eta(say, `Where does ${h.name} level fastest? Checking the best ${top.length + 1}`, 'farm', (top.length + 1) * FULL.length, () => sim.farmMany([cur, ...top.map((x) => x.o)], FULL, CFG.farmSeconds));
     const here = per(r2[0]);
     const ch0 = chestRate(cur.map, r2[0], cur.stage);
-    let best = { map: cur.map, stage: cur.stage, xph: here, chestH: ch0 };
+    let best = { map: cur.map, stage: cur.stage, xph: hurt(cur) || r2[0].wipes ? -1 : here, chestH: ch0 };
     top.forEach((x, i) => { const r = r2[i + 1]; if (!r.wipes && per(r) > best.xph * 1.05) best = { map: x.o.map, stage: x.o.stage, xph: per(r), chestH: chestRate(x.o.map, r, x.o.stage) }; });
     // hero chests count here too: 1.5×+ the chests for at most CFG.chestSlack less XP/h for the hero being leveled
-    const all = [{ o: cur, r: r2[0] }, ...top.map((x, i) => ({ o: x.o, r: r2[i + 1] }))].filter((x) => !x.r.wipes)
+    const all = [{ o: cur, r: r2[0] }, ...top.map((x, i) => ({ o: x.o, r: r2[i + 1] }))].filter((x) => !x.r.wipes && !hurt(x.o))
       .map((x) => ({ map: x.o.map, stage: x.o.stage, xph: per(x.r), chestH: chestRate(x.o.map, x.r, x.o.stage), totH: totH(x.r) }));
     const bestTot = (all.find((x) => x.map === best.map && x.stage === best.stage) || { totH: 0 }).totH;
     // …and the whole party's XP/h within the same slack: chests never cost the other heroes their levels
@@ -4614,6 +4675,8 @@
     const rs = await eta(status, `Checking the best ${opts.length} stages…`, 'farm', opts.length * seeds.length, () => sim.farmMany(opts, seeds, CFG.farmSeconds));
     const n = Math.max(1, save.heroes.length);
     const rows = opts.map((o, i) => ({ map: o.map, stage: o.stage, xph: rs[i].xph / n, wipes: rs[i].wipes, runs: rs[i].runs, killsH: rs[i].killsH, goldH: rs[i].goldH, dropsH: rs[i].dropsH, chestH: chestRate(o.map, rs[i], o.stage), deathsH: rs[i].sec ? rs[i].deaths / rs[i].sec * 3600 : 0 }));
+    // a spot where this party really wiped lately counts as wiping, whatever the simulation says (fresh heroes die fast)
+    for (const r of rows) if (realWiped(save, r.map, r.stage)) { r.wipes = Math.max(1, r.wipes || 0); r.realWipe = true; }
     // codex pages each spot would bring in the next CFG.codexWindowH hours (mobs split by their spawn counts)
     const kills = save.kills || {}, TH = { mob: [1e3, 2e4, 1e5], boss: [5, 50, 500] };
     const pagesIn = (id, k, perH, role) => { const n0 = kills[id] || 0, n1 = n0 + perH * CFG.codexWindowH; return TH[role].filter((x) => x > n0 && x <= n1).length; };
@@ -4676,8 +4739,10 @@
     const save = liveSave();
     if (save.dungeon) return 'in a dungeon';
     if (save.atCamp && !CAMP_BY_US) return 'you are at the Camp';
+    if (!a.manual && realWiped(save, a.map, a.stage)) return 'the party really wiped there lately';
     if (!save.atCamp && !inTown()) await waitBossClear(status);
     status(`Travelling to ${mapName(a.map)} ${a.stage}…`);
+    TRAVEL_AT = Date.now(); // the game resets its wipe counter on a move: not a wipe
     const r = await sendCmd({ type: 'setStage', mapId: a.map, stage: a.stage });
     if (r.error) return r.error;
     advSet('travel', { t: Date.now(), map: a.map, stage: a.stage });
@@ -5801,7 +5866,7 @@
       const F = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: forge }, say);
       const c = F.cur;
       const rar = (uid) => ((live.heroes.find((h) => h.uid === uid) || (live.roster || []).find((h) => h.uid === uid)) || {}).rarity || 0;
-      const f = F.finals.slice(1).find((x) => x.sims.length && x.inc.some((h, i) => rar(h.uid) > rar(x.out[i].uid))
+      const f = F.finals.slice(1).find((x) => x.sims.length === 1 && x.inc.some((h, i) => rar(h.uid) > rar(x.out[i].uid))
         && x.hunt && c.hunt && x.hunt.xph >= c.hunt.xph * (1 + CFG.futureMinGain) && !x.hunt.wipes
         && (!x.boss || !c.boss || x.boss.wins >= c.boss.wins) && x.inc.every((h) => !(block[h.uid] > Date.now())));
       if (f) pick = { f, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})` };
@@ -5861,7 +5926,35 @@
     const better = (f) => f.hunt && c.hunt && f.hunt.xph > c.hunt.xph * 1.03 && f.hunt.wipes <= c.hunt.wipes && (!f.boss || !c.boss || f.boss.wins / Math.max(1, f.boss.runs) >= c.boss.wins / Math.max(1, c.boss.runs));
     const keepsLeveler = (f) => !L || !f.out.some((h) => h.uid === L.uid);
     const simUids = (f) => f.inc.filter((h) => f.sims.some((s) => s.name === h.name)).map((h) => h.uid);
-    const block = advCfg('levelBlock', {});
+    const block = advCfg('levelBlock', {}), roles = loadRoles(), tpl = partyTemplate();
+    const blocked = (f) => simUids(f).some((u) => block[u] > Date.now());
+    // a real player never drops two fresh heroes into a party at once: at most one hero below the party's level joins
+    // per swap, and they level (spare heroes' training first, then an easier spot) before the next one comes
+    const oneNew = (f) => f.sims.length <= 1;
+    // a lineup whose low hero is brought in: train them, swap, and mark them as the hero being leveled
+    const join = async (f, note) => {
+      const want = simUids(f);
+      if (want.length) await train(want, parts, say); // spare heroes' training first: instant levels for gold
+      say(`Swapping in ${swapText(f)}${want.length ? ' to level up' : ''}…`);
+      await swapLineup(f, say);
+      if (!want.length) { parts.push(`New lineup: ${swapText(f)} (${note})`); return null; }
+      const hero = f.inc.find((h) => h.uid === want[0]);
+      const lv = (liveSave().heroes.find((h) => h.uid === want[0]) || {}).baseLevel;
+      if (lv != null && lv >= P.level) { parts.push(`New lineup: ${swapText(f)} (${note}; caught up by level transfer)`); return null; }
+      advSet('leveling', { uid: want[0], name: hero.name, target: P.level, until: Date.now() + 72 * 3600 * 1000 });
+      parts.push(`New lineup: ${swapText(f)} (${note}; ${hero.name} levels up from Lv ${lv} to ${P.level} while playing)`);
+      return { uid: want[0], name: hero.name };
+    };
+    // 1. your party roles (Party tab): a party that doesn't have them gets the best lineup that does, even if it
+    // hunts slower (you asked for it). Checked lineups first (real hunt and boss), then the fast score.
+    if (tpl && !fitsTemplate(live.heroes, roles, tpl)) {
+      const ok = (f) => f.inc.length && fresh(f) && oneNew(f) && keepsLeveler(f) && !blocked(f) && !(f.invest && f.invest.length);
+      const heroOf = (u) => live.heroes.find((h) => h.uid === u) || (live.roster || []).find((h) => h.uid === u);
+      const checked = P.finals.slice(1).filter((f) => ok(f) && fitsTemplate(f.vs.heroes, roles, tpl) && f.hunt)
+        .sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (b.hunt.xph - a.hunt.xph))[0];
+      const fit = checked || (P.ranked || []).filter((r) => !r.cur && r.uids && ok(r) && fitsTemplate(r.uids.map(heroOf).filter(Boolean), roles, tpl)).sort((a, b) => b.t - a.t)[0];
+      if (fit) return join(fit, `your party roles: ${tpl.slice(0, live.heroes.length).map((r) => TPL_NAME[r]).join(' · ')}`);
+    }
     const cands = P.finals.slice(1).filter((f) => f.inc.length && fresh(f) && better(f) && keepsLeveler(f) && !(f.invest && f.invest.length));
     const now = cands.find((f) => !f.sims.length);
     if (now) {
@@ -5871,22 +5964,37 @@
       return null;
     }
     if (L) { await train([L.uid], parts, say); return null; } // one hero levels at a time; spare heroes' training helps
-    // bringing in a low-level hero costs the party strength for the whole time they level (Lv 26→39 is ~10M XP,
+    // 2. harder content (dungeons, trials, the Depths) needs a real tank and healer, not just farm speed: the best one
+    // of each you own stays within CFG.supportGap levels of the party. One that fell behind joins in place of the hero
+    // whose absence costs the least, levels up, then the fastest farming lineup is free to come back.
+    const sup = supportNeed(live, roles, block);
+    if (sup) {
+      const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === sup.h.uid && fresh(r) && keepsLeveler(r)
+        && !['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === r.out[0].uid) || {}, roles))).sort((a, b) => b.t - a.t)[0];
+      if (f) return join(f, `${sup.h.name} is your best ${sup.role === 'tank' ? 'tank' : 'healer'} and was ${sup.gap} levels behind: harder content needs them ready`);
+    }
+    // 3. bringing in a low-level hero costs the party strength for the whole time they level (Lv 26→39 is ~10M XP,
     // about a day): only worth it for a big, lasting gain at their target level, not a 3% one
-    let later = cands.find((f) => f.sims.length && f.hunt.xph >= c.hunt.xph * (1 + CFG.investMinGain) && simUids(f).every((u) => !(block[u] > Date.now())));
-    let why = '';
-    if (!later) { const fp = await futurePick(P, live, block, say); if (fp) { later = fp.f; why = fp.why; } }
+    let later = cands.find((f) => f.sims.length && oneNew(f) && f.hunt.xph >= c.hunt.xph * (1 + CFG.investMinGain) && !blocked(f));
+    if (!later) { const fp = await futurePick(P, live, block, say); if (fp) later = fp.f; }
     if (!later) return null;
-    const want = simUids(later);
-    await train(want, parts, say); // spare heroes' training first: instant levels for gold
-    say(`Swapping in ${swapText(later)} to level up…`);
-    await swapLineup(later, say);
-    const hero = later.inc.find((h) => h.uid === want[0]);
-    const lv = (liveSave().heroes.find((h) => h.uid === want[0]) || {}).baseLevel;
-    if (lv != null && lv >= P.level) { parts.push(`New lineup: ${swapText(later)} (caught up by level transfer)`); return null; }
-    advSet('leveling', { uid: want[0], name: hero.name, target: P.level, until: Date.now() + 72 * 3600 * 1000 });
-    parts.push(`New lineup: ${swapText(later)} (${hero.name} levels up from Lv ${lv} to ${P.level} while playing)`);
-    return { uid: want[0], name: hero.name };
+    return join(later, 'stronger once they catch up');
+  }
+  /** The best tank or healer you own (rarest, then highest level) when none is in the party and they're more than
+   *  CFG.supportGap levels below the party's middle hero: the one furthest behind first. */
+  function supportNeed(live, roles, block) {
+    const party = live.heroes;
+    if (party.length < 2) return null;
+    const lv = party.map((h) => h.baseLevel).sort((a, b) => a - b), mid = lv[Math.floor((lv.length - 1) / 2)];
+    const all = [...party, ...(live.roster || [])].filter((h) => GAME.F[h.classId]);
+    const out = [];
+    for (const role of ['tank', 'heal']) {
+      if (party.some((h) => roleOf(h, roles) === role)) continue; // one is playing: they level with the party
+      const best = all.filter((h) => roleOf(h, roles) === role).sort((a, b) => (b.rarity || 0) - (a.rarity || 0) || b.baseLevel - a.baseLevel)[0];
+      if (!best || best.baseLevel >= mid - CFG.supportGap || block[best.uid] > Date.now()) continue;
+      out.push({ role, h: best, gap: mid - best.baseLevel });
+    }
+    return out.sort((a, b) => b.gap - a.gap)[0] || null;
   }
 
   // ------------------------------------------------------------ the loop
@@ -6073,6 +6181,7 @@
     } catch (e) { log('town watch', e); } finally { TOWN_SINCE = 0; TOWN_FIXING = false; }
   }
   setInterval(townWatch, 15000);
+  setInterval(() => { try { wipeWatch(); } catch (_) { /* carry on */ } }, 5000); // two numbers compared: no cost
   // Potions: the game's own trip back only fires when health potions run out (never mana), and its town restock
   // stops at your target (20). Below CFG.potLow of either, the optimizer finishes what the party is doing (the
   // boss out or close: waitBossClear), goes to the Camp (VIP) or town, tops both up to CFG.potFill, and goes back.
@@ -6149,7 +6258,7 @@
         : `<div class="verdict">${ic('sparkles')}<span>${T.cur.map === T.frontier && T.cur.stage === T.fStage ? 'Progressing: the party is on the next boss stage.' : 'The party is already in the best place.'}</span></div>`);
     pg.bind(out); bindAdvSw(out);
     const go = out.querySelector('[data-go]');
-    if (go) go.onclick = async () => { if (BUSY) return; BUSY = true; try { const e = await applyTravel(T.action, setStatus); setStatus(e ? 'Travel skipped: ' + e : 'Travelled.'); if (!e) { T.cur = { map: T.action.map, stage: T.action.stage }; T.action = null; renderTravel(); } } finally { BUSY = false; } };
+    if (go) go.onclick = async () => { if (BUSY) return; BUSY = true; try { const e = await applyTravel({ ...T.action, manual: true }, setStatus); setStatus(e ? 'Travel skipped: ' + e : 'Travelled.'); if (!e) { T.cur = { map: T.action.map, stage: T.action.stage }; T.action = null; renderTravel(); } } finally { BUSY = false; } };
     fitPanel();
   }
   function renderDungeons() {
@@ -6209,7 +6318,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, syncGameSettings, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
