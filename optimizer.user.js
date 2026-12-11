@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.93.2
+// @version      3.94.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.93.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.94.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -190,7 +190,8 @@
     usesMargin: 0.03, // strong = within 3% of that map's best lineup (team score)
     chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
-    runeMinRarity: 2, // Bond Runes only protect fusions whose result is Epic or better
+    runeMinRarity: 4, // Bond Runes only protect fusions whose result is Immortal or better (a failed Epic->Legendary costs ~17 chests' worth, a Legendary->Immortal one ~112: each rune saves ~6x more there)
+    runeHoldAt: 3,    // …and once the account holds this many heroes (or pets) of a rarer tier, runes wait for that tier instead
     ladderPerCycle: 4, // spare-hero ladder fusions per Advisor pass
     townIdleSec: 60, // a party idle in town or at the Camp this long after your last click (Auto on, nothing running) goes back to hunting
     levelGap: 10, // a party hero this many levels under the middle hero hunts where they level fastest
@@ -5057,6 +5058,18 @@
   const traitName = (t) => { const d = t && GAME.TRAITS && GAME.TRAITS[t.id]; return d ? tr(d.name).replace('{el}', EL_NAME[t.el] || t.el || 'Element') : (t ? t.id : '—'); };
   const petName = (p) => { const d = p && GAME.SPECIES && GAME.SPECIES[p.speciesId]; return d ? tr(d.name) : 'pet'; };
   const runes = (save) => (save.materials || {}).runa_de_vinculo || 0;
+  // The rarest tier Bond Runes are spent on: each tier up, a failure costs ~6-7x more, so runes go to the rarest tier the
+  // account can fuse at or is one hero/pet short of (CFG.runeHoldAt), never below CFG.runeMinRarity's result. It moves
+  // up on its own as the roster grows, and back down when that tier is fused away.
+  function runeTier(save) {
+    let t = CFG.runeMinRarity - 1;
+    for (const list of [[...(save.heroes || []), ...(save.roster || [])], save.pets || []]) {
+      const c = {};
+      for (const x of list) if (x.rarity < 6) c[x.rarity] = (c[x.rarity] || 0) + 1;
+      for (const [r, n] of Object.entries(c)) if (n >= CFG.runeHoldAt && +r > t) t = +r;
+    }
+    return t;
+  }
   const scrolls = (save) => (save.materials || {}).pergaminho_de_traco || 0;
   /** Heroes never offered for sacrifice: the party planner's finalists, plus every hero with a use here or on the
    *  maps ahead (heroUses). */
@@ -5225,7 +5238,7 @@
       const tGain = best.tGain > CFG.traitMinGain ? best.tGain : 0;
       // runes keep the partners when the rarity roll fails, but a failed protected fusion also drops the traits:
       // skip them only when the traits are the point (worth >= fuseMinGain on their own)
-      const protect = runes(save) >= need && tGain < CFG.fuseMinGain && h.rarity + 1 >= CFG.runeMinRarity; // runes only for Epic+
+      const protect = runes(save) >= need && tGain < CFG.fuseMinGain && h.rarity >= runeTier(save); // runes only for the rarest tier in reach
       const ev = p * gain + (protect ? p : 1) * tGain;
       const traitTxt = tGain ? best.pick.map((q) => { const d = pool.find((x) => x.uid === q.fromUid);
         return `${traitName(d.traits[q.index])} (from ${d.name}) replaces ${traitName(h.traits[q.slot])}`; }).join(', ') : '';
@@ -5243,7 +5256,7 @@
         const gain = teamValue(up) - base;
         const p = GAME.fusePet[pet.rarity] || 0, need = pet.rarity + 1;
         out.pets.push({ uid: pet.uid, name: petName(pet), owner: h.name, rarity: pet.rarity, chance: p, cost: GAME.fuseCost(pet.rarity), gain, ev: p * gain,
-          protect: runes(save) >= need && pet.rarity + 1 >= CFG.runeMinRarity, runesNeed: need, partners: pool.slice(0, 3).map((x) => ({ uid: x.uid, name: petName(x) })) });
+          protect: runes(save) >= need && pet.rarity >= runeTier(save), runesNeed: need, partners: pool.slice(0, 3).map((x) => ({ uid: x.uid, name: petName(x) })) });
       }
     }
     // level transfer: stored heroes worth leveling (from the party planner) get XP from heroes nobody needs
@@ -5454,7 +5467,7 @@
         const cost = GAME.fuseCost(m.rarity), need = m.rarity + 1;
         if (save.gold - cost < CFG.forgeReserve) break;
         const partyNeed = Math.max(0, ...save.heroes.map((h) => h.rarity + 1));
-        const protect = m.rarity + 1 >= CFG.runeMinRarity && runes(save) - need >= partyNeed;
+        const protect = m.rarity >= runeTier(save) && runes(save) - need >= partyNeed;
         f = { uid: m.uid, name: m.name, rarity: m.rarity, partners: [...pool].sort((a, b) => a.baseLevel - b.baseLevel).slice(0, 3), inherit: [], protect, cost };
         break;
       }
@@ -6014,7 +6027,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings,
+  window.__sfoDebug = { VERSION, syncGameSettings, runeTier,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
