@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.100.0
+// @version      3.100.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.100.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.100.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -442,6 +442,12 @@
       const sim = await loadSim();
       const v = await sim.call(`self.__sfoVal(${JSON.stringify([it])})`);
       return v && v[0] && v[0].gold > 0 ? null : "the items' reference value wasn't found";
+    });
+    await t('daily dungeons', async () => {
+      const sim = await loadSim();
+      if (!sim.dgDefs) return "the game's dungeon code wasn't found";
+      await sim.setSave(s); const d = await sim.dgDefs();
+      return d && d.list.length && d.diffs.length ? null : 'no dungeons or difficulties listed';
     });
     await t('refine transfer math', () => { const r = transferResult({ refine: 10, stars: 1 }, { refine: 0, stars: 0 }); return r.refine > 0 ? null : 'result is empty'; });
     await t('game rules and commands', () => (GAME_RISK ? GAME_RISK : null));
@@ -2472,7 +2478,14 @@
   const SIM_RATE = lsGet('sfo.simRate', {});
   async function eta(say, text, kind, units, run) {
     const exp = (SIM_RATE[kind] || 0) * units, t0 = Date.now();
-    const tick = () => { if (say) say(text, exp ? Math.min(0.97, (Date.now() - t0) / exp) : undefined); };
+    // never simulate while parked in town for an errand: the party goes back to the hunt first (a later errand
+    // reopens the Camp in a moment), so minutes of sims never cost minutes of hunting
+    if (TOWN_BATCH > 0 && (TOWN_LEAVE || CAMP_BY_US) && atTownOrCamp() && !liveSave().dungeon) {
+      TOWN_LEAVE = false;
+      try { await leaveCampNow(); } catch (_) { /* townWatch brings it back */ }
+      CAMP_BY_US = false;
+    }
+    const tick =() => { if (say) say(text, exp ? Math.min(0.97, (Date.now() - t0) / exp) : undefined); };
     tick();
     const iv = say ? setInterval(tick, 1000) : null;
     try { return await run(); } finally {
@@ -3179,7 +3192,7 @@
     const dPf = opt1(/function ([\w$]+)\(e,t,n,r=[\w$]+\(\)\)\{let i=[\w$]+\(e,t,n,r\);if\(i\)return i;let a=e\.save;return a\.daily\.used\[t\]/g);
     const dUf = opt1(/function ([\w$]+)\(e,t,n=[\w$]+\(\)\)\{return [\w$]+\(e,n\),Math\.max\(0,/g);
     const dDf = opt1(/function ([\w$]+)\(e,t\)\{return e\.unlockedMaps\.includes\([\w$]+\[[\w$]+\[t\]\.reqMap-1\]\)\}/g);
-    const dDefs = opt1(/([\w$]+)=\[\{name:`Normal`,reqMap:[^\]]+\],([\w$]+)=\{biblioteca:/g);
+    const dDefs = opt1(/([\w$]+)=\[\{name:`Normal`,reqMap:[^\]]+\],(?:[\w$]+=\[[^\]]*\];function [\w$]+\(e,t\)\{[^}]*\}const )?([\w$]+)=\{biblioteca:/g);
     const dungeonCode = dPf && dUf && dDf && dDefs ? `
       self.__sfoDgDefs=()=>({list:Object.values(${dDefs[2]}).map(d=>({id:d.id,name:d.name,blurb:d.blurb})),diffs:${dDefs[1]}.map((c,i)=>({i,name:c.name,reqMap:c.reqMap,rewardMul:c.rewardMul,open:!!${dDf[1]}(self.__sfoSave,i)})),
         entries:Object.fromEntries(Object.keys(${dDefs[2]}).map(id=>[id,${dUf[1]}(self.__sfoSave,id)]))});
