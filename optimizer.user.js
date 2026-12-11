@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.93.0
+// @version      3.93.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.93.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.93.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1668,7 +1668,7 @@
     const t0 = Date.now();
     while (bossNear() && Date.now() - t0 < CFG.bossWaitSec * 1000) {
       const s = stageNow();
-      (say || doing)(s.bossAlive ? 'Waiting: the stage boss is out, finishing it before leaving the map' : `Waiting: the stage boss is close (${s.kills}/${s.need} kills), getting it before leaving the map`);
+      (say || doing)(s.bossAlive ? 'Finishing the stage boss before leaving' : `Stage boss first (${s.kills}/${s.need} kills)`);
       await sleep(3000);
     }
   }
@@ -2284,9 +2284,12 @@
         html = `<b>Hunting</b> ${esc(mapLabel(m, sv.stage))}${last}${held}`;
       }
       title = html.replace(/<[^>]+>/g, '');
+      // the line stays short (the bar shows the progress); hovering gives the details
+      if (working) title += (NOW.detail ? '\n' + NOW.detail : '') + (NOW.f != null ? `\n${Math.floor(NOW.f * 100)}% done` : '');
     } catch (_) { return; }
-    if (html === STAT_TXT) return;
-    STAT_TXT = html; statEl.innerHTML = html; statEl.title = title + '\nClick: open the Optimizer';
+    if (html + title === STAT_TXT) return;
+    const htmlChanged = statEl.dataset.h !== html;
+    STAT_TXT = html + title; if (htmlChanged) { statEl.innerHTML = html; statEl.dataset.h = html; } statEl.title = title + '\nClick: open the Optimizer';
     posStat();
   }
   // under the button (above it when the button sits in the lower half), left-aligned with it; hidden with the panel open
@@ -2309,26 +2312,28 @@
   // Progress of the current action: a fraction given by the step (doing(text, 0.4)), or read from the text's own count
   // ("Dismantling 3/60…", "Scoring lineups… (120/430)"). A step made of parts passes its overall fraction itself.
   // The time left is estimated from the pace so far; with no count, the time spent shows.
-  let TASK = { at: 0, f: 0 };
-  const doing = (t, frac) => {
+  let TASK = { at: 0, f: 0, f0: 0, key: '' };
+  const doing = (t, frac, detail) => {
     if (!t) return;
     const text = String(t).replace(/<[^>]+>/g, ''), now = Date.now();
     let f = typeof frac === 'number' ? frac : null;
     if (f == null) { const m = text.match(/(\d[\d,]*)\s*(?:\/|of)\s*(\d[\d,]*)/); if (m) { const a = +m[1].replace(/,/g, ''), b = +m[2].replace(/,/g, ''); if (b > 1 && a <= b) f = a / b; } }
     if (f != null) f = Math.max(0, Math.min(1, f));
     // a new action starts the clock: nothing was running, or the progress went backwards
-    const fresh = !NOW.text || now - NOW.at > 60000 || (f != null && f + 0.02 < TASK.f) || (f == null && TASK.f > 0);
-    if (fresh) TASK = { at: now, f: 0 };
+    // (a different action, or the same one with its progress going backwards); the pace is measured from where it started
+    const key = text.replace(/[\d,.]+/g, '#');
+    const fresh = !NOW.text || now - NOW.at > 60000 || key !== TASK.key || (f != null && f + 0.02 < TASK.f) || (f == null && TASK.f > 0);
+    if (fresh) TASK = { at: now, f: f || 0, f0: f || 0, key };
     if (f != null) TASK.f = f;
-    NOW = { text, at: now, f };
+    NOW = { text, at: now, f, detail: detail ? String(detail) : '' };
     paintStat();
   };
   const progTail = () => {
     const el = Math.max(0, (Date.now() - TASK.at) / 1000), f = NOW.f;
     const dur = (s) => (s < 60 ? `${Math.max(1, Math.round(s / 5) * 5)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
-    if (f == null) return el >= 5 ? ` · ${dur(el)} so far` : '';
-    const pct = ` · ${Math.floor(f * 100)}%`;
-    return f >= 0.03 && el >= 4 && f < 1 ? `${pct} · about ${dur(el * (1 - f) / f)} left` : pct;
+    if (f == null) return el >= 5 ? ` · ${dur(el)}` : '';
+    const gone = f - TASK.f0;
+    return gone >= 0.03 && el >= 4 && f < 1 ? ` · ~${dur(el * (1 - f) / gone)} left` : '';
   };
   // A batch handed to the combat simulators reports nothing until it's done, and splitting it to count would slow it
   // down. So its bar runs on time: how long the same kind of batch took per simulated unit (an option × a seed) last
@@ -2349,7 +2354,7 @@
   setInterval(paintStat, 15000);
   // while something runs, the line updates every second (the time left, the time spent); idle, every 15 s
   setInterval(() => { if (NOW.text && Date.now() - NOW.at < 10 * 60 * 1000 && (BUSY || (typeof ADV_RUNNING !== 'undefined' && ADV_RUNNING))) paintStat(); }, 1000);  
-  const setStatus = (t, f) => { const el = box.querySelector('.st'); if (el) el.textContent = t; doing(t, f); };
+  const setStatus = (t, f, d) => { const el = box.querySelector('.st'); if (el) el.textContent = d ? t + ' · ' + d : t; doing(t, f, d); };
   // Notices: one themed card (the panel's frame and colours), fades in, fades out on its own (longer for longer
   // text), stays while the mouse is over it, × or click to close. A newer notice replaces the older one.
   {
@@ -5106,12 +5111,12 @@
     const judged = Object.fromEntries([...live.heroes, ...(live.roster || [])].map((h) => [h.uid, h.rarity]));
     const done = [];
     for (let mi = 0; mi < maps.length; mi++) {
-      const m = maps[mi], head = `Who's useful on ${mapName(m)}? · map ${mi + 1} of ${maps.length}`;
+      const m = maps[mi], head = `Who's useful · ${mapName(m)} ${mi + 1}/${maps.length}`;
       say(head, mi / maps.length);
       const s = clone(live); s.mapId = m; s.lastHuntMap = m;
       s.heroes.forEach((h) => { if (h.baseLevel < L2) { h.baseLevel = L2; h.baseXp = 0; } });
       const P = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet(LS.autoForge, false) },
-        (t, f) => say(`${head} · ${String(t).replace(/…/g, '').replace(/^\w/, (c) => c.toLowerCase())}`, (mi + (f || 0)) / maps.length));
+        (t, f) => say(head, (mi + (f || 0)) / maps.length, String(t).replace(/…/g, '')));
       // useful by either measure: the fast team score, or the real combat check (hunts on that map)
       const top = Math.max(...P.ranked.map((r) => r.t));
       const hunted = P.finals.filter((f) => f.hunt), bestX = Math.max(0, ...hunted.map((f) => f.hunt.xph));
