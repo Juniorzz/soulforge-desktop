@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.7";
+        public const string AppVersion = "1.1.8";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -92,7 +92,8 @@ namespace SoulForgeDesktop
             // only the main account checks GitHub (the others pick the files up from disk)
             if (Program.Profile.Length != 0) return;
             updTimer = new System.Windows.Forms.Timer { Interval = 10 * 1000 };
-            updTimer.Tick += delegate { updTimer.Interval = 2 * 3600 * 1000; if (cfg.Bool("autoUpdate", true)) CheckUpdates(false); };
+            // every 10 min: 6 calls an hour, far under GitHub's 60 an hour per connection (unsigned API calls), even with several PCs on one network
+            updTimer.Tick += delegate { updTimer.Interval = 10 * 60 * 1000; if (cfg.Bool("autoUpdate", true)) CheckUpdates(false); };
             updTimer.Start();
         }
 

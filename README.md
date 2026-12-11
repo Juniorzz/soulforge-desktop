@@ -17,7 +17,7 @@ Check the game's rules on automation before using it on an account you care abou
 
 ## Updates
 
-The app updates itself from this repository's releases: it checks 10 s after starting and every 2 hours.
+The app updates itself from this repository's releases: it checks 10 s after starting and every 10 minutes.
 - Optimizer updates load in place (the game reloads; no restart).
 - App updates replace the exe, then every account closes and reopens with its tabs.
 - Every file is checked against the SHA-256 in the release's manifest before it's used.
@@ -105,7 +105,7 @@ covers the rest:
   them when done.
 - **Season pass:** claims the free rewards (premium ones too, if you bought the pass). Claimed chests and eggs
   wait for you.
-- **Mara:** collects what sold. Every 2 hours, lists Rare+ items nobody can equip, at the Sell tab's prices.
+- **Mara:** collects what sold. Every 3 hours, lists Rare+ items nobody can equip and bag junk worth more there than at the shop, at the Sell tab's prices. Unsold listings are repriced after 24 h (5% for Epic+ or valuable ones, 20% for the rest), and a cheaper listing makes way for a more valuable item.
 - **The Depths:** one run a day from town. The game keeps climbing floors until the party loses. If they're
   closed, it looks again in 3 hours.
 - **Never:** anything paid in Souls (premium pass, Souls shop, Souls market buys), or giving up a dungeon.
