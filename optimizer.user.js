@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.99.0
+// @version      3.99.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.99.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.99.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -513,7 +513,10 @@
     names.lJ = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\[e\.defId\];return\{dust:Math\.round\(6\*/g, 'reforge (cost)')[1];
     names.Fn = pick(/function ([\w$]+)\(e\)\{let t=Math\.floor\(e\.baseLevel\/2\)\+2\*e\.rarity;/g, 'skill points')[1];
     // optional: the game's tactics clean-up (drops skills that aren't equipped); tactics fall back without it
-    try { names.normTac = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=e\.tactics,r=[\w$]+\(e\);if\(!n\)return\{\.\.\.t,skillOrder:/g, 'tactics')[1]; } catch (e) { console.warn('[Optimizer]', e.message); }
+    // the game's tactics clean-up (keeps only equipped skills in the order). Since the Dec 2026 update it takes
+    // (hero, tactics set) with a default set; the older one-argument form is kept as a fallback.
+    try { names.normTac = pick(/function ([\w$]+)\(e,t=[\w$]+\)\{let n=[\w$]+\(e\),r=[\w$]+\(e,t\),i=r\?[\w$]+\(e,r\):void 0,a=[\w$]+\(e\);if\(!i\)return\{\.\.\.n,skillOrder:/g, 'tactics')[1]; }
+    catch (e) { try { names.normTac = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=e\.tactics,r=[\w$]+\(e\);if\(!n\)return\{\.\.\.t,skillOrder:/g, 'tactics')[1]; } catch (e2) { console.warn('[Optimizer]', e2.message); } }
     // optional (growth features): translator, fusion odds/costs, level transfer, trait inheritance, partner lists
     const opt = (re, what, f) => { try { f(pick(re, what)); } catch (e) { console.warn('[Optimizer]', e.message); } };
     opt(/function ([\w$]+)\(e,t\)\{if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\]/g, 'translator', (m) => { names.tr = m[1]; });
@@ -4211,10 +4214,12 @@
   const fullTactics = (h) => {
     // the game's own clean-up first: the skill order only keeps skills the hero has equipped right now
     if (GAME && GAME.normTac) { try { return JSON.parse(JSON.stringify(GAME.normTac(h))); } catch (_) { /* fall back */ } }
-    if (h.tactics) return JSON.parse(JSON.stringify(h.tactics));
-    let order = [];
-    try { order = (GAME && GAME.jn ? GAME.jn(h) : []).filter((x) => typeof x === 'string'); } catch (_) { /* empty */ }
-    return { primary: 'chief', secondary: 'nearest', stance: 'default', skillOrder: order, healAt: {}, emergency: false, critical: 30 };
+    // without it: the order keeps only the hero's equipped active skills (the game refuses any other)
+    let act = null;
+    try { act = equippedOf(h).filter((x) => !isPassive(x)); } catch (_) { /* game not loaded */ }
+    const clean = (o) => { if (!act) return o || []; const k = (o || []).filter((x, i, a) => act.includes(x) && a.indexOf(x) === i); return [...k, ...act.filter((x) => !k.includes(x))]; };
+    if (h.tactics) { const t = JSON.parse(JSON.stringify(h.tactics)); return { ...t, skillOrder: clean(t.skillOrder) }; }
+    return { primary: 'chief', secondary: 'nearest', stance: 'default', skillOrder: clean([]), healAt: {}, emergency: false, critical: 30 };
   };
   const tacTarget = (h, mode, roles) => {
     const t = fullTactics(h);
