@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.100.3
+// @version      3.100.4
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.100.3'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.100.4'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1812,8 +1812,10 @@
   }
 
   /** Without VIP there's no Camp: the party walks to town (Soulforge) like a player would, and the town's NPCs
-   *  (Smith, Board, Mara…) do the same work. sfOtim.forceTown tests this path on a VIP account. */
-  const useCamp = () => !!(store().getState().save || {}).vip && !lsGet('sfOtim.forceTown', false);
+   *  (Smith, Board, Mara…) do the same work. sessionStorage sfOtim.forceTown='1' tests this path on a VIP account until the app restarts. */
+  // the test switch lives in sessionStorage: it ends with the app, so a VIP account can't be left walking to town
+  const useCamp = () => { try { localStorage.removeItem('sfOtim.forceTown'); } catch (_) { /* old switch */ }
+    return !!(store().getState().save || {}).vip && sessionStorage.getItem('sfOtim.forceTown') !== '1'; };
   const inTown = () => { const st = store().getState(); const m = GAME && GAME.MAPS[st.mapId]; return st.mapId === 'soulforge' || !!(m && m.town); };
   async function ensureTown() {
     const S = store();
