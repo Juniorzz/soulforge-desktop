@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.88.2
+// @version      3.89.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.88.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.89.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -313,7 +313,7 @@
     ['point reset cost', /return`Nenhum ponto gasto`;let i=[\w$]+\(r\.baseLevel\)/],
   ];
   // CHECKS-END
-  const GAME_CMDS = ['transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
+  const GAME_CMDS = ['setting', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
     'equip', 'unequip', 'applySkillPlan', 'resetSkillPoints', 'setTactics', 'refineSafe',
     'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial',
     'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths'];
@@ -2209,6 +2209,8 @@
       + '#sfo-note .nx{background:none;border:0;color:inherit;opacity:.6;font-size:15px;line-height:1;cursor:pointer;padding:0 2px}#sfo-note .nx:hover{opacity:1}'
       + '#sfo-note .nb{color:var(--sf-text,#e9e2f5);display:flex;flex-direction:column;gap:5px}'
       + '#sfo-note .nr{display:flex;flex-direction:column;padding-left:8px;border-left:2px solid #f3b64c55}#sfo-note .nr b{color:var(--sf-accent,#f3b64c);font-size:11.5px;font-weight:800;letter-spacing:.2px}#sfo-note .nr span{font-size:12.5px}'
+      + '#sfo-note .nr ul{margin:2px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px}#sfo-note .nr li{font-size:12.5px;line-height:1.3;padding-left:10px;position:relative}'
+      + '#sfo-note .nr li::before{content:"•";position:absolute;left:0;color:#f3b64c99}#sfo-note .nr i{display:block;font-style:normal;font-size:11.5px;opacity:.65}'
       + '#sfo-note .bar{height:2px;margin-top:8px;background:var(--sf-accent,#f3b64c);opacity:.55;transform-origin:left;transform:scaleX(0)}'
       + '#sfo-note.on .bar{animation:sfoNoteBar linear forwards;animation-duration:var(--d,6s)}#sfo-note:hover .bar{animation-play-state:paused}'
       + '@keyframes sfoNoteBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}'
@@ -2230,7 +2232,11 @@
     }
     // a pass reports several actions joined by ' | ': one row each, the part before ':' as a gold label
     const rows = String(msg).split(' | ').map((x) => x.trim()).filter(Boolean);
-    n.querySelector('.nb').innerHTML = rows.map((r) => { const k = r.indexOf(': '); return k > 0 && k < 28 ? `<div class="nr"><b>${esc(r.slice(0, k))}</b><span>${esc(r.slice(k + 2))}</span></div>` : `<div class="nr"><span>${esc(r)}</span></div>`; }).join('');
+    // the text after the label: one bullet per item (split at top-level commas), a closing "(…)" as a grey detail line
+    const items = (s) => { const out = []; let d = 0, cur = ''; for (let i = 0; i < s.length; i++) { const ch = s[i]; d += ch === '(' ? 1 : ch === ')' ? -1 : 0; if (!d && ch === ',' && s[i + 1] === ' ') { out.push(cur.trim()); cur = ''; i++; } else cur += ch; } out.push(cur.trim()); return out.filter(Boolean); };
+    const item = (x) => { const m = /^(.*?)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)$/.exec(x); return m && m[1] ? `${esc(m[1])}<i>${esc(m[2])}</i>` : esc(x); };
+    const body = (s) => { const it = items(s); return it.length > 1 ? `<ul>${it.map((x) => `<li>${item(x)}</li>`).join('')}</ul>` : `<span>${item(s)}</span>`; };
+    n.querySelector('.nb').innerHTML = rows.map((r) => { const k = r.indexOf(': '); return k > 0 && k < 28 ? `<div class="nr"><b>${esc(r.slice(0, k))}</b>${body(r.slice(k + 2))}</div>` : `<div class="nr">${body(r)}</div>`; }).join('');
     n.style.setProperty('--d', Math.min(24, 5 + rows.length * 2 + msg.length / 40).toFixed(1) + 's');
     // restart the fade-in and the countdown
     n.classList.remove('on'); void n.offsetWidth; n.classList.add('on');
@@ -2289,10 +2295,12 @@
         const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0;
         return `<div class="card souls"><div class="ch"><b>${ic('coins')} Souls for market upgrades</b><span data-soulsv>${v ? `${v.toLocaleString('en-US')} a day` : 'never spent'}</span></div>`
           + `<input type="range" min="0" max="3000" step="10" value="${v}" data-souls aria-label="Souls the market may spend per day" style="width:100%;accent-color:${v ? '#4fd67a' : '#ff6b6b'}">`
-          + `<div class="muted" style="font-size:12px">Spent today: ${spent.toLocaleString('en-US')}. 0 = Souls are never spent.</div>`
+          + `<div class="muted" style="font-size:12px">Spent today: ${spent.toLocaleString('en-US')} · set to 0 to never spend Souls.</div>`
           + [['gold', 'Minimum gain to buy with gold', false], ['souls', 'Minimum gain to buy with Souls', true]].map(([k, label, so]) =>
-            `<div class="ch" style="margin-top:8px"><b>${label}</b><span data-gainv="${k}">${Math.round(bmMinGain(so) * 100)}%</span></div>`
-            + `<input type="range" min="1" max="50" step="1" value="${Math.round(bmMinGain(so) * 100)}" data-gain="${k}" aria-label="${label}" style="width:100%;accent-color:#4fd67a">`).join('')
+            `<div class="ch" style="margin-top:8px;align-items:center"><b>${label}</b><span style="display:flex;gap:4px;align-items:center">`
+            + `<button class="b" data-gstep="${k}" data-d="-5" title="5% less" aria-label="${label}: 5% less" style="padding:2px 8px">−5%</button>`
+            + `<input type="number" min="1" max="100" step="1" value="${Math.round(bmMinGain(so) * 100)}" data-gain="${k}" aria-label="${label} (%)" style="width:52px;text-align:right">%`
+            + `<button class="b" data-gstep="${k}" data-d="5" title="5% more" aria-label="${label}: 5% more" style="padding:2px 8px">+5%</button></span></div>`).join('')
           + `<div class="muted" style="font-size:12px">The market buys only pieces that make the party at least this much stronger, weapons first.</div></div>`;
       })()
       + `<div class="tabs" role="tablist">${T('eq', 'shield', 'Gear')}${T('gr', 'sparkles', 'Grow')}${T('pt', 'users', 'Party')}${T('bs', 'crown', 'Boss')}${T('fm', 'trend', 'Farm')}${T('bm', 'cart', 'Market')}${T('sl', 'coins', 'Sell')}</div>`;
@@ -2386,11 +2394,13 @@
       sl.addEventListener('input', () => { const v = +sl.value; slv.textContent = v ? `${v.toLocaleString('en-US')} a day` : 'never spent'; sl.style.accentColor = v ? '#4fd67a' : '#ff6b6b'; });
       sl.addEventListener('change', () => lsSet('sfo.soulsDay', +sl.value));
     }
-    box.querySelectorAll('[data-gain]').forEach((gl) => {
-      const k = gl.dataset.gain, glv = box.querySelector(`[data-gainv="${k}"]`);
-      gl.addEventListener('input', () => { glv.textContent = gl.value + '%'; });
-      gl.addEventListener('change', () => lsSet(k === 'souls' ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', +gl.value));
-    });
+    // minimum gain: type any whole % from 1 to 100, or step by 5 with the buttons
+    const gainSave = (gl, v) => { v = Math.max(1, Math.min(100, Math.round(+v) || 1)); gl.value = v; lsSet(gl.dataset.gain === 'souls' ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', v); };
+    box.querySelectorAll('[data-gain]').forEach((gl) => gl.addEventListener('change', () => gainSave(gl, gl.value)));
+    box.querySelectorAll('[data-gstep]').forEach((b) => b.addEventListener('click', () => {
+      const gl = box.querySelector(`[data-gain="${b.dataset.gstep}"]`);
+      gainSave(gl, (+gl.value || 0) + +b.dataset.d);
+    }));
     onSw('partyroles', (v) => lsSet('sfOtim.partyKeepRoles', v));
     onSw('partyweapon', (v) => lsSet('sfOtim.partyEqualWeapon', v));
     onSw('advswap', (v) => advSet('swap', v));
@@ -3650,8 +3660,8 @@
       }
     } finally { FRAG_BUYING = false; }
   }
-  /** Minimum power gain for a market buy, one slider each for gold and Souls listings (top of the panel, 1–50%). */
-  function bmMinGain(souls) { const d = +lsGet('sfo.bmMinGain', CFG.bmBuyMinGain * 100) || 10; return Math.max(1, Math.min(50, +lsGet(souls ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', d) || d)) / 100; }
+  /** Minimum power gain for a market buy, one field each for gold and Souls listings (top of the panel, 1–100%, ±5% buttons). */
+  function bmMinGain(souls) { const d = +lsGet('sfo.bmMinGain', CFG.bmBuyMinGain * 100) || 10; return Math.max(1, Math.min(100, +lsGet(souls ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', d) || d)) / 100; }
   function soulsBudget() { return Math.max(0, Math.min(3000, +lsGet('sfo.soulsDay', CFG.bmSoulsDay) || 0)); } // hoisted: the panel reads it early
   /** Buys listings with at least the slider's gain (bmMinGain): gold ones for at most CFG.bmBuyShare of your gold, Souls ones only when priced at
    *  within the Souls a day the slider allows (soulsBudget). */
@@ -5528,6 +5538,7 @@
       await loadGame(say);
       reportSnap();
       priceRecord();
+      try { await syncGameSettings(parts); } catch (e) { log('game settings', e); }
       // 0) chores: quest board, pass rewards, Mara's earnings and listings, the Depths
       if (advCfg('chores', true)) {
         try { await chores(parts, say); } catch (e) { parts.push('Chores skipped: ' + gameMsg(e.message)); }
@@ -5549,7 +5560,16 @@
           }
           const sw = await runDungeons(DGN, say, { enter: false });
           done.push(...sw.done); errs.push(...sw.errs);
-          if (done.length) parts.push('Dungeons: ' + done.join(', '));
+          if (done.length) { // one item per dungeon: "Drowned Library: won Normal · swept ×3"
+            const by = new Map();
+            for (const x of done) {
+              const row = DGN.rows.find((r) => x.startsWith(r.name + ' ')), name = row ? row.name : '';
+              let what = name ? x.slice(name.length + 1) : x;
+              const m = /^(.+) (won|lost)$/.exec(what); if (m) what = `${m[2]} ${m[1]}`;
+              by.set(name, [...(by.get(name) || []), what]);
+            }
+            parts.push('Dungeons: ' + [...by].map(([n, w]) => (n ? n + ': ' : '') + w.join(' · ')).join(', '));
+          }
           if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
           DGN = await planDungeons(say); // what's left
           const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
@@ -5637,6 +5657,29 @@
       if (box.style.display !== 'none') render();
     }
   }
+  // Game settings that work against the optimizer, put right (command `setting`, the same one the game's menu sends):
+  //  - Sell materials: the game sells every map's materials but the newest one's; the forge needs the older ones for
+  //    elevation (current tier or the one before) and the Workshop trades them. Off.
+  //  - Stay in town: the party would sit in town after a potion trip, earning nothing. Off.
+  //  - Spare Common gear: sold for gold when Dust is plentiful (the same rule as the bag cleanup), dismantled otherwise.
+  //  - Keep copies for ★: on (copies feed ★).
+  async function syncGameSettings(parts) {
+    const s = liveSave(); if (!s || !s.settings) return;
+    const st = s.settings, dust = (s.materials || {}).po_de_forja || 0;
+    const want = { autoSellMaterials: false, stayInTown: false, keepAscendCopies: true };
+    if (st.autoSellCommon) want.dismantleCommon = dust < CFG.cleanSellDust;
+    const NAME = { autoSellMaterials: 'Sell materials', stayInTown: 'Stay in town', keepAscendCopies: 'Keep copies for ★', dismantleCommon: 'Spare Common gear' };
+    const changed = [];
+    for (const [key, value] of Object.entries(want)) {
+      const cur = key === 'dismantleCommon' ? (st.dismantleCommon ?? st.autoDismantle) : st[key];
+      if (cur === value) continue;
+      const r = await sendCmd({ type: 'setting', key, value });
+      if (r && r.error) continue;
+      changed.push(`${NAME[key]} → ${key === 'dismantleCommon' ? (value ? 'Dismantle' : 'Sell') : value ? 'on' : 'off'}`);
+    }
+    if (changed.length) parts.push('Game settings: ' + changed.join(', '));
+  }
+
   // Back to hunting: a party left in town or at the Camp earns nothing. Right after a start (a crash or restart in
   // the middle of an errand) it goes back within a minute; otherwise after 10 idle minutes there.
   const STARTED_AT = Date.now();
@@ -5794,7 +5837,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+  window.__sfoDebug = { VERSION, syncGameSettings, carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
