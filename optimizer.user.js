@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.89.1
+// @version      3.89.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.89.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.89.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1944,6 +1944,8 @@
   #sfo .sw .t b{font-size:13px;font-weight:800}
   #sfo .sw .t span{font-size:11.5px;color:var(--sf-muted)}
   #sfo .sw.off .t{opacity:.45}
+  #sfo input[type=number]{appearance:textfield;-moz-appearance:textfield}
+  #sfo input[type=number]::-webkit-inner-spin-button,#sfo input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
   #sfo input.tg{appearance:none;-webkit-appearance:none;flex:none;width:38px;height:22px;margin:0;border:1px solid var(--sf-line);background:#0000004d;
     position:relative;cursor:pointer;transition:background .15s}
   #sfo input.tg::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;background:var(--sf-muted);transition:transform .15s,background .15s}
