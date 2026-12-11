@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.98.0
+// @version      3.98.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.98.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.98.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1482,8 +1482,8 @@
     return { stars, refine, effects };
   };
   /** Best transfer, looking ahead (the team after the forge, with and without the transfer). */
-  function planTransfer(save, roles, focus) {
-    const d = planTransferDeep(save, roles, focus);
+  async function planTransfer(save, roles, focus) {
+    const d = await runGenAsync((clk) => planTransferDeepGen(clk, save, roles, focus)); // pauses every few ms (one pass took ~300 ms)
     return { best: d.pairs.find((p) => p.gain > CFG.transferMinGain) || null, tested: d.pairs.length };
   }
   /** Old version (only the current gear, no forge afterwards): kept for comparison in the console. */
@@ -1520,7 +1520,8 @@
   /** Transfer looking ahead: after transferring, the forge can still refine the item that
    *  was reset and add ★ to the one that received (with copies from the bag). Compares the team after
    *  the forge with and without the transfer, with the same gold/ore/gems. Returns all pairs. */
-  function planTransferDeep(save, roles, focus) {
+  const planTransferDeep = (save, roles, focus) => runGen(planTransferDeepGen(NO_CLK, save, roles, focus));
+  function* planTransferDeepGen(clk, save, roles, focus) {
     const { B } = GAME;
     const f0 = planForge(save, roles, focus);
     const all = [...save.bag, ...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean))]
@@ -1541,6 +1542,7 @@
         const f = planForge(sv, roles, focus, f0.refInc);
         out.push({ from: a.uid, to: b.uid, gain: f.final - f0.final, fromName: itemName(a).replace(/<[^>]+>/g, ''), toName: itemName(b).replace(/<[^>]+>/g, ''),
           fromOwner: owner(a.uid), toOwner: owner(b.uid), result: r, gold: f.spend.gold - f0.spend.gold });
+        if (late(clk)) yield;
       }
     }
     return { base: f0, pairs: out.sort((x, y) => y.gain - x.gain) };
@@ -1709,7 +1711,7 @@
     const S = store();
     const res = { done: [], errs: [] };
     for (let k = 0; k < 6; k++) {
-      const t = planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')).best;
+      const t = (await planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'))).best;
       if (!t) break;
       status(`Transferring ${t.fromName} → ${t.toName}…`);
       await clickPause();
@@ -2795,7 +2797,7 @@
       FORGE = planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'));
       render();
       const rn = reforgeNext(liveSave());
-      const tb = planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')).best;
+      const tb = (await planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'))).best;
       setStatus((tb ? `Transfer: ${transferTxt(tb)}. ` : 'Transfer: none worth it right now. ') + (FORGE.acts.length || FORGE.swaps.length ? 'Review the forge plan and click Run (spends gold).' : 'No forging is worth it right now.')
         + (rn ? ` Reforge: best item is ${rn.hero}'s ${rn.name} (expected gain +${(rn.exp * 100).toFixed(2)}% per attempt, ${rn.cost.dust} Dust + ${rn.cost.gold} gold).` : ' Reforge: nothing is worth the Dust right now.'));
     } catch (e) { console.error(e); setStatus('Error: ' + e.message); }
@@ -2822,7 +2824,7 @@
       await loadGame(setStatus);
       setStatus('Calculating transfers…');
       await sleep(20);
-      const pt = planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'));
+      const pt = await planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'));
       if (!pt.best) { setStatus(`Transfer: none improves the team right now (${pt.tested} tested).`); return; }
       if (!(await askOk(`Transfer? ${transferTxt(pt.best)}. The source item goes back to +0. It's free, but it can't be undone.`))) return;
       BUSY = true;
