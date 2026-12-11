@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.91.1
+// @version      3.91.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.91.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.91.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -336,20 +336,6 @@
     for (const p of fresh.reverse()) forgeLogAdd(`Game update (${new Date(p.at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}): ${tr(p.title)}: ${tr(p.summary)} Plans now follow the new rules.`);
     if (fresh.length) setTimeout(() => notify(`Game update: ${fresh.map((p) => tr(p.title)).join(' · ')}`), 800);
   }
-  /** Every 30 min: is a newer game version out? Reload into it when nothing is running, so play follows the new rules. */
-  setInterval(async () => {
-    try {
-      if (!LOADED_BUNDLE) return;
-      const html = await (await fetch(location.origin + '/', { cache: 'no-cache' })).text();
-      const m = html.match(/\/assets\/(index-[\w-]+\.js)/);
-      if (!m || m[1] === LOADED_BUNDLE) return;
-      const s = store && store() && store().getState();
-      if (typeof BUSY !== 'undefined' && BUSY) return;
-      if (s && s.save && s.save.dungeon) return; // never in the middle of a dungeon
-      forgeLogAdd('A game update is out: reloading into it.');
-      setTimeout(() => location.reload(), 3000);
-    } catch (_) { /* offline: try later */ }
-  }, 30 * 60 * 1000);
   async function checkGameVersion(raw, src) {
     const wm = raw.match(/worker-[\w-]+\.js/);
     const ver = src.split('/').pop() + ' + ' + (wm ? wm[0] : '?');
@@ -4204,20 +4190,28 @@
       try { for (const k of await caches.keys()) await caches.delete(k); } catch (_) { /* none */ }
       location.reload();
     }
-    // a new game version on the server: the page's module script names (assets/index-<hash>.js) differ
+    // a new game version on the server: the page's module script names (assets/index-<hash>.js) differ.
+    // Never a reload loop: if a reload for that same version still came back on the old one (a cache or the server
+    // still rolling out), the next try waits 15, 30, 60… minutes (at most 4 h), and never mid-work or in a dungeon.
+    const RKEY = 'sfo.gameReload';
     const mine = () => [...document.querySelectorAll('script[src*="/assets/"]')].map((s) => new URL(s.src, location.href).pathname).sort().join(' ');
     const loaded = mine();
     if (loaded) setInterval(async () => {
-      if (GAME_UPD) return;
+      if (GAME_UPD || BUSY || ADV_RUNNING) return;
       try {
         const html = await (await fetch(location.origin + '/?v=' + Date.now(), { cache: 'no-store' })).text();
         const live = [...html.matchAll(/<script[^>]+src="([^"]*\/assets\/[^"]+)"/g)].map((m) => new URL(m[1], location.href).pathname).sort().join(' ');
-        if (live && live !== loaded) {
-          GAME_UPD = 'a new game version is out';
-          doing('A new game version is out: reloading the game first, the optimizer waits');
-          log('game update', loaded, '→', live);
-          setTimeout(reloadFresh, 1500);
-        }
+        if (!live || live === loaded) { sessionStorage.removeItem(RKEY); return; }
+        const s = liveSave();
+        if (s && s.dungeon) return;
+        const prev = JSON.parse(sessionStorage.getItem(RKEY) || 'null');
+        const tries = prev && prev.live === live ? prev.n : 0;
+        if (tries && Date.now() - prev.at < Math.min(240, 15 * 2 ** (tries - 1)) * 60000) return;
+        sessionStorage.setItem(RKEY, JSON.stringify({ live, n: tries + 1, at: Date.now() }));
+        GAME_UPD = 'a new game version is out';
+        doing('A new game version is out: reloading the game first, the optimizer waits');
+        forgeLogAdd(tries ? `The game still loaded its old version: reloading again (try ${tries + 1})` : 'A new game version is out: reloading into it');
+        setTimeout(reloadFresh, 1500);
       } catch (_) { /* offline: the next check */ }
     }, 5 * 60 * 1000);
   }
