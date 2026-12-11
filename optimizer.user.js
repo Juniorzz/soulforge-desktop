@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.100.1
+// @version      3.100.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.100.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.100.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -323,7 +323,11 @@
     if (GUARD.times.length > CFG.guardMaxPerMin) { tripGuard(`more than ${CFG.guardMaxPerMin} game actions in one minute`); return { error: 'paused: ' + GUARD.reason }; }
     let r;
     try { r = await st.send(cmd); } catch (e) { if (++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (${String(e && e.message || e).slice(0, 60)})`); throw e; }
-    if (r && r.error) { if (++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (last: ${String(r.error).slice(0, 60)})`); }
+    if (r && r.error) {
+      (window.__sfoFails = window.__sfoFails || []).unshift(`${new Date().toLocaleTimeString()} ${cmd && cmd.type}: ${String(r.error).slice(0, 80)}`);
+      window.__sfoFails.length = Math.min(window.__sfoFails.length, 20);
+      if (++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (last: ${cmd && cmd.type}: ${String(r.error).slice(0, 60)})`);
+    }
     else GUARD.fails = 0;
     return r;
   }
@@ -530,7 +534,8 @@
     // optional (growth features): translator, fusion odds/costs, level transfer, trait inheritance, partner lists
     const opt = (re, what, f) => { try { f(pick(re, what)); } catch (e) { console.warn('[Optimizer]', e.message); } };
     opt(/function ([\w$]+)\(e,t\)\{if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\]/g, 'translator', (m) => { names.tr = m[1]; });
-    opt(/([\w$]+)=(\[[\d.,]+\]),[\w$]+=`runa_de_vinculo`,[\w$]+=e=>e\+1,([\w$]+)=(\[[\d.,]+\]);function ([\w$]+)\(e\)\{return ([\de]+)\*(\d+)\*\*e\}/g, 'fusion odds', (m) => { names.fuseHero = m[2]; names.fusePet = m[4]; names.fuseCost = m[5]; });
+    // hero odds, the Dec 2026 pity (each failure from Legendary up adds a little to the next try at that tier), pet odds, cost
+    opt(/([\w$]+)=(\[[\d.,]+\]),(?:([\w$]+)=(\[[\d.e,-]+\]);function [\w$]+\(e,t=0\)\{[^}]*\}(?:const |var |let ))?[\w$]+=`runa_de_vinculo`,[\w$]+=e=>e\+1,(?:[\w$]+=\[[\d.e,]+\],)*([\w$]+)=(\[[\d.,]+\]);function ([\w$]+)\(e\)\{return ([\de]+)\*(\d+)\*\*e\}/g, 'fusion odds', (m) => { names.fuseHero = m[2]; names.fusePity = m[4] || '[]'; names.fusePet = m[6]; names.fuseCost = m[7]; });
     opt(/([\w$]+)=([\w$]+)&&([\w$]+)\?([\w$]+)\(\2,\3\):null,([\w$]+)=\2&&\3\?([\w$]+)\(e,\2,\3\):null,([\w$]+)=\2\?([\w$]+)\(\2\):0;return/g, 'level transfer', (m) => { names.xferResult = m[4]; names.xferCheck = m[6]; names.xferCost = m[8]; });
     opt(/function ([\w$]+)\(e,t,n,r\)\{if\(!r\.length\)return null;let i=([\w$]+)\(e,t\);if\(r\.length>([\w$]+)\(t\)\)return/g, 'trait inheritance', (m) => { names.inherit = m[1]; names.traitsOf = m[2]; names.inheritMax = m[3]; });
     opt(/let n=([\w$]+)\[a\[e\]\.id\];if\(!n\|\|!([\w$]+)\(n,t,/g, 'traits', (m) => { names.TRAITS = m[1]; });
@@ -583,7 +588,7 @@
       normTac: names.normTac ? ev(names.normTac) : null,
     };
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
-    for (const k of ['tr', 'fuseHero', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats']) {
+    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats']) {
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
     }
     log('formulas loaded', src, names);
@@ -3177,7 +3182,9 @@
     const hook = "self.addEventListener('message',async(ev)=>{const d=ev.data;if(!d||!d.__sfo)return;ev.stopImmediatePropagation();"
       + 'try{const r=await eval(d.code);self.postMessage({__sfo:d.__sfo,ok:true,r})}catch(e){self.postMessage({__sfo:d.__sfo,ok:false,r:String(e&&e.message||e)})}});\n';
     const blobUrl = URL.createObjectURL(new Blob([hook + src.split('import.meta.url').join(JSON.stringify(url))], { type: 'text/javascript' }));
-    const nW = Math.max(1, Math.min(CFG.simWorkers, (navigator.hardwareConcurrency || 4) - 2));
+    // at most a quarter of the PC's threads: on an 8-thread PC the sims used 4 (50% CPU). Same seeds, same results,
+    // the Advisor just takes longer while the party keeps hunting. 16+ threads keep all 4.
+    const nW = Math.max(1, Math.min(CFG.simWorkers, Math.floor((navigator.hardwareConcurrency || 4) / 4)));
     let n = 0;
     const mkCall = (w) => (code, ms = 180000) => new Promise((res, rej) => {
       const id = ++n;
@@ -4566,7 +4573,20 @@
   const mapName = (m) => tr((GAME.MAPS[m] || {}).name || m);
   let TRAVEL = null, DGN = null, GROW = null, ADV_RUNNING = false;
   const isTownNow = () => { const st = store() && store().getState(); const m = st && GAME && GAME.MAPS[st.mapId]; return !!(m && m.town); };
-  const sendCmd = async (cmd) => { if (GAME_UPD) return { error: GAME_UPD }; await clickPause(); const r = await store().getState().send(cmd); await sleep(CFG.cmdDelayMs); return r || {}; };
+  // an action the game allows only in town or the Camp (the list grows with updates: crafting and material trades
+  // joined it in Dec 2026): open the Camp (or walk to town) and try once more, instead of failing out on the hunt
+  const TOWN_ONLY = /cidade ou no acampamento|town or (?:the |at )?camp/i;
+  const sendCmd = async (cmd) => {
+    if (GAME_UPD) return { error: GAME_UPD };
+    await clickPause();
+    let r = await store().getState().send(cmd);
+    if (r && r.error && TOWN_ONLY.test(r.error) && !atTownOrCamp() && !(liveSave() || {}).dungeon && !pausedWhy()) {
+      let there = false; try { there = await toTownOrCamp(); } catch (_) { /* stays out */ }
+      if (there) r = await store().getState().send(cmd);
+    }
+    await sleep(CFG.cmdDelayMs);
+    return r || {};
+  };
   const waitUntil = async (ok, secs) => { for (let t = 0; t < secs * 5 && !ok(); t++) await sleep(200); return ok(); };
 
   /** Team strength of a save (log scale, same score the gear optimizer uses; gear re-fitted for fairness). */
@@ -5561,6 +5581,8 @@
   }
   const carrySet = () => (CARRY ? CARRY.set : new Set());
 
+  // the game's own odds: base chance plus the pity built by failed fusions at that tier (Legendary up)
+  const heroOdds = (save, r) => Math.min(1, (GAME.fuseHero[r] || 0) + ((GAME.fusePity || [])[r] || 0) * Math.max(0, ((save.fusionFails || [])[r]) || 0));
   function planGrow(sv) {
     const save = sv || liveSave(); // sv: a what-if save (tests)
     if (!GAME.fuseHero || !GAME.heroPartners || !GAME.fuseCost) return { at: Date.now(), heroes: [], pets: [], xfer: [], traits: null, unsupported: true };
@@ -5601,7 +5623,7 @@
           best = step;
         }
       }
-      const p = GAME.fuseHero[h.rarity] || 0, cost = GAME.fuseCost(h.rarity), need = h.rarity + 1;
+      const p = heroOdds(save, h.rarity), cost = GAME.fuseCost(h.rarity), need = h.rarity + 1;
       const tGain = best.tGain > CFG.traitMinGain ? best.tGain : 0;
       // runes keep the partners when the rarity roll fails, but a failed protected fusion also drops the traits:
       // skip them only when the traits are the point (worth >= fuseMinGain on their own)
