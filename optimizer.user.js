@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.89.2
+// @version      3.91.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.89.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.91.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -107,9 +107,10 @@
     tuneMinGain: 0.02,      // combat setup (skills equipped, party order, fine tactics): applied at 2%+ more XP/h
     tuneEverySec: 6 * 3600, // combat setup is re-checked this often, or at once when the party, levels or map change
     simRuns: 20,            // fights per option in the final check
-    cleanKeepRarity: 1,     // bag cleanup: keeps Rare/blue (1) or better; only dismantles Common (gray)
+    cleanKeepRarity: 1,     // (no longer used: the cleanup judges every rarity by what it can still do for the team)
     cleanKeepClasses: [],   // classes whose items are never dismantled, e.g. ['warlock'] if you plan to use Joran
-    cleanMaxPerRun: 60,     // automatic cleanup: at most this many per round
+    cleanMaxPerRun: 60,     // automatic cleanup: at most this many dismantled per round (selling is one batch)
+    cleanSellTrip: 20,      // this many items to sell justify a trip to the Camp/town; fewer wait for the next visit
     cleanPauseMs: [250, 700], // pause between dismantles (shorter than for the other commands)
     forgeMaxRefine: 10,     // normal refine (no Dust) up to +10; from +7 a failure drops 1 level and it tries again
     forgeSafeFrom: 11,      // from here up it would use the protected refine (spends Dust); above the cap below = never uses Dust
@@ -151,7 +152,7 @@
     travelBossWin: 0.95,    // travel: pushes to an unbeaten boss only when it's comfortable: ≥ 95% simulated wins,
     pushMaxBossDeaths: 0.3, // …at most this many hero deaths per boss fight on average,
     pushMaxHuntDeathsH: 2,  // …a hunt to it with no wipes and at most this many hero deaths per hour,
-    pushMinKillShare: 0.6,  // …killing at least 60% as fast as the best farming spot (no slogging through it)
+    pushMinKillShare: 0.6,  // …earning at least 60% of the best farming spot's XP/h on the way (no slogging through it)
     travelMinGain: 0.05,    // travel: only moves if the other map gives ≥ 5% more XP/h
     travelUserHoldSec: 3 * 3600, // if you move the party yourself, auto-travel leaves it alone for 3 h
     dungeonWinMin: 0.85,    // daily dungeon: only enters a new difficulty at ≥ 85% simulated wins
@@ -256,7 +257,9 @@
   let GAME_UPD = ''; // set while the game itself is updating: nothing runs until the new version is loaded
   const pausedWhy = () => window.__sfdPause || GUARD.reason || GAME_UPD;
   // the Auto button: when paused, nothing runs on its own (gear, forge, market, tactics upkeep, the Advisor); your clicks still work
-  const autoPaused = () => !lsGet('sfOtim.adv.on', true);
+  // a test hold (sessionStorage: survives a script reload, cleared when the app restarts) also pauses automatic play
+  const testHold = () => { try { return sessionStorage.getItem('sfo.testHold') === '1'; } catch (_) { return false; } };
+  const autoPaused = () => !lsGet('sfOtim.adv.on', true) || testHold();
   let onGuardTrip = () => {};
   function tripGuard(reason) {
     if (GUARD.reason) return;
@@ -1445,9 +1448,10 @@
     return { base: f0, pairs: out.sort((x, y) => y.gain - x.gain) };
   }
   // ------------------------------------------------------------ clean bag
-  // Dismantles (into Tempering Dust) what the team doesn't use. Never touches: Rare (blue) or better, items
-  // that are refined or have ★, costumes, items the optimizer would pick (hunt or boss focus) or that the
-  // forge plans to use, ★ copies of equipped/candidate items, an item being reforged/ascended.
+  // Sells (gold) or dismantles (Tempering Dust) what can never help the team, of any rarity. Never touches: costumes,
+  // locked items, items the optimizer would pick (hunt or boss focus) or the forge plans to use, ★ copies of
+  // equipped/candidate items, possible upgrades (rarer than what a wearer has in that slot), refine-transfer
+  // sources, an item being reforged/ascended.
   function planClean(save, roles) {
     const { B } = GAME;
     const items = save.bag.filter((it) => B[it.defId] && SLOTS.includes(B[it.defId].slot));
@@ -1461,16 +1465,46 @@
     const need = new Map();
     const bases = [...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean)), ...items.filter((it) => keep.has(it.uid))];
     for (const e of bases) { const k = e.defId + '|' + e.rarity; need.set(k, (need.get(k) || 0) + Math.max(0, starCapOf(e) - (e.stars || 0))); }
+    // Any rarity goes when it can never help (judged by the optimizer's own simulation, never the game's ▲ marker).
+    // Kept: what the optimizer or the forge would use, ★ copies, locked items, and
+    //  - a possible upgrade: rarer than what a hero who can wear it has in that slot (elevation brings it to the
+    //    current tier). Wearers: the party plus the reserve heroes still useful on the next maps;
+    //  - a refine-transfer source: a refined/★ piece whose refine can still move to a rarer piece of the same slot
+    //    and class that has less refine.
+    const useful = usesKeep();
+    const wearers = [...save.heroes, ...(save.roster || []).filter((h) => useful.has(h.uid))];
+    const slotOf = (x) => (B[x.defId] || {}).slot, clsOf = (x) => (B[x.defId] || {}).classId;
+    const worn = [...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean)), ...items.filter((x) => keep.has(x.uid))];
+    // a reserve hero (bare slots) needs only the single best piece per slot of their class: rarest, then newest tier,
+    // then most refine. A party hero keeps anything rarer than what they wear (elevation brings it to the tier)
+    const rank = (x) => [x.rarity, (B[x.defId] || {}).reqLevel || 0, x.refine || 0, x.stars || 0];
+    const better = (a, b) => { const p = rank(a), q = rank(b); for (let i = 0; i < p.length; i++) if (p[i] !== q[i]) return p[i] > q[i]; return a.uid > b.uid; };
+    const bestFor = new Map(); // classId|slot → best bag item a reserve hero of that class could wear
+    for (const h of wearers) if (!save.heroes.includes(h)) for (const x of items) {
+      const c = clsOf(x); if (c && c !== h.classId) continue;
+      const key = h.classId + '|' + slotOf(x), cur = bestFor.get(key);
+      if (!cur || better(x, cur)) bestFor.set(key, x);
+    }
+    const party = new Set(save.heroes.map((h) => h.uid));
+    const maybeUpgrade = (it) => wearers.some((h) => {
+      const c = clsOf(it); if (c && c !== h.classId) return false;
+      const e = (h.equipment || {})[slotOf(it)];
+      if (party.has(h.uid)) return !e || it.rarity > e.rarity;
+      const b = bestFor.get(h.classId + '|' + slotOf(it));
+      return b && b.uid === it.uid && (!e || it.rarity > e.rarity);
+    });
+    const transferSource = (it) => (it.refine || it.stars) && worn.some((e) => e.uid !== it.uid && slotOf(e) === slotOf(it)
+      && clsOf(e) === clsOf(it) && e.rarity > it.rarity && (e.refine || 0) < (it.refine || 0));
     const junk = [];
     let kept = 0;
     for (const it of items) {
       const d = B[it.defId];
       const clean = !it.refine && !it.stars && !(it.level ?? 0);
       const k = it.defId + '|' + it.rarity;
-      if (keep.has(it.uid) || it.costume || it.ascendOffer || !clean || it.rarity >= CFG.cleanKeepRarity
-        || (d.classId && CFG.cleanKeepClasses.includes(d.classId))) { kept++; continue; }
-      if ((need.get(k) || 0) > 0) { need.set(k, need.get(k) - 1); kept++; continue; }
-      junk.push({ uid: it.uid, name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'), dust: Math.round((1 + d.reqLevel / 6) * (1 + 1.5 * it.rarity)) });
+      if (keep.has(it.uid) || it.costume || it.ascendOffer || it.locked || (d.classId && CFG.cleanKeepClasses.includes(d.classId))
+        || maybeUpgrade(it) || transferSource(it)) { kept++; continue; }
+      if (clean && (need.get(k) || 0) > 0) { need.set(k, need.get(k) - 1); kept++; continue; }
+      junk.push({ uid: it.uid, r: it.rarity, name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'), dust: Math.round((1 + d.reqLevel / 6) * (1 + 1.5 * it.rarity)) });
     }
     return { junk, kept, dust: junk.reduce((a, x) => a + x.dust, 0) };
   }
@@ -1484,29 +1518,44 @@
     const there = () => !!S.getState().atCamp || inTown();
     const pause = () => sleep(CFG.cleanPauseMs[0] + Math.random() * (CFG.cleanPauseMs[1] - CFG.cleanPauseMs[0]));
     // enough Dust banked: sell for gold instead, all at once (Epic+ stay for transmuting: they give Ascension Stones)
-    if (((liveSave().materials || {}).po_de_forja || 0) >= CFG.cleanSellDust) {
+    // Epic+ are only ever transmuted (Ascension Stones), so they wait for a visit to town or the Camp
+    // Selling only works in town or at the Camp. What is meant to be sold is NEVER dismantled instead: with
+    // CFG.cleanSellTrip+ items it goes to the Camp (VIP) or town to sell and comes back; with fewer it waits for a visit
+    const wantSell = ((liveSave().materials || {}).po_de_forja || 0) >= CFG.cleanSellDust;
+    let openedCamp = false;
+    if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
-      const sellIds = plan.junk.slice(0, max).filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 3).map((j) => j.uid);
-      if (sellIds.length) {
+      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2).map((j) => j.uid);
+      if (sellIds.length && !there() && sellIds.length >= CFG.cleanSellTrip) {
+        await waitBossClear(status);
+        status(`Going to sell ${sellIds.length} unused item(s)…`);
+        try { openedCamp = await toTownOrCamp(); } catch (_) { /* not reachable now */ }
+      }
+      if (sellIds.length && !there()) res.errs.push(`${sellIds.length} item(s) wait to be sold on the next visit to town or the Camp`);
+      else if (sellIds.length) {
         status(`Selling ${sellIds.length} unused item(s)…`);
         await pause();
         const g0 = liveSave().gold || 0;
         const r = await S.getState().send({ type: 'sellMany', uids: sellIds, materials: [] });
-        if (r && r.error) res.errs.push('sell: ' + r.error);
+        if (r && r.error) res.errs.push('sell: ' + gameMsg(r.error));
         else { res.done += sellIds.length; res.sold = (res.sold || 0) + sellIds.length; res.gold = (res.gold || 0) + Math.max(0, (liveSave().gold || 0) - g0); }
       }
     }
     for (const j of plan.junk.slice(0, max)) {
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
+      if (wantSell && j.r < 2) continue; // meant to be sold: never dismantled instead
+      if (j.r >= 2 && !there()) continue; // Epic+: transmute only (stones), next time the party is in town or at the Camp
       status(`Dismantling ${res.done + 1}/${Math.min(max, plan.junk.length)}: ${j.name}…`);
       await pause();
       // a spare copy (another of the same piece exists) is transmuted: twice the Dust, plus Ascension Stones from Epic up
       let r = there() ? await S.getState().send({ type: 'transmute', uid: j.uid }) : null, tx = r && !r.error && r.transmuted;
+      // Epic+ in town/at the Camp that can't be transmuted (no duplicate copy): dismantled like the rest
       if (!tx) r = await S.getState().send({ type: 'dismantle', uid: j.uid });
       if (r && r.error) { res.errs.push(r.error); if (/cidade|acampamento/i.test(r.error)) break; continue; }
       res.done++; res.dust += tx ? (tx.dust || 0) : (r && typeof r.dust === 'number') ? r.dust : j.dust;
       if (tx) { res.tx = (res.tx || 0) + 1; res.stones = (res.stones || 0) + (tx.stones || 0); }
     }
+    if (openedCamp && CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* townWatch brings it back */ } CAMP_BY_US = false; }
     res.errs = [...new Set(res.errs)];
     return res;
   }
@@ -2094,10 +2143,10 @@
     // a safety pause outranks everything else on the button ("stopped" also flags it in the desktop app's tray)
     if (!extra && GUARD.reason) extra = 'stopped: ' + GUARD.reason.slice(0, 48);
     else if (!extra && window.__sfdPause) extra = 'paused (open in another window)';
-    else if (!extra && !lsGet('sfOtim.adv.on', true)) extra = 'auto paused';
+    else if (!extra && autoPaused()) extra = 'auto paused';
     btnLabel.textContent = 'Optimizer' + (extra ? ` · ${extra}` : '');
     // the star shows the state: twinkles while automatic play is on, spins while it's working, still when paused
-    const live = !GUARD.reason && !window.__sfdPause && lsGet('sfOtim.adv.on', true);
+    const live = !GUARD.reason && !window.__sfdPause && !autoPaused();
     btn.classList.toggle('sfo-live', live);
     btn.classList.toggle('sfo-work', live && !!window.__sfoWork);
     const stopped = !!(GUARD.reason || window.__sfdPause), st = stopped ? 'stop' : live ? 'play' : 'pause';
@@ -2154,7 +2203,7 @@
       else if (GUARD.reason) html = `<span class="dn">Stopped: ${esc(GUARD.reason)}</span> · click the button to resume`;
       else if (SELF_FAIL.length && !BUSY) html = `<span class="dn">Broken after a game update:</span> ${esc(SELF_FAIL.map((f) => f.split(':')[0]).join(', '))}`;
       else if (window.__sfdPause) html = '<span class="dn">Paused:</span> this account is open in another window';
-      else if (!lsGet('sfOtim.adv.on', true)) html = '<span class="dn">Paused</span> · nothing runs on its own (Auto to resume)';
+      else if (autoPaused()) html = '<span class="dn">Paused</span> · nothing runs on its own (Auto to resume)';
       else if (working) {
         const where = st.atCamp ? ' · at the Camp' : inTown() ? ' · in town' : '';
         html = `<b>Working:</b> ${esc(NOW.text)}${where}`;
@@ -2284,7 +2333,7 @@
     const save = S.getState().save;
     const roles = loadRoles();
     const focus = lsGet(LS.focus, 'caca');
-    const auto = lsGet(LS.auto, true), autoForge = lsGet(LS.autoForge, false), autoClean = lsGet(LS.autoClean, false);
+    const auto = lsGet(LS.auto, true), autoForge = lsGet(LS.autoForge, false), autoClean = lsGet(LS.autoClean, true);
     const cls = (h) => (GAME && GAME.F[h.classId] ? GAME.F[h.classId].name : h.classId);
     const tab = ['eq', 'gr', 'pt', 'bs', 'fm', 'bm', 'sl'].includes(lsGet('sfOtim.tab', 'eq')) ? lsGet('sfOtim.tab', 'eq') : 'eq';
     const T = (id, icon, label) => `<button role="tab" aria-selected="${tab === id}" data-tab="${id}" class="${tab === id ? 'on' : ''}">${ic(icon)}${label}</button>`;
@@ -2314,7 +2363,7 @@
         <p class="lead opt" style="margin-bottom:8px">Gear, free points, refine, ★ and reforge, only where the team gets stronger.
           ${info(`Swaps gear, assigns free skill points, moves refine/★ to better items, refines up to +${CFG.forgeMaxRefine} (no Dust), adds ★, elevates and reforges (with Dust). Keeps ${CFG.forgeReserve.toLocaleString('en-US')} gold in reserve.`)}</p>
         <div class="acts"><button class="b pri" data-act="all">${ic('hammer')}Improve all</button>
-          <button class="b" data-act="cl" title="Dismantles into Dust what nobody uses. Keeps Rare or better, refined/★ items, ★ copies and anything the optimizer would use.">${ic('trash')}Clean bag</button>
+          <button class="b" data-act="cl" title="Sells or dismantles gear that can never help: keeps anything the optimizer would use, possible upgrades (rarer than what a hero wears there), ★ copies, refine-transfer sources and locked items.">${ic('trash')}Clean bag</button>
           ${undoAvail() ? `<button class="b" data-act="undo" title="Puts back the party and gear from before: ${esc(undoAvail().what)}">${ic('undo')}Undo</button>` : ''}</div></div>
       <div class="card"><div class="ch"><b>Roles</b><span>Focus: ${focus === 'chefe' ? 'Boss' : 'Adds'} ${info('Follows the Boss / Adds buttons next to the Optimizer button: Boss = single-target damage, Adds = area damage.')}</span></div>`;
     save.heroes.forEach((h) => {
@@ -2326,7 +2375,7 @@
       <div class="card"><div class="ch"><b>Automatic</b><span>every 30 min</span></div>
         ${sw('auto', 'Gear and skill points', 'Only when the team gains 0.3% or more', auto)}
         ${sw('autoforge', 'Forge', 'Spends gold, ore, gems and Dust without asking', autoForge)}
-        ${sw('autoclean', 'Clean the bag after forging', `Sells unused Common items for gold (scraps them for Dust when Dust is under ${CFG.cleanSellDust.toLocaleString('en-US')}). Needs Forge on`, autoClean, !autoForge)}</div>
+        ${sw('autoclean', 'Clean the bag after forging', `Sells gear that can never help for gold (scraps it for Dust when Dust is under ${CFG.cleanSellDust.toLocaleString('en-US')}; Epic+ is transmuted for Ascension Stones). Needs Forge on`, autoClean, !autoForge)}</div>
       ${FORGE_LOG.length ? `<div class="card log opt"><div class="ch"><b>Last actions</b></div>${FORGE_LOG.slice(0, 3).map((l) => `<div title="${esc(l)}">${esc(l)}</div>`).join('')}</div>` : ''}
       <div class="res" hidden></div></div>`;
 
@@ -2584,9 +2633,11 @@
       setStatus("Sorting out what the team doesn't use…");
       await sleep(20);
       const p = planClean(liveSave(), loadRoles());
-      if (!p.junk.length) { setStatus(`Bag: nothing to dismantle (${p.kept} item(s) kept).`); return; }
+      if (!p.junk.length) { setStatus(`Bag: nothing to clear (${p.kept} item(s) kept).`); return; }
       const ex = p.junk.slice(0, 8).map((j) => j.name).join(', ') + (p.junk.length > 8 ? '…' : '');
-      if (!(await askOk(`Dismantle ${p.junk.length} item(s) the team doesn't use? Turns into ~${p.dust} Tempering Dust. Keeps ${p.kept} (blue/Rare or better, refined/★, ★ copies and the ones the optimizer would use). This can't be undone.\n\nE.g.: ${ex}`))) return;
+      const sell = ((liveSave().materials || {}).po_de_forja || 0) >= CFG.cleanSellDust;
+      const epics = p.junk.filter((j) => j.r >= 2).length;
+      if (!(await askOk(`Clear ${p.junk.length} item(s) that can never help the team? ${sell ? 'They are sold for gold (you have plenty of Dust)' : `They are dismantled into ~${p.dust} Tempering Dust (Dust is short)`}${epics ? `; ${epics} Epic+ are transmuted for Ascension Stones in town or at the Camp` : ''}. Keeps ${p.kept}: anything the optimizer would use, possible upgrades, ★ copies, refine-transfer sources and locked items. This can't be undone.\n\nE.g.: ${ex}`))) return;
       BUSY = true;
       const r = await runClean(setStatus);
       PLAN = null; FORGE = null; render();
@@ -2727,8 +2778,8 @@
     } finally { WAITING.delete(key); }
   }
   async function forgeTick() {
-    if (!lsGet(LS.autoForge, false)) return;
-    await whenFree('forge', () => (lsGet(LS.autoForge, false) ? improveAll({ manual: false }) : null));
+    if (!lsGet(LS.autoForge, false) || autoPaused()) return; // paused (Auto off or a test hold): the forge waits too
+    await whenFree('forge', () => (lsGet(LS.autoForge, false) && !autoPaused() ? improveAll({ manual: false }) : null));
   }
   /** Everything in one go: (from the button) swaps gear and free points; then transfers, forges, reforges and
    *  (if ticked) cleans the bag. The automatic forge does the same, minus the swap (the automatic gear
@@ -2774,7 +2825,7 @@
         if (rr.tries || rr.errs.length) parts.push(reforgeMsg(rr));
       }
       // last (with the final items and the forge's copies already used), dismantles what's left unused
-      if (lsGet(LS.autoClean, false)) {
+      if (lsGet(LS.autoClean, true)) {
         setBtn('cleaning bag…'); say('Cleaning the bag…');
         const cr = await runClean(say, CFG.cleanMaxPerRun);
         if (cr.done || cr.errs.length) parts.push(cleanMsg(cr));
@@ -4146,6 +4197,13 @@
       const wait = st.n ? Math.min(300, 10 * 2 ** st.n) * 1000 : 0;
       if (Date.now() - st.seen >= wait) { st.n++; st.seen = Date.now(); sessionStorage.setItem(KEY, JSON.stringify(st)); btnR.click(); }
     }, 5000);
+    // A plain reload isn't enough: the game's service worker keeps serving the old cached files until every tab of the
+    // game closes. So it's unregistered and its caches emptied first (the game registers it again on load).
+    async function reloadFresh() {
+      try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (_) { /* none */ }
+      try { for (const k of await caches.keys()) await caches.delete(k); } catch (_) { /* none */ }
+      location.reload();
+    }
     // a new game version on the server: the page's module script names (assets/index-<hash>.js) differ
     const mine = () => [...document.querySelectorAll('script[src*="/assets/"]')].map((s) => new URL(s.src, location.href).pathname).sort().join(' ');
     const loaded = mine();
@@ -4158,7 +4216,7 @@
           GAME_UPD = 'a new game version is out';
           doing('A new game version is out: reloading the game first, the optimizer waits');
           log('game update', loaded, '→', live);
-          setTimeout(() => location.reload(), 1500);
+          setTimeout(reloadFresh, 1500);
         }
       } catch (_) { /* offline: the next check */ }
     }, 5 * 60 * 1000);
@@ -4357,8 +4415,10 @@
     // pushing on only pays when the party can also hunt there: a boss it beats is no use if the hunt to it wipes
     const fRow = rows.find((r) => r.map === frontier && r.stage === fStage), huntOk = !fRow || !fRow.wipes;
     // comfortable, or not at all: after the boss the party goes straight back to farming, so a narrow win isn't worth it
-    const topKills = Math.max(0, ...rows.filter((r) => !r.wipes).map((r) => r.killsH || 0));
-    const easyHunt = !fRow || (!fRow.wipes && fRow.deathsH <= CFG.pushMaxHuntDeathsH && (fRow.killsH || 0) >= topKills * CFG.pushMinKillShare);
+    // measured in XP/h, not kills: a newer stage's mobs are tougher and worth far more XP each, so fewer kills/h there
+    // is normal and no reason to stay behind (kills/h once kept both accounts off easy bosses for hours)
+    const topXp = Math.max(0, ...rows.filter((r) => !r.wipes).map((r) => r.xph || 0));
+    const easyHunt = !fRow || (!fRow.wipes && fRow.deathsH <= CFG.pushMaxHuntDeathsH && (fRow.xph || 0) >= topXp * CFG.pushMinKillShare);
     const easyBoss = (boss.deaths ?? 0) <= CFG.pushMaxBossDeaths;
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
@@ -5743,7 +5803,7 @@
   setInterval(() => { potionWatch().catch((e) => log('potions', e)); }, 30000);
   function advisorTick() {
     const s = liveSave();
-    if (!s || !document.documentElement.classList.contains('sfo-in') || !advCfg('on', true)) return;
+    if (!s || !document.documentElement.classList.contains('sfo-in') || autoPaused()) return;
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
@@ -5844,7 +5904,18 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+  window.__sfoDebug = { VERSION, syncGameSettings,
+    // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
+    travelTable: () => simTurn(async () => {
+      const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
+      const pts = Object.fromEntries(save.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
+      const all = []; for (const m of maps) for (let st = 1; st <= Math.max(1, Math.min(5, (save.stageProgress || {})[m] || 1)); st++) all.push({ map: m, stage: st, pts, tacs: null });
+      const rs = await sim.farmMany(all, Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919), CFG.farmSeconds);
+      const n = Math.max(1, save.heroes.length);
+      const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
+      const plan = await planTravelNow(() => {});
+      return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
