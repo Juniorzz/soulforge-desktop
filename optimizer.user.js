@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.91.5
+// @version      3.92.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.91.5'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.92.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -89,6 +89,7 @@
     // for what it actually deals. 10% more tank survival is worth the same as 10% more team damage.
     survWeight: { dps: 0.10, tank: 1, heal: 0.10 },
     healWeight: 1,
+    dropWeight: 0.35,       // log weight of the party's drop bonus while hunting (XP counts in full; see teamScore)
     aoeTargets: { caca: 2, chefe: 0 }, // enemies hit by an area skill (report: ~2 while hunting)
     survHorizonS: 10,       // reference damage: the current gear survives 10 s without healing
     castTimeS: 0.4,         // casting a skill locks the hero for 0.4 s (animUntil = tick+4)
@@ -650,7 +651,8 @@
     const interval = Math.max(2, Math.round(10 / st.aspd)) / 10;
     const basicHit = hit(A(st.magic) * (st.basicMul ?? 1) * dmgMul, wEl, false) * (1 + Math.min(0.6, fx.extraHit || 0));
 
-    // loadout skills
+    // loadout skills (Aegis: every heal also gives a shield worth that share of it, absorbing like more healing)
+    const shield = 1 + Math.min(1, fx.healShield || 0);
     const skills = [];
     for (const id of st.loadout || []) {
       const c = SK[id], lv = (st.skills && st.skills[id]) || 0;
@@ -666,9 +668,9 @@
         const raw = A(c.magic) * pow * (st.skillMul ?? 1) * dmgMul * (summon ? 1 + (st.summonPct || 0) : 1 + (tr.skillDmgPct || 0));
         sk.dmg = hit(raw, c.element, !!c.guaranteedCrit && !summon) * (c.hits || 1) * targets * (summon ? CFG.summonEff : 1);
       } else if (c.kind === 'selfheal') {
-        sk.selfHeal = (pow + st.maxHp * 0.05) * (1 + (st.healPct || 0));
+        sk.selfHeal = (pow + st.maxHp * 0.05) * (1 + (st.healPct || 0)) * shield;
       } else if (c.kind === 'heal' || c.kind === 'groupheal') {
-        sk.heal = (st.matk * pow + 10) * (1 + (st.healPct || 0)) * (c.kind === 'groupheal' ? ctx.nHeroes : 1);
+        sk.heal = (st.matk * pow + 10) * (1 + (st.healPct || 0)) * shield * (c.kind === 'groupheal' ? ctx.nHeroes : 1);
       } else if (c.kind !== 'taunt' && c.kind !== 'buff') continue;
       skills.push(sk);
     }
@@ -706,7 +708,7 @@
     // survival
     const ev = Math.min(0.75, st.evade || 0);
     // 1 HP is worth this much raw monster damage (DEF, evasion, element and resistance)
-    const mit = (100 + (st.def || 0)) / 100 / (1 - ev) / Math.max(0.05, intakeMul(st, hero, ctx.mix));
+    const mit = (100 + (st.def || 0)) / 100 / (1 - ev) / Math.max(0.05, intakeMul(st, hero, ctx.mix)) / (1 - Math.min(0.6, ctx.guard || 0));
     const ehp = st.maxHp * mit;
     const thorns = (fx.thorns || 0) * (ctx.refInc / mit);
     dps += thorns;
@@ -715,7 +717,7 @@
     const net = Math.max(ctx.refInc * 0.05, ctx.refInc - sustain * mit);
     const surv = ehp / net;
 
-    return { dps: Math.max(1e-6, dps), heal, surv, ehp, sustain, parts, sp: { regen: st.spRegen || 0, perBasic: spPerBasic } };
+    return { dps: Math.max(1e-6, dps), heal, surv, ehp, sustain, parts, hunt: !!ctx.hunt, sp: { regen: st.spRegen || 0, perBasic: spPerBasic } };
   }
 
   function teamScore(rs, role) {
@@ -726,7 +728,36 @@
       s += (CFG.survWeight[role[i]] ?? 0.1) * Math.log(Math.max(1e-6, r.m.surv));
       if (role[i] === 'heal') s += CFG.healWeight * Math.log(1 + r.m.heal);
     });
+    // while hunting, the party's XP and drop bonuses (the game takes the best hero's, not a sum) count too:
+    // +x% XP is +x% XP/h outright; drops weigh like chests do in the travel plan
+    if (rs.length && rs[0].m.hunt) {
+      const xp = Math.max(0, ...rs.map((r) => (r.st.fx && r.st.fx.xp) || 0));
+      const drop = Math.min(1, Math.max(0, ...rs.map((r) => r.st.dropBonus || 0)));
+      s += Math.log(1 + xp) + CFG.dropWeight * Math.log(1 + drop);
+    }
     return s + Math.log(Math.max(1e-6, dmg));
+  }
+  /** Party-wide combat context from everyone's stats: the group ATK passive plus buff skills (party ATK, or damage
+   *  taken cut by a guard buff), as the game casts them: again as soon as one ends, if the cooldown allows.
+   *  "Buff strength and duration" scales both. The same buff from two heroes doesn't stack. */
+  function teamCtx(sts) {
+    const { SK } = GAME, best = new Map();
+    for (const st of sts) {
+      const fx = st.fx || {}, e = 1 + (fx.buffPct || 0);
+      for (const id of st.loadout || []) {
+        const c = SK[id], lv = (st.skills && st.skills[id]) || 0;
+        if (!c || lv <= 0 || c.kind !== 'buff') continue;
+        const pow = (c.power ? c.power[0] + c.power[1] * (lv - 1) : 0) * (c.exclusive ? 1 + (st.exclusivePct || 0) : 1);
+        const cd = Math.max(0.1, c.cooldown * (1 - (fx.cdr || 0)) * (1 - (st.cdr || 0)));
+        const up = Math.min(1, ((c.duration ?? 30) * e) / cd);
+        const v = c.guardBuff ? { atk: 0, guard: Math.min(0.6, pow * e) * up } : { atk: pow * e * up, guard: 0 };
+        const o = best.get(id);
+        if (!o || v.atk + v.guard > o.atk + o.guard) best.set(id, v);
+      }
+    }
+    let atk = 0, guard = 0;
+    for (const v of best.values()) { atk += v.atk; guard = 1 - (1 - guard) * (1 - v.guard); }
+    return { atkMul: 1 + Math.max(0, ...sts.map((s) => s.groupAtk || 0)) + atk, guard };
   }
 
   // ------------------------------------------------------------ roles
@@ -755,7 +786,7 @@
       / Math.max(0.05, intakeMul(st, copies[i], mix)) / CFG.survHorizonS);
     const aoeTargets = CFG.aoeTargets[focus] ?? 3;
     const ctxFor = (i, sts) => ({
-      atkMul: 1 + Math.max(0, ...sts.map((s) => s.groupAtk || 0)),
+      ...teamCtx(sts), hunt: focus !== 'chefe',
       aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool,
     });
     const evalAll = (sts) => sts.map((st, i) => ({ st, m: model(st, copies[i], ctxFor(i, sts)) }));
@@ -900,8 +931,8 @@
     const aoeTargets = CFG.aoeTargets[focus] ?? 2;
     const evalAll = () => {
       const sts = copies.map((h) => X5(saveCopy, h));
-      const atkMul = 1 + Math.max(0, ...sts.map((s) => s.groupAtk || 0));
-      return sts.map((st, i) => ({ st, m: model(st, copies[i], { atkMul, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
+      const tc = teamCtx(sts), hunt = focus !== 'chefe';
+      return sts.map((st, i) => ({ st, m: model(st, copies[i], { ...tc, hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
     };
     const out = [];
     H.forEach((h, i) => {
@@ -1032,8 +1063,8 @@
       const sc = { ...save, heroes: copies };
       const evalAll = () => {
         const sts = copies.map((h) => X5(sc, h));
-        const atkMul = 1 + Math.max(0, ...sts.map((s) => s.groupAtk || 0));
-        return sts.map((st, i) => ({ st, m: model(st, copies[i], { atkMul, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
+        const tc = teamCtx(sts), hunt = focus !== 'chefe';
+        return sts.map((st, i) => ({ st, m: model(st, copies[i], { ...tc, hunt, aoeTargets, refInc: refInc[i], nHeroes: H.length, mix, pool: mpool }) }));
       };
       return { evalAll, score: (rs) => teamScore(rs, role) };
     };
@@ -1519,7 +1550,7 @@
       const d = B[it.defId];
       const clean = !it.refine && !it.stars && !(it.level ?? 0);
       const k = it.defId + '|' + it.rarity;
-      if (keep.has(it.uid) || it.costume || it.ascendOffer || it.locked || (d.classId && CFG.cleanKeepClasses.includes(d.classId))
+      if (keep.has(it.uid) || it.costume || it.ascendOffer || it.locked || (it.effects || []).some((e) => /^u_/.test(e.id)) || (d.classId && CFG.cleanKeepClasses.includes(d.classId))
         || maybeUpgrade(it) || setPiece(it) || transferSource(it)) { kept++; continue; }
       if (clean && (need.get(k) || 0) > 0) { need.set(k, need.get(k) - 1); kept++; continue; }
       junk.push({ uid: it.uid, r: it.rarity, name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'), dust: Math.round((1 + d.reqLevel / 6) * (1 + 1.5 * it.rarity)) });
