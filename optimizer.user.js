@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.100.4
+// @version      3.101.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.100.4'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -173,6 +173,9 @@
                             // the party to catch up (one hero at a time), ready for dungeons, trials and the Depths
     wipeMemoryH: 12,        // a spot where this party really wiped is avoided for 12 h, or until its weakest hero is 3+ levels higher
     wipeMemoryLv: 3,
+    depthsSeeds: 3,         // the Depths: runs simulated per lineup (the worse half decides)
+    depthsLineups: 3,       // …and how many other role mixes from the planner are tried besides the current party
+    depthsMaxGain: 400,     // floors simulated at most per run (a strong party can climb hundreds)
     questMaxMin: 45,        // daily quests: a detour (map, element or stage-5 Boss quest) only when it finishes within 45 min
     recentPartyH: 48,       // a hero who played in the party in the last 48 h is never used up (fusion fodder, XP donor)
     // codex: each monster page (1k/20k/100k kills of a mob, 5/50/500 of a field boss) is +0.4% ATK for good, about +0.3%
@@ -326,7 +329,9 @@
     if (r && r.error) {
       (window.__sfoFails = window.__sfoFails || []).unshift(`${new Date().toLocaleTimeString()} ${cmd && cmd.type}: ${String(r.error).slice(0, 80)}`);
       window.__sfoFails.length = Math.min(window.__sfoFails.length, 20);
-      if (++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (last: ${cmd && cmd.type}: ${String(r.error).slice(0, 60)})`);
+      // town-only work refused during a dungeon (the Depths can run for hours) waits; it isn't a malfunction
+      const waits = (/cidade ou no acampamento|in a dungeon|masmorra/i.test(String(r.error))) && (liveSave() || {}).dungeon;
+      if (!waits && ++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (last: ${cmd && cmd.type}: ${String(r.error).slice(0, 60)})`);
     }
     else GUARD.fails = 0;
     return r;
@@ -1799,6 +1804,7 @@
   const townDue = () => atTownOrCamp() || Date.now() - lsGet('sfOtim.lastTrip', 0) >= CFG.townGapSec * 1000;  async function ensureCamp() {
     const S = store();
     if (S.getState().atCamp) return true;
+    if ((S.getState().save || {}).dungeon) return false; // the Camp or town would forfeit the dungeon (the Depths can run for hours)
     TOWN_WHY = NOW.text || 'errands';
     if (!inTown()) { await waitBossClear(); lsSet('sfOtim.lastTrip', Date.now()); }
     if (!useCamp()) return ensureTown();
@@ -1820,6 +1826,7 @@
   async function ensureTown() {
     const S = store();
     if (inTown()) return true;
+    if ((S.getState().save || {}).dungeon) return false;
     TOWN_WHY = TOWN_WHY || NOW.text || 'errands';
     await waitBossClear(); lsSet('sfOtim.lastTrip', Date.now());
     const sv = S.getState().save;
@@ -3209,6 +3216,14 @@
         const p=new ${cm[1]}(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=${dPf[1]}(g,id,diff);if(err)return{err:String(err)};
         const t0=g.save.playSeconds,w0=g.save.dungeonsWon||0;let n=0;while(g.save.dungeon&&n<40000){g.step();n++;}
         wins+=(g.save.dungeonsWon||0)>w0?1:0;sec+=g.save.playSeconds-t0;}return{wins,runs:seeds.length,sec:sec/seeds.length}};` : '';
+    // the Depths: the game's own start (next floor) with its auto-climb on, run until the party loses; restarted when
+    // the game stops on a floor of its own (a won chain that ended). Floors gained per seed and the time it took.
+    const dDp = opt1(/function ([\w$]+)\(e\)\{let t=e\.save;if\(!e\.partyFull\)return`[^`]*`;if\(t\.dungeon\)return`[^`]*`;[\w$]+\(t\);let n=t\.depthsFloor\+1/g);
+    const depthsCode = dDp ? `
+      self.__sfoDepths=(seeds,maxGain)=>{const out=[];for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.settings.autoDepths=true;const f0=s.depthsFloor||0;
+        const p=new ${cm[1]}(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
+        for(let k=0;k<maxGain;k++){const b=g.save.depthsFloor||0;if(b-f0>=maxGain)break;const err=${dDp[1]}(g);if(err)return{err:String(err)};let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
+        out.push({gain:(g.save.depthsFloor||0)-f0,sec:g.save.playSeconds-t0});}return out};` : '';
     const init = `self.__sfoSim=(map,pts,seeds,stage)=>{const s=structuredClone(self.__sfoSave);for(const [u,p] of Object.entries(pts)){const h=s.heroes.find(h=>h.uid===+u);if(h)h.skillPts=p;}
       const b={mapId:map,stage:stage||5,useMine:true,potions:s.potions,maxSeconds:600};let cost=0,wins=0,sec=0,deaths=0;
       for(const sd of seeds){const r=${eg}(s,b,sd);cost+=(r.win?r.seconds:600+600*r.bossHp)+5*r.deaths;wins+=r.win?1:0;sec+=r.seconds;deaths+=r.deaths;}
@@ -3222,7 +3237,7 @@
           const dead=new Set();while(p.seconds<secs&&!g.wipes&&!g.isTown){g.step();g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});
             const t=tm();if(t>lt)boss+=t-lt;else if(t<lt)boss+=1;lt=t;}
           for(const h of g.save.heroes){let v=h.baseXp||0;for(let l=L0[h.uid]??h.baseLevel;l<h.baseLevel;l++)v+=Math.floor(2*(30*l**2.4*1.035**l+30));xpBy[h.uid]=(xpBy[h.uid]||0)+v;xp+=v;}gold+=(g.save.gold||0)-g0;chests+=Math.max(0,(g.save.chests||0)-c0);drops+=(g.save.bag||[]).filter(i=>!u0.has(i.uid)&&i.rarity>=1).length;kills+=(g.save.totalKills||0)-k0;wipes+=g.wipes?1:0;sec+=secs;}
-        return{xp,xpBy,sec,kills,deaths,wipes,boss,gold,drops,chests,runs:seeds.length}};${dungeonCode}'ok'`;
+        return{xp,xpBy,sec,kills,deaths,wipes,boss,gold,drops,chests,runs:seeds.length}};${dungeonCode}${depthsCode}'ok'`;
     const calls = [];
     for (let i = 0; i < nW; i++) { const c = mkCall(new Worker(blobUrl, { type: 'module' })); await c(init, 30000); calls.push(c); }
     const setSave = (save) => Promise.all(calls.map((c) => c(`self.__sfoSave=${JSON.stringify(save)};1`, 30000)));
@@ -3258,7 +3273,9 @@
       return { wins: rs.reduce((a, r) => a + r.wins, 0), runs: rs.reduce((a, r) => a + r.runs, 0) };
     } : null;
     const dgDefs = dungeonCode ? () => calls[0]('self.__sfoDgDefs()') : null;
-    SIM = { call: calls[0], run, setSave, farmMany, daily, dgDefs, n: calls.length };
+    // the Depths: one seed per simulator call, all simulators at once; returns [{gain, sec}] per seed
+    const depths = depthsCode ? async (seeds, maxGain = 30) => (await Promise.all(seeds.map((sd, i) => calls[i % calls.length](`self.__sfoDepths([${sd}],${maxGain})`, 900000)))).flat() : null;
+    SIM = { call: calls[0], run, setSave, farmMany, daily, dgDefs, depths, n: calls.length };
     return SIM;
   }
   // distributions of T points among the skills (step s; the last one takes the rest), plus the current one
@@ -4581,6 +4598,8 @@
   const TOWN_ONLY = /cidade ou no acampamento|town or (?:the |at )?camp/i;
   const sendCmd = async (cmd) => {
     if (GAME_UPD) return { error: GAME_UPD };
+    // never leave a dungeon by moving: stage, map, town and Camp all forfeit it (only the player may)
+    if (/^(setStage|setMap|goTown|goGuild)$/.test(cmd.type) && (liveSave() || {}).dungeon) return { error: 'in a dungeon' };
     await clickPause();
     let r = await store().getState().send(cmd);
     if (r && r.error && TOWN_ONLY.test(r.error) && !atTownOrCamp() && !(liveSave() || {}).dungeon && !pausedWhy()) {
@@ -4960,6 +4979,97 @@
   // Never: opening chests/eggs/mail (the player's part), anything paid in Souls, forfeiting a dungeon.
   const dayKey = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10); // the game's day (UTC-3)
   const sumOf = (x) => (typeof x === 'number' ? x : Object.values(x || {}).reduce((a, b) => a + (+b || 0), 0));
+  // ---- the Depths: push the highest floor ------------------------------------------------------------------------
+  // No entries and no cost: a lost run keeps the floor, a won floor pays its first-clear reward (floors reset every
+  // 14 days). Every Advisor cycle the climb is simulated from the current floor with the current party and with the
+  // planner's best ready lineup of each role mix (tank + healer + DPS…), gear re-fitted. The best one goes in when
+  // it's expected to clear a new floor; afterwards the farming party comes back exactly as it was.
+  let DEPTHS = null;
+  const DEPTHS_SNAP = 'sfOtim.depthsSnap';
+  function planDepths(...a) { return simTurn(() => planDepthsNow(...a)); }
+  async function planDepthsNow(say) {
+    const sim = await loadSim();
+    if (!sim.depths) throw new Error("this game version's Depths aren't supported yet");
+    const save = liveSave(), floor = save.depthsFloor || 0;
+    const seeds = Array.from({ length: CFG.depthsSeeds }, (_, i) => 7000 + i * 7919);
+    const cands = [{ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true }];
+    // the planner's finalists, if they were planned for this very party and need no leveling or refining
+    const P = PARTY, same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === save.heroes.map((h) => h.uid).join();
+    if (same) {
+      const roles = loadRoles(), mix = (f) => f.vs.heroes.map((h) => roleOf(h, roles)).sort().join('+');
+      const seen = new Set([mix(P.cur)]);
+      for (const f of P.finals) {
+        if (f === P.cur || !f.inc.length || f.sims.length || (f.invest && f.invest.length) || seen.has(mix(f))) continue;
+        const all = [...save.heroes, ...(save.roster || [])];
+        if (!f.inc.every((h) => all.some((x) => x.uid === h.uid))) continue;
+        seen.add(mix(f));
+        cands.push({ name: mix(f).replace(/heal/g, 'healer'), names: f.names, vs: { ...f.vs, depthsFloor: floor, depthsSeason: save.depthsSeason }, f });
+      }
+    }
+    for (const c of cands.slice(0, 1 + CFG.depthsLineups)) {
+      await sim.setSave(c.vs);
+      const r = await eta(say, `Depths from floor ${floor + 1}: ${c.cur ? 'current party' : c.names.join(', ')}…`, 'depths', seeds.length, () => sim.depths(seeds, CFG.depthsMaxGain));
+      const err = r.find((x) => x && x.err);
+      if (err) { c.err = err.err; continue; }
+      const g = r.map((x) => x.gain).sort((a, b) => a - b);
+      c.gains = g; c.median = g[Math.floor((g.length - 1) / 2)]; c.min = g[0]; c.sec = r.reduce((a, x) => a + x.sec, 0) / r.length;
+    }
+    await sim.setSave(liveSave());
+    const ok = cands.filter((c) => c.gains);
+    // best: the most floors in the worse half of the runs, then the safest; the current party wins ties (no swap)
+    ok.sort((a, b) => b.median - a.median || b.min - a.min || (b.cur ? 1 : 0) - (a.cur ? 1 : 0));
+    DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, pick: ok[0] && ok[0].median >= 1 ? ok[0] : null };
+    return DEPTHS;
+  }
+  // gear of a planned lineup, as apply() changes
+  const gearChanges = (vs) => { const live = liveSave(), ch = [];
+    vs.heroes.forEach((v) => { const hi = live.heroes.findIndex((h) => h.uid === v.uid); if (hi < 0) return; SLOTS.forEach((sl) => { if (v.equipment[sl]) ch.push({ hero: hi, slot: sl, to: { uid: v.equipment[sl].uid } }); }); });
+    return ch; };
+  async function runDepths(D, parts, say) {
+    const c = D.pick; if (!c) return;
+    const s0 = liveSave(), f0 = s0.depthsFloor || 0, back = CAMP_STAGE || { map: s0.lastHuntMap, stage: s0.stage };
+    if (s0.dungeon) return;
+    let swapped = false;
+    if (!c.cur) {
+      // the farming party as it is, kept until it's back (survives a reload: the next cycle puts it back)
+      lsSet(DEPTHS_SNAP, { t: Date.now(), what: 'the Depths', party: s0.heroes.map((h) => h.uid), pets: s0.heroes.map((h) => [h.uid, h.petUid]), eq: s0.heroes.map((h) => ({ uid: h.uid, slots: Object.fromEntries(SLOTS.map((k) => [k, h.equipment[k] ? h.equipment[k].uid : null])) })) });
+      say(`Depths party: ${c.names.join(', ')}…`);
+      await applyParty(c.f, say);
+      await apply({ changes: gearChanges(c.vs) }, say);
+      swapped = true;
+    }
+    if (store().getState().atCamp) { await leaveCampNow(); CAMP_BY_US = false; } // the Depths open only from town
+    CAMP_STAGE = null;
+    say('Going to town for the Depths…');
+    if (!inTown()) { await waitBossClear(say); await sendCmd({ type: 'goTown' }); await waitUntil(() => inTown() && !store().getState().atCamp, 30); }
+    const r = await sendCmd({ type: 'startDepths' });
+    if (r.error) {
+      if (swapped) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); } catch (_) { /* next cycle */ } } }
+      if (back.map) await backToHunt(back);
+      parts.push(`Depths skipped: ${gameMsg(r.error)}`); advSet('depthsNext', Date.now() + 3 * 3600 * 1000); return;
+    }
+    // the game climbs floor after floor on its own until the party loses (it can take hours): nothing waits for it.
+    // The Advisor doesn't run during a dungeon; the first cycle after it ends wraps up (depthsDone).
+    advSet('depthsRun', { t: Date.now(), f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median });
+    parts.push(`Depths: climbing from floor ${f0 + 1}${swapped ? ` with ${c.name} (${c.names.join(', ')})` : ''}; sims cleared ${c.median >= CFG.depthsMaxGain ? `${CFG.depthsMaxGain}+` : c.median} floor${c.median > 1 ? 's' : ''}`);
+    CAMP_BY_US = false;
+  }
+  /** After a Depths run: the farming party back (if it was swapped), the result logged, the next look scheduled. */
+  async function depthsDone(parts, say) {
+    const run = advCfg('depthsRun', null); if (!run || liveSave().dungeon) return;
+    const u = lsGet(DEPTHS_SNAP, null);
+    if (u) { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); }
+    if (inTown() && run.back && run.back.map) await backToHunt(run.back);
+    advSet('depthsRun', null);
+    const f1 = liveSave().depthsFloor || 0, won = f1 > run.f0, mins = Math.round((Date.now() - run.t) / 60000);
+    const msg = won ? `Depths: floors ${run.f0 + 1}–${f1} cleared in ${mins >= 60 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} min`}${run.name ? ` (${run.name})` : ''}` : `Depths: floor ${run.f0 + 1} not cleared`;
+    parts.push(msg + (u ? ' · farming party back' : ''));
+    // a run ends on a loss: look again once the party is stronger, or in 6 h (sooner after a long climb: 1 h)
+    advSet('depthsNext', Date.now() + (won ? 1 : 6) * 3600 * 1000);
+    advSet('depthsSig', depthsSig(liveSave()));
+  }  // party strength for the Depths: heroes, rarity, levels and worn gear (a change here earns another look)
+  const depthsSig = (s) => s.heroes.map((h) => `${h.uid}.${h.rarity}.${h.baseLevel}.${SLOTS.map((k) => h.equipment[k] ? `${h.equipment[k].uid}${h.equipment[k].refine || 0}${h.equipment[k].stars || 0}` : '').join('')}`).join(',')
+    + '|' + (s.roster || []).map((h) => `${h.uid}.${h.rarity}.${h.baseLevel}`).join(',');
   async function chores(parts, say) {
     // daily quests: since the Dec 2026 update they start by themselves at midnight and pay as soon as the bar fills
     // (no board, no trip to town). Only a stale day is refreshed; doing them is the Advisor's quest step.
@@ -4987,27 +5097,6 @@
     if (Date.now() - advCfg('sellAt', 0) > CFG.bmEveryH * 3600 * 1000) { // full or not: repricing and swaps need the visit too
       advSet('sellAt', Date.now());
       try { const m = await autoSell(say); if (m) parts.push(m); } catch (e) { parts.push('Selling skipped: ' + gameMsg(e.message)); }
-    }
-    // the Depths: each new floor pays a first-clear reward (floors reset every 14 days); one try a day,
-    // the game climbs floor after floor on its own until the party loses. Only from town, not the Camp.
-    s = liveSave();
-    if (Date.now() > advCfg('depthsNext', 0) && s.heroes.length >= 3 && !s.dungeon) {
-      const back = CAMP_STAGE || { map: s.lastHuntMap, stage: s.stage }, f0 = s.depthsFloor || 0;
-      if (s.atCamp) { await leaveCamp(); CAMP_BY_US = false; } // the Depths open only from town, not the Camp
-      CAMP_STAGE = null;
-      say('Going to town for the Depths…');
-      if (!inTown() || store().getState().atCamp) { await sendCmd({ type: 'goTown' }); await waitUntil(() => inTown() && !store().getState().atCamp, 30); }
-      const r = await sendCmd({ type: 'startDepths' });
-      // closed or not possible right now: look again in 3 h; otherwise once a day
-      advSet('depthsNext', r.error ? Date.now() + 3 * 3600 * 1000 : Date.parse(dayKey() + 'T03:00:00Z') + 24 * 3600 * 1000);
-      if (r.error) parts.push('Depths skipped: ' + gameMsg(r.error));
-      else {
-        say('In the Depths…');
-        await waitUntil(() => !liveSave().dungeon, 3600);
-        const f1 = liveSave().depthsFloor || 0;
-        parts.push(f1 > f0 ? `Depths: floors ${f0 + 1}–${f1} cleared` : `Depths: floor ${f0 + 1} not cleared yet`);
-      }
-      if (back.map) await backToHunt(back);
     }
     // everything else a dedicated player does each day
     for (const [name, fn] of [['Ladder fusion', ladderFuse], ['Pets', petCare], ['Combat setup', combatTune], ['Workshop', workshop], ['Ascension choice', ascendPicks], ['Skill books', skillBooks], ['Technique', technique], ['Evolution trial', trials]]) {
@@ -6226,6 +6315,22 @@
         try { levelingNew = await autoLineup(parts, say); } catch (e) { parts.push('Lineup skipped: ' + gameMsg(e.message)); }
       }
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
+      // 3d) the Depths: a party left swapped by an interrupted run goes back first; then the climb is simulated
+      // (each cycle while floors are being won, after a loss once the party got stronger or 6 h passed)
+      if (advCfg('depths', true) && !liveSave().dungeon) {
+        try {
+          await depthsDone(parts, say);
+          const u = lsGet(DEPTHS_SNAP, null); // a swap left behind without a run (interrupted)
+          if (u && !advCfg('depthsRun', null)) { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Depths: farming party restored'); }
+          const s3 = liveSave();
+          if (s3.heroes.length >= 3 && (manual || Date.now() > advCfg('depthsNext', 0) || (advCfg('depthsSig', '') && advCfg('depthsSig', '') !== depthsSig(s3)))) {
+            const D = await planDepths(say);
+            if (D.pick) await runDepths(D, parts, say);
+            else { advSet('depthsNext', Date.now() + 3 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
+          }
+        } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsNext', Date.now() + 3600 * 1000); }
+        if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
+      }
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
       let levelHold = false;
       if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
@@ -6478,7 +6583,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
