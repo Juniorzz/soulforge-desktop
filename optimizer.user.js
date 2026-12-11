@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.96.2
+// @version      3.97.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.96.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.97.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -154,7 +154,9 @@
     transferMinGain: 0.002, // transfer: only done if the team improves ≥ ~0.2%
     reforgeDustReserve: 50, // reforge: Tempering Dust that is never spent
     reforgeMaxPerRun: 8,    // at most 8 reforges per round
-    reforgeMinExp: 0.0005,  // only reforges if the expected gain per attempt is ≥ ~0.05%
+    reforgeMinExp: 0.0005,  // only reforges if the expected gain per attempt is ≥ ~0.05%…
+    reforgeGoldPerPct: 45000, // …and at least 1% per 45,000 gold of cost (Dust counted as gold): the rate elevations pay
+    dustComfort: 5000,      // below 5,000 Dust, each Dust counts as dearer (scarce)
     reforgeSamples: 40,     // simulated rolls per item to estimate the expected gain
     clickPauseMs: [700, 2000], // pause before each command, at a human clicking pace
     // Advisor (always looking for a stronger party; only works when something changed)
@@ -191,13 +193,18 @@
     chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeMinRarity: 4, // Bond Runes only protect fusions whose result is Immortal or better (a failed Epic->Legendary costs ~17 chests' worth, a Legendary->Immortal one ~112: each rune saves ~6x more there)
-    bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
-    bmBagLow: 30,
-    bmRepriceH: 24,   // Mara: what the optimizer listed and didn't sell in 24 h is listed again…
-    bmRepriceX: 0.8,  // …20% cheaper…
+    bookMinRarity: 4, // Skill Books and Technique Tomes only on Immortal+ heroes: they stay on the hero, so only on keepers
+    bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
+    bmBagLow: 30,
+    bmRepriceH: 24,   // Mara: what the optimizer listed and didn't sell in 24 h is listed again…
+    bmRepriceX: 0.8,  // …20% cheaper…
     bmRepriceMax: 2,  // …twice at most; then it goes back to the bag (shop or Dust) and isn't listed again
-    bmSwapX: 1.25,    // window full: a candidate worth 1.25x+ the cheapest listing of ours takes its slot
-    soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
+    bmDearRarity: 2,  // Epic+ items…
+    bmDearGold: 250000, // …or listings worth 250,000+ gold (100+ Souls): 5% lower each time instead…
+    bmRepriceXDear: 0.95,
+    bmRepriceMaxDear: 6, // …up to 6 times (about 26% lower in all)
+    bmSwapX: 1.25,    // window full: a candidate worth 1.25x+ the cheapest listing of ours takes its slot
+    soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
     bmJunkMinX: 1.5,  // Bag cleanup: junk is listed at Mara (gold) only when it would fetch 1.5x+ the shop price after her 10%; Souls always
     runeHoldAt: 3,    // …and once the account holds this many heroes (or pets) of a rarer tier, runes wait for that tier instead
     ladderPerCycle: 4, // spare-hero ladder fusions per Advisor pass
@@ -1353,12 +1360,17 @@
         out.push({ i, sl, uid: it.uid, hero: h.name, name: itemName(it).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&'), exp: sum / CFG.reforgeSamples, cost: lJ(it), range: [min, max] });
       }
     });
-    return { base, scoreWith, eq, opts: out.sort((a, b) => b.exp / b.cost.dust - a.exp / a.cost.dust) };
+    const dg = dustGold(save);
+    for (const o of out) { o.price = o.cost.gold + o.cost.dust * dg; o.need = Math.max(CFG.reforgeMinExp, o.price / (CFG.reforgeGoldPerPct * 100)); }
+    return { base, scoreWith, eq, opts: out.sort((a, b) => b.exp / b.price - a.exp / a.price) };
   }
+  // Dust in gold: what it buys elsewhere (ore at the shop's 60 gold for 40 Dust), dearer when little is left
+  const dustGold = (save) => (60 / 40) * Math.max(1, CFG.dustComfort / Math.max(1, (save.materials || {}).po_de_forja || 0));
   const reforgeBudget = (save) => ({ dust: (save.materials.po_de_forja || 0) - CFG.reforgeDustReserve, gold: save.gold - CFG.forgeReserve });
   const reforgeNext = (save) => {
     const b = reforgeBudget(save);
-    return reforgeOptions(save, loadRoles()).opts.find((o) => o.exp >= CFG.reforgeMinExp && o.cost.dust <= b.dust && o.cost.gold <= b.gold) || null;
+    // an attempt must pay for itself: expected gain worth at least what the forge gets for the same gold elsewhere
+    return reforgeOptions(save, loadRoles()).opts.find((o) => o.exp >= o.need && o.cost.dust <= b.dust && o.cost.gold <= b.gold) || null;
   };
 
   /** Runs up to CFG.reforgeMaxPerRun reforges, always on the item with the best expected gain per Dust. */
@@ -1760,8 +1772,23 @@
     await sleep(300);
   }
 
-  /** Goes back to hunting the current map (the "Ver a caça em …" / "See the hunt" button). */
+  // A routine that needs town (advisor cycle, forge pass) holds it: the steps inside that would go back to the hunt only
+  // note it, and the party leaves once, when the routine ends. No walking out and back in between town-only steps.
+  let TOWN_BATCH = 0, TOWN_LEAVE = false;
   async function leaveCamp() {
+    if (TOWN_BATCH > 0) { TOWN_LEAVE = true; return true; }
+    return leaveCampNow();
+  }
+  const townBatchStart = () => { TOWN_BATCH++; };
+  async function townBatchEnd() {
+    TOWN_BATCH = Math.max(0, TOWN_BATCH - 1);
+    if (TOWN_BATCH || !(TOWN_LEAVE || CAMP_BY_US)) return;
+    TOWN_LEAVE = false;
+    try { await leaveCampNow(); } catch (_) { /* townWatch brings it back */ }
+    CAMP_BY_US = false;
+  }
+  /** Goes back to hunting the current map (the "Ver a caça em …" / "See the hunt" button). */
+  async function leaveCampNow() {
     TOWN_WHY = '';
     const S = store();
     if (!S.getState().atCamp) {
@@ -2944,6 +2971,7 @@
     try { await loadGame(manual ? setStatus : () => {}); } catch (e) { if (manual) setStatus('Error: ' + e.message); return; }
     if (GAME_RISK) { setBtn('forge stopped: the game changed'); if (manual) setStatus('Stopped: the game changed (' + GAME_RISK + '). Nothing was done; update the script.'); return; }
     BUSY = true;
+    townBatchStart();
     const hm = () => new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
     const say = manual ? setStatus : doing;
     try {
@@ -3001,9 +3029,11 @@
     } finally {
       // done: go back to the hunt if the script opened the Camp (or if you clicked Improve all)
       // while passing through the Camp: opens Mara for a few seconds so the game downloads the Black Market listings
-      if (lsGet('sfOtim.bmAuto', true)) { try { await bmPeek(); } catch (e) { /* carry on */ } }
+      // only when the party is already there: no trip just for a look
+      if (lsGet('sfOtim.bmAuto', true) && atTownOrCamp()) { try { await bmPeek(); } catch (e) { /* carry on */ } }
       if (CAMP_BY_US || manual) { try { await leaveCamp(); } catch (e) { /* carry on */ } }
       CAMP_BY_US = false;
+      await townBatchEnd();
       BUSY = false;
     }
   }
@@ -3032,7 +3062,12 @@
   // the simulators hold one party at a time (setSave), so checks that run at the same moment (Advisor timer, a tab's
   // button) take turns instead of loading their party over each other's mid-run
   let SIM_Q = Promise.resolve();
-  function simTurn(fn) { const p = SIM_Q.then(fn, fn); SIM_Q = p.catch(() => {}); return p; }
+  // long simulations: with VIP (the Camp is one click away) the party hunts while the optimizer thinks, and comes back
+  // for the next town-only step; without VIP (a walk each way) it stays in town until the routine ends
+  const huntWhileThinking = async () => {
+    try { if (CAMP_BY_US && store().getState().atCamp && useCamp() && !document.querySelector('.npc-close')) { TOWN_LEAVE = false; await leaveCampNow(); CAMP_BY_US = false; } } catch (_) { /* carry on */ }
+  };
+  function simTurn(fn) { const run = async () => { await huntWhileThinking(); return fn(); }; const p = SIM_Q.then(run, run); SIM_Q = p.catch(() => {}); return p; }
   async function loadSim() {
     if (SIM) return SIM;
     const main = document.querySelector('script[type="module"][src*="/assets/index-"]');
@@ -4916,7 +4951,7 @@
     const FAST = Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), FULL = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
     const cands = [];
     for (const h of save.heroes) {
-      if (roleOf(h, roles) === 'off') continue;
+      if (roleOf(h, roles) === 'off' || h.rarity < CFG.bookMinRarity) continue; // books stay on the hero: only keepers get them
       for (const id of jn(h)) if (SK[id] && SK[id].maxLevel > 1 && ((h.skillBooks || {})[id] || 0) < 10) cands.push({ uid: h.uid, id, name: h.name, skill: SK[id].name || id });
     }
     if (!cands.length) return null;
@@ -5054,7 +5089,7 @@
     for (let k = 0; k < 10; k++) {
       const s = liveSave();
       if (!((s.materials || {}).tomo_de_tecnica > 0)) return;
-      const h = s.heroes.filter((x) => roleOf(x, loadRoles()) !== 'off' && (x.technique || 0) < 5).sort((a, b) => (a.technique || 0) - (b.technique || 0) || b.rarity - a.rarity)[0];
+      const h = s.heroes.filter((x) => roleOf(x, loadRoles()) !== 'off' && x.rarity >= CFG.bookMinRarity && (x.technique || 0) < 5).sort((a, b) => (a.technique || 0) - (b.technique || 0) || b.rarity - a.rarity)[0];
       if (!h) return;
       const r = await sendCmd({ type: 'trainTechnique', heroUid: h.uid });
       if (r.error) return;
@@ -5107,10 +5142,13 @@
         await sleep(500);
         if (res && res.error) continue;
         const uid = l.item.uid, n = (rp[uid] && rp[uid].n) || 0;
-        if (ours.has(uid) && n < CFG.bmRepriceMax) { again.set(uid, { price: Math.round(l.price * CFG.bmRepriceX), cur: l.currency }); rp[uid] = { n: n + 1 }; back++; }
+        // Epic+ or expensive: small steps (and more of them), so a valuable piece isn't given away
+        const dear = l.item.rarity >= CFG.bmDearRarity || bmVal(l.price, l.currency) >= CFG.bmDearGold;
+        const step = dear ? CFG.bmRepriceXDear : CFG.bmRepriceX, max = dear ? CFG.bmRepriceMaxDear : CFG.bmRepriceMax;
+        if (ours.has(uid) && n < max) { again.set(uid, { price: Math.round(l.price * step), cur: l.currency }); rp[uid] = { n: n + 1 }; back++; }
         else { markUnsold(uid); delete rp[uid]; ours.delete(uid); gone++; }
       }
-      if (back) done.push(`${plural(back, 'listing')} repriced ${Math.round((1 - CFG.bmRepriceX) * 100)}% lower`);
+      if (back) done.push(`${plural(back, 'listing')} repriced lower`);
       if (gone) done.push(`${plural(gone, 'unsold item')} taken back`);
       const plan = await sellPlan(say, [...extra, ...again.keys()], true);
       for (const r of plan.rows) {
@@ -5155,7 +5193,9 @@
   const EL_NAME = { fogo: 'Fire', gelo: 'Ice', raio: 'Lightning', veneno: 'Poison', sombra: 'Shadow', luz: 'Light', terra: 'Earth', agua: 'Water', vento: 'Wind', arcano: 'Arcane', fisico: 'Physical', sangue: 'Blood' };
   const traitName = (t) => { const d = t && GAME.TRAITS && GAME.TRAITS[t.id]; return d ? tr(d.name).replace('{el}', EL_NAME[t.el] || t.el || 'Element') : (t ? t.id : '—'); };
   const petName = (p) => { const d = p && GAME.SPECIES && GAME.SPECIES[p.speciesId]; return d ? tr(d.name) : 'pet'; };
-  const runes = (save) => (save.materials || {}).runa_de_vinculo || 0;
+  const runes = (save) => (save.materials || {}).runa_de_vinculo || 0;
+  // Skill Books and Technique ranks a hero carries (they're lost if the hero is sacrificed): such heroes go last
+  const invested = (h) => Object.values(h.skillBooks || {}).reduce((a, b) => a + b, 0) + (h.technique || 0);
   // The rarest tier Bond Runes are spent on: each tier up, a failure costs ~6-7x more, so runes go to the rarest tier the
   // account can fuse at or is one hero/pet short of (CFG.runeHoldAt), never below CFG.runeMinRarity's result. It moves
   // up on its own as the roster grows, and back down when that tier is fused away.
@@ -5301,7 +5341,7 @@
     // hero fusion: party heroes go up one rarity (keeps level, gear, traits, pet)
     for (const h of save.heroes) {
       if (h.rarity >= 6) continue;
-      const pool = GAME.heroPartners(save, h).filter((p) => !keep.has(p.uid) && hasTwin(save, p, new Set([h.uid]))).sort((a, b) => carrySet().has(a.uid) - carrySet().has(b.uid));
+      const pool = GAME.heroPartners(save, h).filter((p) => !keep.has(p.uid) && hasTwin(save, p, new Set([h.uid]))).sort((a, b) => carrySet().has(a.uid) - carrySet().has(b.uid) || invested(a) - invested(b));
       if (pool.length < 3) { out.heroes.push({ uid: h.uid, name: h.name, rarity: h.rarity, need: 3 - pool.length }); continue; }
       const up = clone(save); up.heroes.find((x) => x.uid === h.uid).rarity++;
       const gain = teamValue(up) - base;
@@ -5816,6 +5856,7 @@
     if (ADV_RUNNING || BUSY || pausedWhy()) { if (manual) setStatus('Busy with something else: try again in a moment.'); return; }
     const save = liveSave(); if (!save || save.dungeon) return;
     ADV_RUNNING = true; BUSY = true; window.__sfoWork = true; setBtn();
+    townBatchStart();
     const say = manual ? setStatus : doing;
     const parts = [];
     try {
@@ -5937,6 +5978,7 @@
       console.error('[Optimizer] advisor', e);
       if (manual) setStatus('Advisor stopped: ' + e.message);
     } finally {
+      await townBatchEnd();
       BUSY = false; ADV_RUNNING = false; window.__sfoWork = false; setBtn();
       if (box.style.display !== 'none') render();
     }
@@ -6125,7 +6167,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, runeTier, sellPlan, runClean, autoSell,
+  window.__sfoDebug = { VERSION, syncGameSettings, runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
