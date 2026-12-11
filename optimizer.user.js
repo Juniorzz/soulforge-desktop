@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.99.1
+// @version      3.99.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.99.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.99.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -173,6 +173,7 @@
                             // the party to catch up (one hero at a time), ready for dungeons, trials and the Depths
     wipeMemoryH: 12,        // a spot where this party really wiped is avoided for 12 h, or until its weakest hero is 3+ levels higher
     wipeMemoryLv: 3,
+    recentPartyH: 48,       // a hero who played in the party in the last 48 h is never used up (fusion fodder, XP donor)
     // codex: each monster page (1k/20k/100k kills of a mob, 5/50/500 of a field boss) is +0.4% ATK for good, about +0.3%
     // kill speed; over two days that's worth ~15% of an hour's XP. Pages due in the next few hours count at that value.
     codexPageXpH: 0.15,
@@ -4574,6 +4575,7 @@
   const mapIdx = (m) => Object.keys(GAME && GAME.MAPS || {}).indexOf(m);
   function wipeWatch() {
     const s = liveSave();
+    if (s && s.heroes && s.heroes.length) partySeenTick(s);
     if (!s || s.dungeon || !s.heroes || !s.heroes.length || !GAME) { WIPE_SEEN = null; return; }
     const now = { w: s.stageWipes || 0, map: s.lastHuntMap || s.mapId, stage: s.stage || 1, party: partyKey(s), lv: minLv(s) };
     const p = WIPE_SEEN; WIPE_SEEN = now;
@@ -5327,12 +5329,38 @@
     const s = liveSave(); if (!s) return [];
     const roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])], out = [];
     for (const role of ['tank', 'heal']) {
-      const b = all.filter((h) => roleOf(h, roles) === role).sort((a, b) => b.rarity - a.rarity || b.baseLevel - a.baseLevel)[0];
-      if (b) out.push(b.uid);
+      const of = all.filter((h) => roleOf(h, roles) === role);
+      // the rarest (the long-term one) AND the highest level (the one ready today): a Lv 40 Common tank is worth
+      // more right now than a Lv 1 Epic one
+      const rare = of.slice().sort((a, b) => b.rarity - a.rarity || b.baseLevel - a.baseLevel)[0];
+      const lvl = of.slice().sort((a, b) => b.baseLevel - a.baseLevel || b.rarity - a.rarity)[0];
+      for (const b of [rare, lvl]) if (b && !out.includes(b.uid)) out.push(b.uid);
     }
     return out;
   };
-  const keepUids = () => new Set([...(PARTY ? PARTY.finals.flatMap((f) => f.inc.map((h) => h.uid)) : []), ...usesKeep(), ...roleGuards()]);
+  // heroes who played in the party lately are never used up (fusion fodder or XP donor): they're leveled, geared and
+  // were good enough to play, so they may well be needed again (a swap is undone easily, a sacrifice never)
+  const SEEN_KEY = 'sfo.partySeen';
+  let SEEN_AT = 0, SEEN_SIG = '';
+  function partySeenTick(s) {
+    const sig = s.heroes.map((h) => h.uid).sort().join(',');
+    if (sig === SEEN_SIG && Date.now() - SEEN_AT < 10 * 60000) return; // party unchanged: a write every 10 min at most
+    SEEN_SIG = sig; SEEN_AT = Date.now();
+    const m = lsGet(SEEN_KEY, {}), cut = Date.now() - 7 * 24 * 3600 * 1000;
+    for (const k of Object.keys(m)) if (m[k] < cut) delete m[k];
+    for (const h of s.heroes) m[h.uid] = Date.now();
+    lsSet(SEEN_KEY, m);
+  }
+  const recentParty = () => {
+    const m = lsGet(SEEN_KEY, {}), cut = Date.now() - CFG.recentPartyH * 3600 * 1000, s = liveSave(), out = new Set();
+    for (const [k, t] of Object.entries(m)) if (t >= cut) out.add(+k);
+    // before this was tracked: the lineup the last swap replaced (the Undo snapshot) counts too
+    const u = lsGet('sfOtim.undo', null);
+    if (u && u.t >= cut) for (const k of u.party || []) out.add(k);
+    for (const h of s ? s.heroes : []) out.add(h.uid);
+    return out;
+  };
+  const keepUids = () => new Set([...(PARTY ? PARTY.finals.flatMap((f) => f.inc.map((h) => h.uid)) : []), ...usesKeep(), ...roleGuards(), ...recentParty()]);
   // who the last "who has a use" answer protects. It may be older than the roster (it's kept across restarts and
   // fusions don't wait for a new one): any hero it didn't judge, or whose rarity changed since, counts as useful
   function usesKeep() {
@@ -5556,11 +5584,12 @@
   const hasTwin = (s, h, skip) => [...s.heroes, ...(s.roster || [])].some((o) => o.uid !== h.uid && !skip.has(o.uid) && o.subclassId === h.subclassId && o.rarity >= h.rarity);
   function consumeGuard(uids) {
     const s = liveSave(), roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])];
-    const guard = new Set(roleGuards()), carry = carrySet(), uses = usesKeep();
+    const guard = new Set(roleGuards()), carry = carrySet(), uses = usesKeep(), recent = recentParty();
     for (const uid of uids) {
       const h = all.find((x) => x.uid === uid); if (!h) continue;
       const role = roleOf(h, roles);
       if (guard.has(uid)) throw new Error(`kept ${h.name}: your best ${role === 'tank' ? 'tank' : 'healer'}`);
+      if (recent.has(uid)) throw new Error(`kept ${h.name}: played in the party in the last ${CFG.recentPartyH} h`);
       if ((role === 'tank' || role === 'heal') && all.filter((x) => roleOf(x, roles) === role && !uids.includes(x.uid)).length === 0) throw new Error(`kept ${h.name}: your last ${role === 'tank' ? 'tank' : 'healer'}`);
       if (!all.some((o) => !uids.includes(o.uid) && o.subclassId === h.subclassId && o.rarity >= h.rarity)) throw new Error(`kept ${h.name}: the last ${RARITY(h.rarity)}+ of their class`);
       if (carry.has(uid)) throw new Error(`kept ${h.name}: kept for a trait`);
@@ -6323,7 +6352,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, syncGameSettings, roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
