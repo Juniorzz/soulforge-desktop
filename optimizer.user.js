@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.92.0
+// @version      3.93.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.92.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.93.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -89,6 +89,8 @@
     // for what it actually deals. 10% more tank survival is worth the same as 10% more team damage.
     survWeight: { dps: 0.10, tank: 1, heal: 0.10 },
     healWeight: 1,
+    progScoreShare: 0.82,   // progress bar: share of a party plan spent scoring lineups (measured: 93 of 114 s; the rest: real combat checks)
+    progHuntShare: 0.7,     // …and of each real check spent on the hunt (measured ~1.5 of 2.1 s; the rest: the boss)
     dropWeight: 0.35,       // log weight of the party's drop bonus while hunting (XP counts in full; see teamScore)
     aoeTargets: { caca: 2, chefe: 0 }, // enemies hit by an area skill (report: ~2 while hunting)
     survHorizonS: 10,       // reference damage: the current gear survives 10 s without healing
@@ -2232,14 +2234,17 @@
   // current step; otherwise where the party is and why (in town: the errand, or "not by the optimizer" + when it
   // goes back). Hidden while the panel is open (the panel has its own status line). Refreshes every 15 s, and
   // touches the page only when the text changes.
-  let NOW = { text: '', at: 0 }, TOWN_WHY = '';
+  let NOW = { text: '', at: 0, f: null }, TOWN_WHY = '';
   const STAT_T0 = Date.now();
   {
     const st = document.createElement('style');
     st.textContent = '#sfo-stat{position:fixed;z-index:99998;max-width:380px;box-sizing:border-box;padding:4px 10px;font-size:12px;line-height:1.35;'
       + 'color:var(--sf-text,#e9e2f5);background:color-mix(in srgb,var(--sf-panel,#221d31) 92%,transparent);border:1px solid #6a5a8c88;border-radius:3px;'
       + 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;box-shadow:0 3px 10px #0008}'
-      + '#sfo-stat b{color:#4fd67a;font-weight:800}#sfo-stat .dn{color:#ff6b6b;font-weight:800}'; // green = running, red = stopped or paused
+      + '#sfo-stat b{color:#4fd67a;font-weight:800}#sfo-stat .dn{color:#ff6b6b;font-weight:800}'
+      // progress: a thin bar along the line's bottom edge (no animation: it moves only when the progress does)
+      + '#sfo-stat .pb{position:absolute;left:0;right:0;bottom:0;height:3px;background:#ffffff14;border-radius:0 0 3px 3px;overflow:hidden}'
+      + '#sfo-stat .pb>i{display:block;height:100%;background:#4fd67a;transition:width .4s ease-out}'; // green = running, red = stopped or paused
     document.head.appendChild(st);
   }
   const statEl = document.createElement('div');
@@ -2261,7 +2266,8 @@
       else if (autoPaused()) html = '<span class="dn">Paused</span> · nothing runs on its own (Auto to resume)';
       else if (working) {
         const where = st.atCamp ? ' · at the Camp' : inTown() ? ' · in town' : '';
-        html = `<b>Working:</b> ${esc(NOW.text)}${where}`;
+        html = `<b>Working:</b> ${esc(NOW.text)}${where}${esc(progTail())}`
+          + (NOW.f != null ? `<i class="pb"><i style="width:${(NOW.f * 100).toFixed(1)}%"></i></i>` : '');
       } else if (sv.dungeon) html = `<b>In a dungeon</b>${sv.dungeon.id ? ': ' + esc(String(sv.dungeon.id).replace(/_/g, ' ')) : ''} · back to hunting when it ends`;
       else if (st.atCamp || inTown()) {
         const ours = CAMP_BY_US && TOWN_WHY;
@@ -2300,8 +2306,50 @@
     if (r.top < window.innerHeight / 2) { statEl.style.top = (r.bottom + 4) + 'px'; statEl.style.bottom = 'auto'; }
     else { statEl.style.bottom = (window.innerHeight - r.top + 4) + 'px'; statEl.style.top = 'auto'; }
   }
-  const doing = (t) => { if (!t) return; NOW = { text: String(t).replace(/<[^>]+>/g, ''), at: Date.now() }; paintStat(); };
-  setInterval(paintStat, 15000);  const setStatus = (t) => { const el = box.querySelector('.st'); if (el) el.textContent = t; doing(t); };
+  // Progress of the current action: a fraction given by the step (doing(text, 0.4)), or read from the text's own count
+  // ("Dismantling 3/60…", "Scoring lineups… (120/430)"). A step made of parts passes its overall fraction itself.
+  // The time left is estimated from the pace so far; with no count, the time spent shows.
+  let TASK = { at: 0, f: 0 };
+  const doing = (t, frac) => {
+    if (!t) return;
+    const text = String(t).replace(/<[^>]+>/g, ''), now = Date.now();
+    let f = typeof frac === 'number' ? frac : null;
+    if (f == null) { const m = text.match(/(\d[\d,]*)\s*(?:\/|of)\s*(\d[\d,]*)/); if (m) { const a = +m[1].replace(/,/g, ''), b = +m[2].replace(/,/g, ''); if (b > 1 && a <= b) f = a / b; } }
+    if (f != null) f = Math.max(0, Math.min(1, f));
+    // a new action starts the clock: nothing was running, or the progress went backwards
+    const fresh = !NOW.text || now - NOW.at > 60000 || (f != null && f + 0.02 < TASK.f) || (f == null && TASK.f > 0);
+    if (fresh) TASK = { at: now, f: 0 };
+    if (f != null) TASK.f = f;
+    NOW = { text, at: now, f };
+    paintStat();
+  };
+  const progTail = () => {
+    const el = Math.max(0, (Date.now() - TASK.at) / 1000), f = NOW.f;
+    const dur = (s) => (s < 60 ? `${Math.max(1, Math.round(s / 5) * 5)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
+    if (f == null) return el >= 5 ? ` · ${dur(el)} so far` : '';
+    const pct = ` · ${Math.floor(f * 100)}%`;
+    return f >= 0.03 && el >= 4 && f < 1 ? `${pct} · about ${dur(el * (1 - f) / f)} left` : pct;
+  };
+  // A batch handed to the combat simulators reports nothing until it's done, and splitting it to count would slow it
+  // down. So its bar runs on time: how long the same kind of batch took per simulated unit (an option × a seed) last
+  // times, remembered across restarts. The first time, the line shows the time spent instead.
+  const SIM_RATE = lsGet('sfo.simRate', {});
+  async function eta(say, text, kind, units, run) {
+    const exp = (SIM_RATE[kind] || 0) * units, t0 = Date.now();
+    const tick = () => { if (say) say(text, exp ? Math.min(0.97, (Date.now() - t0) / exp) : undefined); };
+    tick();
+    const iv = say ? setInterval(tick, 1000) : null;
+    try { return await run(); } finally {
+      if (iv) clearInterval(iv);
+      const per = (Date.now() - t0) / Math.max(1, units);
+      SIM_RATE[kind] = SIM_RATE[kind] ? SIM_RATE[kind] * 0.7 + per * 0.3 : per;
+      lsSet('sfo.simRate', SIM_RATE);
+    }
+  }
+  setInterval(paintStat, 15000);
+  // while something runs, the line updates every second (the time left, the time spent); idle, every 15 s
+  setInterval(() => { if (NOW.text && Date.now() - NOW.at < 10 * 60 * 1000 && (BUSY || (typeof ADV_RUNNING !== 'undefined' && ADV_RUNNING))) paintStat(); }, 1000);  
+  const setStatus = (t, f) => { const el = box.querySelector('.st'); if (el) el.textContent = t; doing(t, f); };
   // Notices: one themed card (the panel's frame and colours), fades in, fades out on its own (longer for longer
   // text), stays while the mouse is over it, × or click to close. A newer notice replaces the older one.
   {
@@ -3293,7 +3341,7 @@
     const res = [];
     for (let i = 0; i < lineups.length; i++) {
       try { res.push(await score(lineups[i])); } catch (e) { log('party planner: lineup skipped', e); }
-      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length})`);
+      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length})`, CFG.progScoreShare * (i + 1) / lineups.length);
       await yieldNow(); // one lineup at a time, so the game never stalls
     }
     const cur = res.find((r) => !r.inc.length);
@@ -3308,7 +3356,7 @@
     // real check with the game's combat engine
     const map = save.lastHuntMap || save.mapId;
     if (!opts.fastOnly && GAME.MAPS[map] && !GAME.MAPS[map].town && !GAME.MAPS[map].dungeon) {
-      status(`Preparing ${CFG.simWorkers} combat simulators…`);
+      status(`Preparing ${CFG.simWorkers} combat simulators…`, CFG.progScoreShare);
       const sim = await loadSim();
       const stage = save.stage && save.lastHuntMap === map ? save.stage : 1;
       const HUNT = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
@@ -3317,9 +3365,10 @@
         const f = finals[k];
         const pts = Object.fromEntries(f.vs.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
         await sim.setSave(f.vs);
-        status(`Real check ${k + 1}/${finals.length}: hunting ${GAME.MAPS[map].name || map} stage ${stage}…`);
+        const cf = (x) => CFG.progScoreShare + (1 - CFG.progScoreShare) * (k + x) / finals.length;
+        status(`Real check ${k + 1}/${finals.length}: hunting ${GAME.MAPS[map].name || map} stage ${stage}…`, cf(0));
         f.hunt = (await sim.farmMany([{ map, stage, pts, tacs: null }], HUNT, CFG.farmSeconds))[0];
-        status(`Real check ${k + 1}/${finals.length}: stage 5 boss…`);
+        status(`Real check ${k + 1}/${finals.length}: stage 5 boss…`, cf(CFG.progHuntShare));
         f.boss = await sim.run(map, pts, BOSS);
       }
       await sim.setSave(liveSave());
@@ -3471,11 +3520,9 @@
     const combos = [];
     const modes = tacPick() === 'meu' ? ['chefe', 'adds'] : [tacPick()]; // your Boss/Adds choice stands
     for (let st = 1; st <= maxStage; st++) for (const m of modes) combos.push({ stage: st, pts: ptsCur, mode: m });
-    status(`Testing ${combos.length} stage and tactic combinations…`);
-    const r1 = await sim.farmMany(combos.map(opt), FAST, secs);
+    const r1 = await eta(status, `Testing ${combos.length} stage and tactic combinations…`, 'farm', combos.length * FAST.length, () => sim.farmMany(combos.map(opt), FAST, secs));
     const top = combos.map((c, i) => ({ c, r: r1[i] })).sort((a, b) => b.r.xph - a.r.xph).slice(0, 3);
-    status('Checking the best stages…');
-    const r1b = await sim.farmMany(top.map((t) => opt(t.c)), FULL, secs);
+    const r1b = await eta(status, 'Checking the best stages…', 'farm', top.length * FULL.length, () => sim.farmMany(top.map((t) => opt(t.c)), FULL, secs));
     let best = top.map((t, i) => ({ c: t.c, r: r1b[i] })).sort((a, b) => b.r.xph - a.r.xph)[0];
     if (best.r.xph < base.xph) best = { c: cur, r: base };
     // 2) skill points, hero by hero, already on the best stage/tactic
@@ -3488,12 +3535,11 @@
       if (!ids.length || !T) continue;
       const cap = (x) => SK[x].maxLevel - 1;
       const cands = skillGrid(ids, T, cap, ptsCur[h.uid]);
-      status(`${h.name}: testing ${cands.length} distributions while hunting…`);
+
       const mk = (p) => opt({ ...best.c, pts: { ...pts, [h.uid]: p } });
-      const rs = await sim.farmMany(cands.map(mk), FAST, secs);
+      const rs = await eta(status, `${h.name}: testing ${cands.length} distributions while hunting…`, 'farm', cands.length * FAST.length, () => sim.farmMany(cands.map(mk), FAST, secs));
       const ranked = cands.map((p, i) => ({ p, r: rs[i] })).sort((a, b) => b.r.xph - a.r.xph).slice(0, 3);
-      status(`${h.name}: checking the best ones…`);
-      const rf = await sim.farmMany(ranked.map((x) => mk(x.p)), FULL, secs);
+      const rf = await eta(status, `${h.name}: checking the best ones…`, 'farm', ranked.length * FULL.length, () => sim.farmMany(ranked.map((x) => mk(x.p)), FULL, secs));
       const win = ranked.map((x, i) => ({ p: x.p, r: rf[i] })).sort((a, b) => b.r.xph - a.r.xph)[0];
       const better = win.r.xph > best.r.xph * (1 + CFG.farmMinGain) && JSON.stringify(win.p) !== JSON.stringify(ptsCur[h.uid]);
       if (better) { pts = { ...pts, [h.uid]: win.p }; best = { c: { ...best.c, pts }, r: win.r }; }
@@ -4367,14 +4413,13 @@
     const FAST = Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), FULL = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
     const per = (r) => (r.sec ? ((r.xpBy || {})[h.uid] || 0) / r.sec * 3600 : 0);
     const totH = (r) => (r.sec ? Object.values(r.xpBy || {}).reduce((a, b) => a + b, 0) / r.sec * 3600 : 0);
-    say(`Where does ${h.name} level fastest? (${opts.length} spots)`);
-    const r1 = await sim.farmMany(opts, FAST, CFG.farmSeconds);
+    const r1 = await eta(say, `Where does ${h.name} level fastest? (${opts.length} spots)`, 'farm', opts.length * FAST.length, () => sim.farmMany(opts, FAST, CFG.farmSeconds));
     const ok1 = opts.map((o, i) => ({ o, r: r1[i] })).filter((x) => !x.r.wipes);
     const top = ok1.slice().sort((a, b) => per(b.r) - per(a.r)).slice(0, 3);
     // plus the 2 best spots for hero chests, so the chest rule below has them measured properly
     for (const x of ok1.slice().sort((a, b) => chestRate(b.o.map, b.r, b.o.stage) - chestRate(a.o.map, a.r, a.o.stage)).slice(0, 2)) if (!top.includes(x)) top.push(x);
     const cur = { map: save.lastHuntMap || save.mapId, stage: save.stage || 1, pts, tacs: null };
-    const r2 = await sim.farmMany([cur, ...top.map((x) => x.o)], FULL, CFG.farmSeconds);
+    const r2 = await eta(say, `Where does ${h.name} level fastest? Checking the best ${top.length + 1}`, 'farm', (top.length + 1) * FULL.length, () => sim.farmMany([cur, ...top.map((x) => x.o)], FULL, CFG.farmSeconds));
     const here = per(r2[0]);
     const ch0 = chestRate(cur.map, r2[0], cur.stage);
     let best = { map: cur.map, stage: cur.stage, xph: here, chestH: ch0 };
@@ -4412,16 +4457,14 @@
     const sim = await loadSim();
     await sim.setSave(save);
     const pts = Object.fromEntries(save.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
-    status(`Can the party beat the next boss (${mapName(frontier)} ${fStage})?`);
-    const boss = await sim.run(frontier, pts, Array.from({ length: 10 }, (_, i) => 3000 + i * 7919), fStage);
+    const boss = await eta(status, `Can the party beat the next boss (${mapName(frontier)} ${fStage})?`, 'boss', 10, () => sim.run(frontier, pts, Array.from({ length: 10 }, (_, i) => 3000 + i * 7919), fStage));
     // farming: the highest stage already beaten (no boss wall); the frontier's next stage is checked as the boss above
     // every beaten stage of every map: a lower stage often kills faster and never wipes, which can beat the newest one
     const stageOf = (m) => Math.max(1, Math.min(5, (save.stageProgress || {})[m] || 1));
     const all = [];
     for (const m of maps) for (let st = 1; st <= stageOf(m); st++) all.push({ map: m, stage: st, pts, tacs: null });
     const cur = { map: save.lastHuntMap || save.mapId, stage: save.stage || 1 };
-    status(`Simulating the hunt on ${all.length} stages…`);
-    const fast = await sim.farmMany(all, Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), CFG.farmSeconds);
+    const fast = await eta(status, `Simulating the hunt on ${all.length} stages…`, 'farm', all.length * CFG.farmFastSeeds, () => sim.farmMany(all, Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), CFG.farmSeconds));
     const opts = all.map((o, i) => ({ o, r: fast[i] })).sort((a, b) => (a.r.wipes - b.r.wipes) || (b.r.xph - a.r.xph)).slice(0, 4).map((x) => x.o);
     if (!opts.some((o) => o.map === cur.map && o.stage === cur.stage) && maps.includes(cur.map)) opts.push({ ...cur, pts, tacs: null });
     if (!opts.some((o) => o.map === frontier && o.stage === fStage)) opts.push({ map: frontier, stage: fStage, pts, tacs: null }); // the hunt up to the next boss
@@ -4429,9 +4472,8 @@
     for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => x.o.stage === 5 && !x.r.wipes).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === 5)) opts.push(x.o);
     const needFrag = fragWanted(save);
     if (needFrag.length) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => !x.r.wipes && fragOk(save, x.o.map, x.o.stage)).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === x.o.stage)) opts.push(x.o);
-    status(`Checking the best ${opts.length} stages…`);
     const seeds = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
-    const rs = await sim.farmMany(opts, seeds, CFG.farmSeconds);
+    const rs = await eta(status, `Checking the best ${opts.length} stages…`, 'farm', opts.length * seeds.length, () => sim.farmMany(opts, seeds, CFG.farmSeconds));
     const n = Math.max(1, save.heroes.length);
     const rows = opts.map((o, i) => ({ map: o.map, stage: o.stage, xph: rs[i].xph / n, wipes: rs[i].wipes, runs: rs[i].runs, killsH: rs[i].killsH, goldH: rs[i].goldH, dropsH: rs[i].dropsH, chestH: chestRate(o.map, rs[i], o.stage), deathsH: rs[i].sec ? rs[i].deaths / rs[i].sec * 3600 : 0 }));
     // codex pages each spot would bring in the next CFG.codexWindowH hours (mobs split by their spawn counts)
@@ -4534,8 +4576,7 @@
       const next = open.filter((x) => !cleared.has(`${d.id}:${x.i}`) && (!sweep || x.i > sweep.i))[0] || null;
       let trial = null;
       if (next && entries > 0) {
-        status(`${tr(d.name)} ${diffName(next)}: simulating ${seeds.length} runs…`);
-        trial = await sim.daily(d.id, next.i, seeds);
+        trial = await eta(status, `${tr(d.name)} ${diffName(next)}: simulating ${seeds.length} runs…`, 'daily', seeds.length, () => sim.daily(d.id, next.i, seeds));
       }
       rows.push({ id: d.id, name: tr(d.name), blurb: tr(d.blurb), entries, sweep, next, trial });
     }
@@ -4894,10 +4935,9 @@
     const score = (r) => (r.wipes ? -1e12 * r.wipes : 0) + r.xph;
     const pickBest = async (label, cands, best, bestR) => {
       if (!cands.length) return [best, bestR];
-      say(`Combat setup: ${label} (${cands.length} options)…`);
-      const r1 = await sim.farmMany(cands.map(opt), FAST, secs);
+      const r1 = await eta(say, `Combat setup: ${label} (${cands.length} options)…`, 'farm', cands.length * FAST.length, () => sim.farmMany(cands.map(opt), FAST, secs));
       const top = cands.map((c, i) => ({ c, r: r1[i] })).sort((a, b) => score(b.r) - score(a.r)).slice(0, 2);
-      const r2 = await sim.farmMany(top.map((x) => opt(x.c)), FULL, secs);
+      const r2 = await eta(say, `Combat setup: ${label}, checking the best ${top.length}`, 'farm', top.length * FULL.length, () => sim.farmMany(top.map((x) => opt(x.c)), FULL, secs));
       for (let i = 0; i < top.length; i++) if (r2[i].wipes <= bestR.wipes && r2[i].xph > bestR.xph * (1 + CFG.tuneMinGain / 2)) { best = top[i].c; bestR = r2[i]; }
       return [best, bestR];
     };
@@ -5065,11 +5105,13 @@
     const set = new Set(live.heroes.map((h) => h.uid)), why = {};
     const judged = Object.fromEntries([...live.heroes, ...(live.roster || [])].map((h) => [h.uid, h.rarity]));
     const done = [];
-    for (const m of maps) {
-      say(`Who's useful on ${mapName(m)}?`);
+    for (let mi = 0; mi < maps.length; mi++) {
+      const m = maps[mi], head = `Who's useful on ${mapName(m)}? · map ${mi + 1} of ${maps.length}`;
+      say(head, mi / maps.length);
       const s = clone(live); s.mapId = m; s.lastHuntMap = m;
       s.heroes.forEach((h) => { if (h.baseLevel < L2) { h.baseLevel = L2; h.baseXp = 0; } });
-      const P = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet(LS.autoForge, false) }, () => {});
+      const P = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet(LS.autoForge, false) },
+        (t, f) => say(`${head} · ${String(t).replace(/…/g, '').replace(/^\w/, (c) => c.toLowerCase())}`, (mi + (f || 0)) / maps.length));
       // useful by either measure: the fast team score, or the real combat check (hunts on that map)
       const top = Math.max(...P.ranked.map((r) => r.t));
       const hunted = P.finals.filter((f) => f.hunt), bestX = Math.max(0, ...hunted.map((f) => f.hunt.xph));
