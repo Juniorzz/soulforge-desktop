@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.99.6
+// @version      3.100.0
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.99.6'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.100.0'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -173,6 +173,7 @@
                             // the party to catch up (one hero at a time), ready for dungeons, trials and the Depths
     wipeMemoryH: 12,        // a spot where this party really wiped is avoided for 12 h, or until its weakest hero is 3+ levels higher
     wipeMemoryLv: 3,
+    questMaxMin: 45,        // daily quests: a detour (map, element or stage-5 Boss quest) only when it finishes within 45 min
     recentPartyH: 48,       // a hero who played in the party in the last 48 h is never used up (fusion fodder, XP donor)
     // codex: each monster page (1k/20k/100k kills of a mob, 5/50/500 of a field boss) is +0.4% ATK for good, about +0.3%
     // kill speed; over two days that's worth ~15% of an hour's XP. Pages due in the next few hours count at that value.
@@ -2630,6 +2631,10 @@
     html += `<div ${P('gr')}>
       <div class="card"><div class="ch"><b>Advisor</b><span>${lastRun ? 'checked ' + ago(lastRun) : 'not checked yet'}</span></div>
         ${sw('advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true))}
+        ${sw('advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true))}
+        ${(() => { const ql = questList(save); if (!ql.length) return ''; const on = advCfg('quest', null);
+          return `<div class="log opt" style="margin-top:6px"><div><b>Daily quests ${ql.filter((q) => q.done).length}/${ql.length}</b></div>${ql.map((q) =>
+            `<div title="${esc(q.how)}">${q.done ? '✓' : '○'} ${esc(q.title)} · ${q.have.toLocaleString('en-US')}/${q.target.toLocaleString('en-US')}${q.done ? '' : on && on.id === q.id ? ` · <span class="up">on it: ${esc(mapName(on.map))} ${on.stage}, ~${on.min} min</span>` : ` · ${esc(q.how)}`}</div>`).join('')}</div>`; })()}
         <div class="acts" style="margin-top:8px"><button class="b pri" data-act="adv">${ic('play')}Check now</button><span class="hint">About 2–8 min</span></div>
         ${rep ? `<p class="lead opt" style="margin-top:8px">Last ${Math.round(rep.hrs)} h: ${rep.gold >= 0 ? '+' : ''}${rep.gold.toLocaleString('en-US')} gold · ${rep.lv >= 0 ? '+' : ''}${rep.lv} levels${rep.team != null ? ` · team ${rep.team >= 0 ? '+' : ''}${rep.team.toFixed(1)}%` : ''}</p>` : ''}</div>
       <div class="seg">${G('map', 'Map')}${G('dg', 'Dungeons')}${G('fuse', 'Fusion')}${G('level', 'Level')}${G('trait', 'Traits')}</div>
@@ -2709,6 +2714,7 @@
     onSw('advswap', (v) => advSet('swap', v));
     onSw('bmauto', (v) => { lsSet('sfOtim.bmAuto', v); render(); });
     onSw('advon', (v) => { advSet('on', v); render(); });
+    onSw('advquests', (v) => { advSet('quests', v); if (!v) advSet('quest', null); });
     box.querySelectorAll('[data-gv]').forEach((b) => { b.onclick = () => { lsSet('sfOtim.growView', b.dataset.gv); box.querySelectorAll('[data-gv]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); }); renderAdv(); }; });
     box.querySelector('[data-act="adv"]').onclick = () => advisorCycle(true);
     { const u = box.querySelector('[data-act="undo"]'); if (u) u.onclick = doUndo; }
@@ -4513,7 +4519,7 @@
   // Always on the lookout for a stronger party. Every minute it compares a cheap signature of the save (party,
   // storage, pets, levels, maps, runes, scrolls, day); a full check only runs when that changed (new hero from a
   // chest, egg hatched, level up, new map…) or every few hours, never closer than 20 min. A full check:
-  //   1. daily dungeons: sweeps what was already beaten (instant rewards, no fight) and enters a new difficulty
+  //   1. daily dungeons: every run fought at the richest difficulty the party reliably wins
   //      only when the game's own engine wins it in ≥ 85% of simulated runs;
   //   2. traits: spends Trait Scrolls (never Souls) on the weakest trait and keeps whichever is better;
   //   3. fusion (heroes and pets): fuses when the expected team gain is worth it (Bond Runes when you have them);
@@ -4596,6 +4602,93 @@
     const k = partyKey(s), lv = minLv(s);
     return lsGet(WIPE_KEY, []).some((x) => x.party === k && x.map === map && x.stage === stage
       && Date.now() - x.t < CFG.wipeMemoryH * 3600 * 1000 && lv < x.lv + CFG.wipeMemoryLv);
+  }
+  // ------------------------------------------------------------ daily quests
+  // The game starts them at midnight and pays as soon as a bar fills (save.board.posters; progress = a save counter
+  // minus the poster's base). Kills and stage bosses fill by hunting; dungeons, the Depths, refines, ★ and fusions by
+  // the optimizer's own steps; eggs are yours. Map, element and stage-5 Boss quests need the party somewhere: the
+  // Advisor detours to the safe spot that finishes them fastest (simulated, no wipes, no recent real wipe), only when
+  // that takes at most CFG.questMaxMin minutes, then normal travel takes over again.
+  const Q_METRIC = {
+    kills: (s) => s.totalKills || 0, chiefs: (s) => sumOf(s.bossKills), boss: (s) => s.fieldBossKills || 0,
+    dailies: (s) => s.dailiesWon || 0, depths: (s) => (s.dungeonsWon || 0) - (s.dailiesWon || 0), dungeons: (s) => s.dungeonsWon || 0,
+    refines: (s) => s.refinesDone || 0, elementKills: (s, p) => (s.killsByElement || {})[p] || 0, mapKills: (s, p) => (s.killsByMap || {})[p] || 0,
+    fusion: (s) => (s.fusionsDone || 0) + (s.petFusionsDone || 0), ascend: (s) => s.ascendsDone || 0, hatch: (s) => s.eggsHatched || 0,
+  };
+  const Q_TITLE = {
+    kills: (n) => `Defeat ${n} monsters`, chiefs: (n) => `Defeat ${n} stage bosses`, boss: (n) => `Defeat ${n} Boss${n > 1 ? 'es' : ''} (stage 5)`,
+    dailies: (n) => `Win ${n} daily dungeons`, depths: (n) => `Win ${n} floors of the Depths`, dungeons: (n) => `Win ${n} dungeons`,
+    refines: (n) => `Refine ${n} times`, elementKills: (n, p) => `Defeat ${n} ${EL_NAME[p] || p} monsters`, mapKills: (n, p) => `Defeat ${n} monsters in ${mapName(p)}`,
+    fusion: (n) => `Do ${n} hero or pet fusion${n > 1 ? 's' : ''}`, ascend: (n) => `Ascend ${n} item${n > 1 ? 's' : ''} (★)`, hatch: (n) => `Hatch ${n} Pet Egg${n > 1 ? 's' : ''}`,
+  };
+  const Q_HOW = { kills: 'by hunting', chiefs: 'by hunting', boss: 'the Advisor goes to a stage 5', elementKills: 'the Advisor goes where they live',
+    mapKills: 'the Advisor goes there', dailies: 'daily dungeons (Advisor)', depths: 'the Depths (Advisor, once a day)', dungeons: 'dungeons (Advisor)',
+    refines: 'the forge', fusion: 'fusions (Advisor)', ascend: 'the forge (★)', hatch: 'yours: the optimizer never opens eggs' };
+  /** Today's quests with their progress, as the game shows them. */
+  function questList(s = liveSave()) {
+    const ps = (s && s.board && s.board.posters) || [];
+    return ps.map((p) => {
+      const f = Q_METRIC[p.kind], have = p.state === 'done' ? p.target : p.state === 'active' && f ? Math.min(p.target, Math.max(0, f(s, p.param) - (p.base || 0))) : 0;
+      return { id: p.id, kind: p.kind, param: p.param, target: p.target, have, done: p.state === 'done' || have >= p.target,
+        title: (Q_TITLE[p.kind] || (() => 'Quest'))(p.target, p.param), how: Q_HOW[p.kind] || '' };
+    });
+  }
+  // monsters of an element per kill on a map (spawn counts; the stage's boss aside)
+  const elShare = (m, el) => { const sp = (GAME.MAPS[m] || {}).spawns || [], tot = sp.reduce((a, x) => a + (x.count || 1), 0) || 1;
+    return sp.reduce((a, x) => a + ((GAME.MON[x.monster] || {}).element === el ? (x.count || 1) : 0), 0) / tot; };
+  let QUEST_PLAN = null;
+  /** The quest detour for now: { move, map, stage, title, min } to go or stay there, or null (nothing to do, or not safely). */
+  function questDetour(...a) { return simTurn(() => questDetourNow(...a)); }
+  async function questDetourNow(say) {
+    const s = liveSave();
+    if (!s || s.dungeon || !s.heroes.length) return null;
+    const cur = { map: s.lastHuntMap || s.mapId, stage: s.stage || 1 };
+    const skip = advCfg('questSkip', {}), day = dayKey();
+    const todo = questList(s).filter((q) => !q.done && ['mapKills', 'elementKills', 'boss'].includes(q.kind) && skip[q.id] !== day);
+    if (!todo.length) { advSet('quest', null); return null; }
+    // already on a detour: stay until it's done, unless it runs past twice its estimate (then give up for today)
+    const on = advCfg('quest', null);
+    if (on && todo.some((q) => q.id === on.id)) {
+      if (Date.now() - on.t > Math.max(20, on.min * 2) * 60000) { skip[on.id] = day; advSet('questSkip', skip); advSet('quest', null); return null; }
+      return { move: cur.map !== on.map || cur.stage !== on.stage, map: on.map, stage: on.stage, title: on.title, min: on.min, id: on.id };
+    }
+    // the spots that count, per quest: beaten stages only (no boss wall), never where this party really wiped lately
+    const beaten = (m) => Math.min(5, (s.stageProgress || {})[m] || 0);
+    const spots = new Map();
+    const add = (m, st) => { if (st >= 1 && !realWiped(s, m, st)) spots.set(m + '|' + st, { map: m, stage: st }); };
+    for (const q of todo) {
+      if (q.kind === 'mapKills') for (let st = 1; st <= beaten(q.param); st++) add(q.param, st);
+      if (q.kind === 'boss') for (const m of huntMaps(s)) if (beaten(m) >= 5) add(m, 5);
+      if (q.kind === 'elementKills') for (const m of huntMaps(s)) if (elShare(m, q.param) > 0) add(m, beaten(m));
+    }
+    add(cur.map, cur.stage);
+    const opts = [...spots.values()].slice(-14); // the newest maps last: they hold the stronger, faster spots
+    if (!opts.some((o) => o.map === cur.map && o.stage === cur.stage)) opts.push(cur);
+    say(`Daily quests: checking ${opts.length} spots…`);
+    const sim = await loadSim();
+    await sim.setSave(s);
+    const pts = Object.fromEntries(s.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
+    const rs = await sim.farmMany(opts.map((o) => ({ ...o, pts, tacs: null })), Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), CFG.farmSeconds);
+    const rows = opts.map((o, i) => ({ ...o, r: rs[i], deathsH: rs[i].sec ? rs[i].deaths / rs[i].sec * 3600 : 0 }))
+      .filter((x) => !x.r.wipes && x.deathsH <= CFG.pushMaxHuntDeathsH);
+    const rate = (q, x) => q.kind === 'mapKills' ? (x.map === q.param ? x.r.killsH : 0)
+      : q.kind === 'boss' ? (x.stage === 5 ? x.r.bossH : 0)
+      : Math.max(0, x.r.killsH - x.r.bossH) * elShare(x.map, q.param);
+    let best = null;
+    for (const q of todo) for (const x of rows) {
+      const per = rate(q, x); if (!(per > 0)) continue;
+      const min = (q.target - q.have) / per * 60;
+      if (min > CFG.questMaxMin) continue;
+      // fastest to finish; the current spot wins a near-tie (no trip), then XP/h
+      const here = x.map === cur.map && x.stage === cur.stage;
+      const key = min * (here ? 0.9 : 1);
+      if (!best || key < best.key || (key === best.key && x.r.xph > best.x.r.xph)) best = { q, x, min, key };
+    }
+    QUEST_PLAN = { at: Date.now(), todo: todo.map((q) => q.title), pick: best && { title: best.q.title, map: best.x.map, stage: best.x.stage, min: best.min } };
+    if (!best) return null;
+    const rec = { id: best.q.id, title: best.q.title, map: best.x.map, stage: best.x.stage, min: Math.round(best.min), t: Date.now() };
+    advSet('quest', rec);
+    return { move: cur.map !== rec.map || cur.stage !== rec.stage, ...rec };
   }
   let LEVEL_SPOT = null;
   async function levelSpot(say) {
@@ -4778,55 +4871,50 @@
     const save = liveSave();
     await sim.setSave(save);
     const defs = await sim.dgDefs();
-    const cleared = new Set((save.daily && save.daily.cleared) || []);
+    // since the Dec 2026 update every run is fought (no sweeping) and monsters follow the newest map: Normal, Hard and
+    // Inferno pay 1×, 2.5× and 6×. Each run goes to the richest difficulty the party wins CFG.dungeonWinMin+ of the
+    // time in sims: tried from the top down, so a strong party costs one simulation per dungeon
     const seeds = Array.from({ length: CFG.dungeonSeeds }, (_, i) => 5000 + i * 7919);
     const rows = [];
     for (const d of defs.list) {
       const entries = defs.entries[d.id] || 0;
-      const open = defs.diffs.filter((x) => x.open);
-      const won = open.filter((x) => cleared.has(`${d.id}:${x.i}`));
-      const sweep = won.length ? won[won.length - 1] : null;
-      const next = open.filter((x) => !cleared.has(`${d.id}:${x.i}`) && (!sweep || x.i > sweep.i))[0] || null;
-      let trial = null;
-      if (next && entries > 0) {
-        trial = await eta(status, `${tr(d.name)} ${diffName(next)}: simulating ${seeds.length} runs…`, 'daily', seeds.length, () => sim.daily(d.id, next.i, seeds));
+      const open = defs.diffs.filter((x) => x.open).sort((a, b) => b.i - a.i);
+      const trials = [];
+      let pick = null;
+      if (entries > 0) for (const x of open) {
+        const t = await eta(status, `${tr(d.name)} ${diffName(x)}: simulating ${seeds.length} runs…`, 'daily', seeds.length, () => sim.daily(d.id, x.i, seeds));
+        trials.push({ d: x, t });
+        if (t && t.runs && t.wins / t.runs >= CFG.dungeonWinMin) { pick = x; break; }
       }
-      rows.push({ id: d.id, name: tr(d.name), blurb: tr(d.blurb), entries, sweep, next, trial });
+      rows.push({ id: d.id, name: tr(d.name), blurb: tr(d.blurb), entries, pick, trials, open });
     }
     return { at: Date.now(), rows };
   }
-  async function runDungeons(plan, status, { enter = true, sweep = true } = {}) {
+  async function runDungeons(plan, status) {
     const done = [], errs = [];
     let wentToTown = false, wonAny = false;
     const back = { map: liveSave().lastHuntMap, stage: liveSave().stage };
     for (const r of plan.rows) {
-      let left = r.entries;
-      if (!left) continue;
-      const winOk = enter && r.trial && r.trial.runs && r.trial.wins / r.trial.runs >= CFG.dungeonWinMin;
-      if (winOk) {
+      let left = r.entries, d = r.pick, lost = 0;
+      const tally = new Map(); // "Hard" → [won, lost]
+      while (left > 0 && d && lost < 2) {
         if (liveSave().dungeon) { errs.push('already in a dungeon'); break; }
         if (!isTownNow()) { await waitBossClear(status); status('Going to town for the dungeon…'); await sendCmd({ type: 'goTown' }); wentToTown = true; await waitUntil(isTownNow, 20); }
-        status(`Entering ${r.name} (${diffName(r.next)})…`);
-        const res = await sendCmd({ type: 'startDaily', id: r.id, diff: r.next.i });
-        if (res.error) errs.push(`${r.name}: ${gameMsg(res.error)}`);
-        else {
-          left--;
-          await waitUntil(() => !liveSave().dungeon, 400);
-          const won = ((liveSave().daily || {}).cleared || []).includes(`${r.id}:${r.next.i}`);
-          done.push(`${r.name} ${diffName(r.next)} ${won ? 'won' : 'lost'}`);
-          if (won) { r.sweep = r.next; wonAny = true; }
-        }
+        status(`Fighting ${r.name} (${diffName(d)}), ${left} run${left > 1 ? 's' : ''} left…`);
+        const w0 = liveSave().dungeonsWon || 0;
+        const res = await sendCmd({ type: 'startDaily', id: r.id, diff: d.i });
+        if (res.error) { errs.push(`${r.name}: ${gameMsg(res.error)}`); break; }
+        left--;
+        await waitUntil(() => !liveSave().dungeon, 400);
+        const won = (liveSave().dungeonsWon || 0) > w0;
+        const k = diffName(d), c = tally.get(k) || [0, 0]; c[won ? 0 : 1]++; tally.set(k, c);
+        if (won) { wonAny = true; lost = 0; continue; }
+        // a loss: one difficulty down for the runs left (never forfeits; two losses in a row end this dungeon today)
+        lost++;
+        const lower = (r.open || []).filter((x) => x.i < d.i).sort((a, b) => b.i - a.i)[0];
+        if (lower) d = lower;
       }
-      if (sweep && r.sweep) {
-        let n = 0;
-        for (; left > 0; left--) {
-          status(`Sweeping ${r.name} (${diffName(r.sweep)})…`);
-          const res = await sendCmd({ type: 'sweepDaily', id: r.id, diff: r.sweep.i });
-          if (res.error) { errs.push(`${r.name}: ${gameMsg(res.error)}`); break; }
-          n++;
-        }
-        if (n) done.push(`${r.name} swept ×${n}`);
-      }
+      for (const [k, [w, l]] of tally) done.push(`${r.name} ${k} ${w ? `won ×${w}` : ''}${w && l ? ', ' : ''}${l ? `lost ×${l}` : ''}`);
     }
     if (wentToTown || isTownNow()) { status('Back to the hunt…'); await sendCmd({ type: 'setStage', mapId: back.map, stage: back.stage }); }
     return { done, errs, won: wonAny };
@@ -4836,24 +4924,11 @@
   // Never: opening chests/eggs/mail (the player's part), anything paid in Souls, forfeiting a dungeon.
   const dayKey = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10); // the game's day (UTC-3)
   const sumOf = (x) => (typeof x === 'number' ? x : Object.values(x || {}).reduce((a, b) => a + (+b || 0), 0));
-  const BOARD_METRIC = { kills: (s) => s.totalKills || 0, chiefs: (s) => sumOf(s.bossKills), boss: (s) => s.fieldBossKills || 0,
-    dungeons: (s) => s.dungeonsWon || 0, refines: (s) => s.refinesDone || 0, hatch: (s) => s.eggsHatched || 0 };
   async function chores(parts, say) {
-    // quest board: new posters each day; progress only counts after accepting, so accept early; claim when done
+    // daily quests: since the Dec 2026 update they start by themselves at midnight and pay as soon as the bar fills
+    // (no board, no trip to town). Only a stale day is refreshed; doing them is the Advisor's quest step.
     let s = liveSave();
     if (!s.board || s.board.day !== dayKey()) { await sendCmd({ type: 'boardRefresh' }); await sleep(400); s = liveSave(); }
-    const posters = (s.board && s.board.posters) || [];
-    const ready = posters.filter((p) => p.state === 'active' && BOARD_METRIC[p.kind] && BOARD_METRIC[p.kind](s) - (p.base || 0) >= p.target);
-    const room = 3 + (s.vip ? 1 : 0) - posters.filter((p) => p.state === 'active').length + ready.length;
-    const open = posters.filter((p) => p.state === 'open').slice(0, Math.max(0, room));
-    if (ready.length || open.length) {
-      say('Quest board…');
-      if (!(await toTownOrCamp())) throw new Error("couldn't reach the town or the Camp");
-      const g0 = liveSave().gold; let got = 0, took = 0;
-      for (const p of ready) { const r = await sendCmd({ type: 'boardClaim', id: p.id }); if (!r.error) got++; await sleep(300); }
-      for (const p of open) { const r = await sendCmd({ type: 'boardAccept', id: p.id }); if (!r.error) took++; await sleep(300); }
-      if (got || took) parts.push(`Quest board: ${got ? `${got} claimed (+${(liveSave().gold - g0).toLocaleString('en-US')} gold)` : ''}${got && took ? ', ' : ''}${took ? `${took} accepted` : ''}`);
-    }
     // season pass: free rewards (and premium ones only if the player bought it); chests and eggs wait for the player
     if (s.pass && Date.now() - advCfg('passAt', 0) > 3600 * 1000) {
       advSet('passAt', Date.now());
@@ -6047,7 +6122,9 @@
   // ------------------------------------------------------------ the loop
   const advSig = (s) => [s.heroes.map((h) => `${h.uid}.${h.rarity}.${Math.floor(h.baseLevel / 2)}.${(h.traits || []).map((t) => t.id).join('+')}`).join(','),
     (s.roster || []).map((h) => `${h.uid}.${h.rarity}`).join(','), (s.pets || []).map((p) => `${p.uid}.${p.rarity}`).join(','),
-    (s.unlockedMaps || []).length, JSON.stringify(s.stageProgress || {}), runes(s), scrolls(s), (s.daily || {}).day, Math.floor(Math.log2(1 + (s.gold || 0)))].join('|');
+    (s.unlockedMaps || []).length, JSON.stringify(s.stageProgress || {}), runes(s), scrolls(s), (s.daily || {}).day, Math.floor(Math.log2(1 + (s.gold || 0))),
+    // daily quests: a new day's posters, or one just finished (a quest detour ends there)
+    (s.board || {}).day, ((s.board || {}).posters || []).filter((p) => p.state === 'done').length].join('|');
   let ADV_LAST_SIG = '', ADV_LAST_RUN = 0, ADV_PARTY_SIG = '';
   async function advisorCycle(manual) {
     if (ADV_RUNNING || BUSY || pausedWhy()) { if (manual) setStatus('Busy with something else: try again in a moment.'); return; }
@@ -6061,37 +6138,18 @@
       reportSnap();
       priceRecord();
       try { await syncGameSettings(parts); } catch (e) { log('game settings', e); }
-      // 0) chores: quest board, pass rewards, Mara's earnings and listings, the Depths
+      // 0) chores: pass rewards, Mara's earnings and listings, the Depths
       if (advCfg('chores', true)) {
         try { await chores(parts, say); } catch (e) { parts.push('Chores skipped: ' + gameMsg(e.message)); }
         if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       }
-      // 1) daily dungeons (once per day, or when asked)
-      // climbs as high as it can: after each win it simulates the next difficulty and enters it at CFG.dungeonWinMin+;
-      // the entries left then sweep the highest one beaten. While entries are left (a stronger party may win later)
-      // it looks again every 2 h; the day is done only when every entry is used.
+      // 1) daily dungeons (once per day, or when asked): every run is fought at the richest difficulty the party wins
+      // CFG.dungeonWinMin+ of the time in sims. While runs are left (none winnable yet) it looks again every 2 h.
       if (advCfg('dungeons', true) && (manual || (advCfg('dgDay', '') !== (save.daily || {}).day && Date.now() > advCfg('dgNext', 0)))) {
         try {
-          const done = [], errs = [];
           DGN = await planDungeons(say);
-          for (let round = 0; round < 6; round++) {
-            const r = await runDungeons(DGN, say, { sweep: false });
-            done.push(...r.done); errs.push(...r.errs);
-            if (!r.won) break;
-            DGN = await planDungeons(say); // a win opens the next difficulty: simulate it
-          }
-          const sw = await runDungeons(DGN, say, { enter: false });
-          done.push(...sw.done); errs.push(...sw.errs);
-          if (done.length) { // one item per dungeon: "Drowned Library: won Normal · swept ×3"
-            const by = new Map();
-            for (const x of done) {
-              const row = DGN.rows.find((r) => x.startsWith(r.name + ' ')), name = row ? row.name : '';
-              let what = name ? x.slice(name.length + 1) : x;
-              const m = /^(.+) (won|lost)$/.exec(what); if (m) what = `${m[2]} ${m[1]}`;
-              by.set(name, [...(by.get(name) || []), what]);
-            }
-            parts.push('Dungeons: ' + [...by].map(([n, w]) => (n ? n + ': ' : '') + w.join(' · ')).join(', '));
-          }
+          const { done, errs } = await runDungeons(DGN, say);
+          if (done.length) parts.push('Dungeons: ' + done.join(' · '));
           if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
           DGN = await planDungeons(say); // what's left
           const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
@@ -6144,6 +6202,20 @@
           }
         } catch (e) { log('level spot', e); }
       }
+      // 3d) daily quests that need the party somewhere (a map, an element, a stage-5 Boss): a short, safe detour first
+      let questHold = false;
+      if (advCfg('quests', true) && advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
+        try {
+          const Q = await questDetour(say);
+          if (Q) {
+            questHold = true;
+            if (Q.move) {
+              const err = await applyTravel({ map: Q.map, stage: Q.stage, why: 'daily quest' }, say);
+              parts.push(err ? `Daily quest skipped: ${err}` : `Daily quest: ${Q.title} · ${mapName(Q.map)} ${Q.stage} (~${Q.min} min)`);
+            }
+          }
+        } catch (e) { log('quests', e); }
+      }
       // 4) travel. While a hero is being leveled only progress overrides it: a beatable next boss (with a safe hunt to it)
       // always wins, so leveling never stalls the frontier
       if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
@@ -6152,6 +6224,7 @@
         const beat = TRAVEL.boss.wins / Math.max(1, TRAVEL.boss.runs) >= CFG.travelBossWin;
         if (beat && !prevBeat) notify(`The next boss looks beatable now (${TRAVEL.boss.wins}/${TRAVEL.boss.runs} simulated wins).`);
         if (TRAVEL.action && levelHold && !TRAVEL.action.push) TRAVEL.action = null; // the leveling spot stands
+        if (TRAVEL.action && questHold) TRAVEL.action = null; // the quest detour is short: travel resumes once it's done
         if (TRAVEL.action) {
           const err = await applyTravel(TRAVEL.action, say);
           parts.push(err ? `Travel skipped: ${err}` : `Travel: ${mapName(TRAVEL.action.map)} ${TRAVEL.action.stage} · ${TRAVEL.action.why}`);
@@ -6282,10 +6355,10 @@
   // ------------------------------------------------------------ panel views for the Advisor
   const ADV_SW = {
     travel: ['Auto-travel', "Goes to the next boss once it's beatable; until then, farms the map with the best XP/h"],
-    dungeons: ['Daily dungeons', `Climbs every difficulty it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims, then sweeps the highest beaten with the entries left`],
+    dungeons: ['Daily dungeons', `Fights every run at the richest difficulty (Normal 1×, Hard 2.5×, Inferno 6×) it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims`],
     fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
     traits: ['Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one'],
-    chores: ['Daily chores', 'Quest board, free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Souls only for cheap market upgrades'],
+    chores: ['Daily chores', 'Free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Souls only for cheap market upgrades'],
   };
   const advHead = (k) => (k && ADV_SW[k] ? `<div class="card">${sw('adv:' + k, ADV_SW[k][0], ADV_SW[k][1], advCfg(k, true), !advCfg('on', true))}</div>` : '');
   const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
@@ -6315,9 +6388,8 @@
     const out = box.querySelector('.advres'); if (!out) return;
     if (!DGN) { out.innerHTML = advHead('dungeons') + advHead('chores') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
     out.innerHTML = advHead('dungeons') + advHead('chores') + '<div class="card"><div class="rows">' + DGN.rows.map((r) => {
-      const t = r.trial, ok = t && t.runs && t.wins / t.runs >= CFG.dungeonWinMin;
-      const state = !r.entries ? 'no entries left today' : r.sweep ? `sweeps ${diffName(r.sweep)}` : '';
-      const next = r.next ? `${diffName(r.next)}: ${t ? (t.err ? esc(t.err) : `<span class="${ok ? 'up' : 'down'}">${t.wins}/${t.runs} wins</span>`) : 'not simulated'}` : 'all difficulties beaten';
+      const state = !r.entries ? 'no runs left today' : r.pick ? `<span class="up">runs ${diffName(r.pick)}</span>` : 'no difficulty safe yet';
+      const next = (r.trials || []).map(({ d, t }) => `${diffName(d)} ${t ? (t.err ? esc(t.err) : `${t.wins}/${t.runs}`) : '?'}`).join(' · ');
       return `<div class="r"><div class="m"><div title="${esc(r.blurb)}"><b>${esc(r.name)}</b> <span class="muted">· ${r.entries} left</span></div><div class="s">${[state, next].filter(Boolean).join(' · ')}</div></div></div>`;
     }).join('') + '</div></div>';
     bindAdvSw(out); fitPanel();
@@ -6368,7 +6440,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, syncGameSettings, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
