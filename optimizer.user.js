@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.1
+// @version      3.101.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5058,7 +5058,7 @@
     if (r.error) {
       if (swapped) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); } catch (_) { /* next cycle */ } } }
       if (back.map) await backToHunt(back);
-      parts.push(`Depths skipped: ${gameMsg(r.error)}`); advSet('depthsNext', Date.now() + 3 * 3600 * 1000); return;
+      parts.push(`Depths skipped: ${gameMsg(r.error)}`); advSet('depthsWait', Date.now() + 3 * 3600 * 1000); return;
     }
     // the game climbs floor after floor on its own until the party loses (it can take hours): nothing waits for it.
     // The Advisor doesn't run during a dungeon; the first cycle after it ends wraps up (depthsDone).
@@ -5086,7 +5086,7 @@
     // a poor run (fewer than the floors a trip needs): wait for a stronger party; two in a row: a longer wait
     const poor = gained < CFG.depthsMinFloors ? advCfg('depthsPoor', 0) + 1 : 0;
     advSet('depthsPoor', poor);
-    advSet('depthsNext', Date.now() + (poor ? (poor >= 2 ? 6 : 2) : 1) * 3600 * 1000);
+    advSet('depthsWait', Date.now() + (poor ? (poor >= 2 ? 6 : 2) : 1) * 3600 * 1000);
     advSet('depthsSig', depthsSig(liveSave()));
   }  // party strength for the Depths: heroes, rarity, levels and worn gear (a change here earns another look)
   const depthsSig = (s) => s.heroes.map((h) => `${h.uid}.${h.rarity}.${h.baseLevel}.${SLOTS.map((k) => h.equipment[k] ? `${h.equipment[k].uid}${h.equipment[k].refine || 0}${h.equipment[k].stars || 0}` : '').join('')}`).join(',')
@@ -6345,13 +6345,13 @@
           if (u && !advCfg('depthsRun', null)) { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Depths: farming party restored'); }
           const s3 = liveSave();
           // after a poor run: both the wait and a stronger party; otherwise the wait (sims are a minute of CPU)
-          const waited = Date.now() > advCfg('depthsNext', 0), stronger = !advCfg('depthsSig', '') || advCfg('depthsSig', '') !== depthsSig(s3);
+          const waited = Date.now() > advCfg('depthsWait', 0), stronger = !advCfg('depthsSig', '') || advCfg('depthsSig', '') !== depthsSig(s3);
           if (s3.heroes.length >= 3 && (manual || (advCfg('depthsPoor', 0) ? waited && stronger : waited))) {
             const D = await planDepths(say);
             if (D.pick) await runDepths(D, parts, say);
-            else { advSet('depthsNext', Date.now() + 2 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
+            else { advSet('depthsWait', Date.now() + 2 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
           }
-        } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsNext', Date.now() + 3600 * 1000); }
+        } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsWait', Date.now() + 3600 * 1000); }
         if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       }
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
