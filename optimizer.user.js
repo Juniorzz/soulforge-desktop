@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.95.0
+// @version      3.96.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.95.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.96.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -191,6 +191,13 @@
     chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeMinRarity: 4, // Bond Runes only protect fusions whose result is Immortal or better (a failed Epic->Legendary costs ~17 chests' worth, a Legendary->Immortal one ~112: each rune saves ~6x more there)
+    bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
+    bmBagLow: 30,
+    bmRepriceH: 24,   // Mara: what the optimizer listed and didn't sell in 24 h is listed again…
+    bmRepriceX: 0.8,  // …20% cheaper…
+    bmRepriceMax: 2,  // …twice at most; then it goes back to the bag (shop or Dust) and isn't listed again
+    bmSwapX: 1.25,    // window full: a candidate worth 1.25x+ the cheapest listing of ours takes its slot
+    soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
     bmJunkMinX: 1.5,  // Bag cleanup: junk is listed at Mara (gold) only when it would fetch 1.5x+ the shop price after her 10%; Souls always
     runeHoldAt: 3,    // …and once the account holds this many heroes (or pets) of a rarer tier, runes wait for that tier instead
     ladderPerCycle: 4, // spare-hero ladder fusions per Advisor pass
@@ -1569,6 +1576,8 @@
     // dismantling works in the field; transmuting (twice the Dust) only in town or the Camp, so it's used only when
     // the party is already there for something else: no trip just for Dust
     const there = () => !!S.getState().atCamp || inTown();
+    const hasCopy = (uid) => { const s = liveSave(), it = s.bag.find((x) => x.uid === uid); if (!it) return false;
+      return [...s.bag, ...[...s.heroes, ...(s.roster || [])].flatMap((h) => Object.values(h.equipment || {}).filter(Boolean))].some((x) => x.uid !== uid && x.defId === it.defId); };
     const pause = () => sleep(CFG.cleanPauseMs[0] + Math.random() * (CFG.cleanPauseMs[1] - CFG.cleanPauseMs[0]));
     // enough Dust banked: sell for gold instead, all at once (Epic+ stay for transmuting: they give Ascension Stones)
     // Epic+ are only ever transmuted (Ascension Stones), so they wait for a visit to town or the Camp
@@ -1580,20 +1589,24 @@
     const bmFree = () => { const s = liveSave(); return (s.vip ? 10 : 5) - (((s.blackMarket || {}).listings) || []).length; };
     const bmOn = lsGet('sfOtim.bmAuto', true);
     let marketDone = false;
+    // every CFG.bmEveryH hours (sooner when the bag is nearly full): a full window still gets checked, cheaper listings make way
+    const marketDue = () => Date.now() - advCfg('sellAt', 0) >= CFG.bmEveryH * 3600e3 || bagCap(liveSave()) - liveSave().bag.length < CFG.bmBagLow;
     const marketFirst = async () => {
-      if (marketDone || !bmOn || !there() || bmFree() <= 0) return;
+      if (marketDone || !bmOn || !there() || !marketDue()) return;
       marketDone = true;
+      advSet('sellAt', Date.now());
       const out = {};
       try { await autoSell(status, plan.junk.map((j) => j.uid), out, true); } catch (e) { res.errs.push('market: ' + gameMsg(e.message)); }
       res.listed = out.listed || 0;
     };
     await marketFirst();
-    // away from town: the best Rare+ junk (as many as Mara has free slots) waits for the next visit instead of Dust
+    // until Mara has seen it, Rare+ junk (never listed unsold before) waits instead of the shop or Dust: the bag is big
     const unsold = bmUnsold();
-    const hold = new Set(bmOn && !there() ? plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).sort((a, b) => b.r - a.r || (b.dust || 0) - (a.dust || 0)).slice(0, Math.max(0, bmFree())).map((j) => j.uid) : []);
+    const holdNow = () => bmOn && !marketDone;
+    const hold = new Set(plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).map((j) => j.uid));
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
-      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2).map((j) => j.uid);
+      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2 && !(holdNow() && hold.has(j.uid))).map((j) => j.uid);
       if (sellIds.length && !there() && sellIds.length >= CFG.cleanSellTrip) {
         await waitBossClear(status);
         status(`Going to sell ${sellIds.length} unused item(s)…`);
@@ -1615,11 +1628,12 @@
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
       if (wantSell && j.r < 2) continue; // meant to be sold: never dismantled instead
       if (j.r >= 2 && !there()) continue; // Epic+: transmute only (stones), next time the party is in town or at the Camp
-      if (hold.has(j.uid) && !there()) continue; // Mara first, on the next visit
+      if (holdNow() && hold.has(j.uid)) continue; // Mara first, on her next check
       status(`Dismantling ${res.done + 1}/${Math.min(max, plan.junk.length)}: ${j.name}…`);
       await pause();
       // a spare copy (another of the same piece exists) is transmuted: twice the Dust, plus Ascension Stones from Epic up
-      let r = there() ? await S.getState().send({ type: 'transmute', uid: j.uid }) : null, tx = r && !r.error && r.transmuted;
+      // only with another copy of the same piece (bag or worn): the game refuses the rest, with a red toast each time
+      let r = there() && hasCopy(j.uid) ? await S.getState().send({ type: 'transmute', uid: j.uid }) : null, tx = r && !r.error && r.transmuted;
       // Epic+ in town/at the Camp that can't be transmuted (no duplicate copy): dismantled like the rest
       if (!tx) r = await S.getState().send({ type: 'dismantle', uid: j.uid });
       if (r && r.error) { res.errs.push(r.error); if (/cidade|acampamento/i.test(r.error)) break; continue; }
@@ -2412,9 +2426,12 @@
       n.id = 'sfo-note';
       n.setAttribute('role', 'status');
       n.innerHTML = '<div class="nh">' + ICON_SWORDS + '<span>Optimizer</span><button class="nx" aria-label="Close">✕</button></div><div class="nb"></div><div class="bar"></div>';
-      const hide = () => { n.classList.remove('on'); };
+      const hide = () => { clearTimeout(n._t); n.classList.remove('on'); };
       n.onclick = hide;
-      // the countdown bar's end closes it: pauses on hover, and never sticks when timers are slowed in the background
+      // a timer closes it (the bar only shows it; with Windows' animations off the bar never runs): paused on hover
+      n._hide = hide;
+      n.addEventListener('mouseenter', () => { clearTimeout(n._t); n._left -= Date.now() - n._from; });
+      n.addEventListener('mouseleave', () => { if (!n.classList.contains('on')) return; n._from = Date.now(); n._t = setTimeout(hide, Math.max(2000, n._left)); });
       n.querySelector('.bar').addEventListener('animationend', hide);
       document.body.appendChild(n);
     }
@@ -2425,7 +2442,10 @@
     const item = (x) => { const m = /^(.*?)\s+\(([^()]*(?:\([^()]*\)[^()]*)*)\)$/.exec(x); return m && m[1] ? `${esc(m[1])}<i>${esc(m[2])}</i>` : esc(x); };
     const body = (s) => { const it = items(s); return it.length > 1 ? `<ul>${it.map((x) => `<li>${item(x)}</li>`).join('')}</ul>` : `<span>${item(s)}</span>`; };
     n.querySelector('.nb').innerHTML = rows.map((r) => { const k = r.indexOf(': '); return k > 0 && k < 28 ? `<div class="nr"><b>${esc(r.slice(0, k))}</b>${body(r.slice(k + 2))}</div>` : `<div class="nr">${body(r)}</div>`; }).join('');
-    n.style.setProperty('--d', Math.min(24, 5 + rows.length * 2 + msg.length / 40).toFixed(1) + 's');
+    const secs = Math.min(24, 5 + rows.length * 2 + msg.length / 40);
+    n.style.setProperty('--d', secs.toFixed(1) + 's');
+    clearTimeout(n._t); n._left = secs * 1000; n._from = Date.now();
+    if (!n.matches(':hover')) n._t = setTimeout(n._hide, n._left);
     // restart the fade-in and the countdown
     n.classList.remove('on'); void n.offsetWidth; n.classList.add('on');
     try { placeAround(); } catch (_) { /* button not positioned yet */ }
@@ -3956,13 +3976,16 @@
   const median = (a) => { const b = [...a].sort((x, y) => x - y); const m = b.length >> 1; return b.length ? (b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2) : NaN; };
   // items listed once and taken back unsold: not listed again (else junk nobody buys would cycle through Mara forever)
   const bmUnsold = () => new Set(lsGet('sfo.bmUnsold', []));
-  async function sellPlan(status, extra = []) {
+  // inside: Mara is already open and the caller lists right after, so the party stays at the Camp (listing works only there)
+  async function sellPlan(status, extra = [], inside = false) {
     await loadGame(status);
-    status('Going to the Camp and opening Mara to see the listings…');
-    let opened = false;
-    try { opened = await bmOpen(); } catch (_) { /* carry on */ }
-    try { await bmClose(true); } catch (_) { /* carry on */ }
-    if (!opened && !(bmOffers() || []).length) throw new Error("couldn't open Mara at the Camp");
+    if (!inside) {
+      status('Going to the Camp and opening Mara to see the listings…');
+      let opened = false;
+      try { opened = await bmOpen(); } catch (_) { /* carry on */ }
+      try { await bmClose(true); } catch (_) { /* carry on */ }
+      if (!opened && !(bmOffers() || []).length) throw new Error("couldn't open Mara at the Camp");
+    }
     priceRecord();
     const offers = (bmOffers() || []).filter((o) => o.item && GAME.B[o.item.defId]);
     const save = liveSave(), roles = loadRoles();
@@ -4061,7 +4084,7 @@
         const res = await S.getState().send({ type: 'bmList', uid: r.uid, price, currency: r.cur });
         await sleep(500);
         if (res && res.error) errs.push(res.error);
-        else if (nList() > n0 || !liveSave().bag.some((x) => x.uid === r.uid)) done.push(r);
+        else if (nList() > n0 || !liveSave().bag.some((x) => x.uid === r.uid)) { done.push(r); lsSet('sfo.bmOurs', [...lsGet('sfo.bmOurs', []), r.uid].slice(-50)); }
         else errs.push("the game didn't register the listing");
         await sleep(400);
       }
@@ -4700,7 +4723,7 @@
     }
     s = liveSave();
     const lim = s.vip ? 10 : 5, used = ((s.blackMarket || {}).listings || []).length;
-    if (used < lim && Date.now() - advCfg('sellAt', 0) > 2 * 3600 * 1000) {
+    if (Date.now() - advCfg('sellAt', 0) > CFG.bmEveryH * 3600 * 1000) { // full or not: repricing and swaps need the visit too
       advSet('sellAt', Date.now());
       try { const m = await autoSell(say); if (m) parts.push(m); } catch (e) { parts.push('Selling skipped: ' + gameMsg(e.message)); }
     }
@@ -5060,36 +5083,73 @@
       return;
     }
   }
-  /** Lists Rare+ items no character can equip, at the Sell tab's estimated prices, in the free slots. */
+  /**
+   * Keeps Mara's window full of the most valuable things to sell. Lists Rare+ items no character can equip (plus the
+   * cleanup's junk, via extra) at the Sell tab's estimated prices; what the optimizer listed and didn't sell in
+   * CFG.bmRepriceH hours is listed again CFG.bmRepriceX cheaper (CFG.bmRepriceMax times, then it goes back to the bag
+   * for the shop or Dust); and with the window full, a candidate worth CFG.bmSwapX x the cheapest listing of ours takes
+   * its slot (the cheaper one goes back to the bag). Values compare across currencies at the game's own ratio.
+   */
+  const bmVal = (price, cur) => price * (cur === 'souls' ? CFG.soulGold : 1);
   async function autoSell(say, extra = [], out = {}, stay = false) {
     if (!(await bmOpen())) return '';
-    const S = store(), done = [];
+    const S = store(), done = [], now = Date.now();
+    const ours = new Set(lsGet('sfo.bmOurs', [])), rp = lsGet('sfo.bmReprice', {});
+    const markUnsold = (uid) => lsSet('sfo.bmUnsold', [...bmUnsold(), uid].slice(-300));
+    const listings = () => ((liveSave().blackMarket || {}).listings || []);
     try {
       await sleep(1200);
-      // expired listings sit there unsold: take them back (they go to the bag) so they're priced again below
-      let back = 0;
-      for (const l of ((liveSave().blackMarket || {}).listings || []).filter((x) => x.expiresAt && Date.now() >= x.expiresAt && !x.hero)) {
+      // 1) stale listings: ours after CFG.bmRepriceH hours (repriced below), anyone's once expired (back to the bag)
+      const again = new Map(); // uid -> lower price, same currency
+      let back = 0, gone = 0;
+      for (const l of listings().filter((x) => x.item && !x.hero && ((ours.has(x.item.uid) && now - (x.listedAt || now) >= CFG.bmRepriceH * 3600e3) || (x.expiresAt && now >= x.expiresAt)))) {
         const res = await S.getState().send({ type: 'bmCancel', id: l.id });
-        if (!(res && res.error)) { back++; if (l.item) lsSet('sfo.bmUnsold', [...bmUnsold(), l.item.uid].slice(-300)); }
         await sleep(500);
+        if (res && res.error) continue;
+        const uid = l.item.uid, n = (rp[uid] && rp[uid].n) || 0;
+        if (ours.has(uid) && n < CFG.bmRepriceMax) { again.set(uid, { price: Math.round(l.price * CFG.bmRepriceX), cur: l.currency }); rp[uid] = { n: n + 1 }; back++; }
+        else { markUnsold(uid); delete rp[uid]; ours.delete(uid); gone++; }
       }
-      if (back) done.push(`took back ${back} expired listing(s)`);
-      const plan = await sellPlan(say, extra);
-      for (const r of plan.rows.filter((x) => x.on)) {
-        const e = r.est[r.cur];
+      if (back) done.push(`${plural(back, 'listing')} repriced ${Math.round((1 - CFG.bmRepriceX) * 100)}% lower`);
+      if (gone) done.push(`${plural(gone, 'unsold item')} taken back`);
+      const plan = await sellPlan(say, [...extra, ...again.keys()], true);
+      for (const r of plan.rows) {
+        const a = again.get(r.uid);
+        if (a && r.est[a.cur]) { r.cur = a.cur; r.price = Math.min(r.est[a.cur].price, a.price); }
+        r.v = bmVal(r.price, r.cur);
+      }
+      // 2) most valuable first; once the window is full, each one must beat the cheapest listing of ours by bmSwapX
+      let free = Math.max(0, (liveSave().vip ? 10 : 5) - listings().length), swapped = 0;
+      const cheapest = () => listings().filter((l) => l.item && ours.has(l.item.uid)).sort((x, y) => bmVal(x.price, x.currency) - bmVal(y.price, y.currency))[0];
+      for (const r of plan.rows.sort((x, y) => y.v - x.v)) {
         if (!liveSave().bag.some((x) => x.uid === r.uid)) continue;
-        const res = await S.getState().send({ type: 'bmList', uid: r.uid, price: Math.max(e.lo, Math.min(e.hi, Math.round(r.price))), currency: r.cur });
+        if (free <= 0) {
+          const low = cheapest();
+          if (!low || r.v < CFG.bmSwapX * bmVal(low.price, low.currency)) break; // the rest are worth even less
+          const res = await S.getState().send({ type: 'bmCancel', id: low.id });
+          await sleep(500);
+          if (res && res.error) break;
+          ours.delete(low.item.uid); free++; swapped++;
+        }
+        const e = r.est[r.cur], price = Math.max(e.lo, Math.min(e.hi, Math.round(r.price)));
+        const res = await S.getState().send({ type: 'bmList', uid: r.uid, price, currency: r.cur });
         await sleep(600);
-        if (!(res && res.error)) { out.listed = (out.listed || 0) + 1; done.push(`${itemName(r.it).replace(/<[^>]+>/g, '')} for ${r.price.toLocaleString('en-US')} ${r.cur === 'souls' ? 'Souls' : 'gold'}`); }
+        if (res && res.error) continue;
+        free--; ours.add(r.uid); out.listed = (out.listed || 0) + 1;
+        done.push(`${itemName(r.it).replace(/<[^>]+>/g, '')} for ${price.toLocaleString('en-US')} ${r.cur === 'souls' ? 'Souls' : 'gold'}`);
       }
+      if (swapped) done.push(`${plural(swapped, 'cheaper listing')} swapped out`);
     } finally {
+      // what's ours: only what is still listed (sold or taken back drops out); bounded
+      const live = new Set(listings().filter((l) => l.item).map((l) => l.item.uid));
+      lsSet('sfo.bmOurs', [...ours].filter((u) => live.has(u)).slice(-50));
+      lsSet('sfo.bmReprice', Object.fromEntries(Object.entries(rp).filter(([u]) => live.has(+u) || live.has(u)).slice(-50)));
       await sleep(800);
       // stay: the cleanup still has work at the Camp, so only Mara's window closes
       try { if (stay) { const x = document.querySelector('.npc-close'); if (x) x.click(); } else await bmClose(true); } catch (_) { /* carry on */ }
     }
-    return done.length ? `Mara: listed ${done.join(', ')}` : '';
+    return done.length ? `Mara: ${done.join(', ')}` : '';
   }
-
   // ------------------------------------------------------------ growth: fusion, traits, level transfer
   const RARITY = (r) => (GAME && GAME.Ne && GAME.Ne[r] ? tr(GAME.Ne[r]) : `rarity ${r}`);
   const EL_NAME = { fogo: 'Fire', gelo: 'Ice', raio: 'Lightning', veneno: 'Poison', sombra: 'Shadow', luz: 'Light', terra: 'Earth', agua: 'Water', vento: 'Wind', arcano: 'Arcane', fisico: 'Physical', sangue: 'Blood' };
@@ -6065,7 +6125,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, syncGameSettings, runeTier, sellPlan, runClean,
+  window.__sfoDebug = { VERSION, syncGameSettings, runeTier, sellPlan, runClean, autoSell,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
