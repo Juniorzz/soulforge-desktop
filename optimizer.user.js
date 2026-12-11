@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.91.3
+// @version      3.91.4
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.91.3'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.91.4'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2125,6 +2125,7 @@
     // a still star coloured by state (no animation: one running animation keeps the whole window redrawing, ~80% of a core)
     st.textContent = '#sfo-btn{display:inline-flex;align-items:center;gap:8px}'
       + '#sfo-btn .sfo-st{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:-3px 0 -3px -4px;border-radius:6px;cursor:pointer;color:#e0524f;background:#e0524f1f;box-shadow:inset 0 0 0 1px #e0524f66}'
+      + '#sfo-btn .sfo-ver{font-size:9px;line-height:1;margin-left:-3px;align-self:flex-end;color:var(--sf-faint);opacity:.85;font-variant-numeric:tabular-nums;letter-spacing:.02em}'
       + '#sfo-btn .sfo-st:hover{filter:brightness(1.25)}#sfo-btn .sfo-st svg{width:12px;height:12px;fill:currentColor}'
       + '#sfo-btn.sfo-live .sfo-st{color:#4fd67a;background:#4fd67a1f;box-shadow:inset 0 0 0 1px #4fd67a66}'
       + '#sfo-btn.sfo-work .sfo-st{color:#4fd67a;background:#4fd67a33;box-shadow:inset 0 0 0 1px #4fd67a99}'; // working: green, a bit stronger (yellow read as paused)
@@ -2137,6 +2138,11 @@
   stIcon.className = 'sfo-st';
   btn.appendChild(stIcon);
   btn.appendChild(btnLabel);
+  // the version, tiny and faint, for a quick check at a glance
+  const verTag = document.createElement('span');
+  verTag.className = 'sfo-ver';
+  verTag.textContent = 'v' + VERSION;
+  btn.appendChild(verTag);
   btn.appendChild(rbtn);
   const setBtn = (extra) => {
     // a safety pause outranks everything else on the button ("stopped" also flags it in the desktop app's tray)
