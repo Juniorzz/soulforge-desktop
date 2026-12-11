@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.2
+// @version      3.101.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.3'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -4992,6 +4992,7 @@
   // planner's best ready lineup of each role mix (tank + healer + DPS…), gear re-fitted. The best one goes in when
   // it's expected to clear a new floor; afterwards the farming party comes back exactly as it was.
   let DEPTHS = null;
+  const PAGE_T0 = Date.now(); // this page's start: a Depths run older than it was cut by the reload
   const DEPTHS_SNAP = 'sfOtim.depthsSnap';
   function planDepths(...a) { return simTurn(() => planDepthsNow(...a)); }
   async function planDepthsNow(say) {
@@ -5079,6 +5080,8 @@
     // sims vs reality: the ratio of floors really cleared to the floors the sims promised (a run the sims capped
     // proves nothing about the ratio unless it fell short of the cap). Kept as a running average, between 0.1 and 1.
     const gained = f1 - run.f0;
+    // a run cut by a page reload (game update, app restart: the game ends it as 'closed') says nothing about the party
+    if (PAGE_T0 > run.t) { advSet('depthsWait', Date.now() + 15 * 60 * 1000); advSet('depthsSig', ''); parts.push('(interrupted by a reload: no penalty)'); return; }
     if (run.median > 0 && (!run.simCap || gained < run.median)) {
       const ratio = Math.max(0.1, Math.min(1, gained / run.median));
       advSet('depthsCal', +(advCfg('depthsCal', 1) * 0.6 + ratio * 0.4).toFixed(3));
