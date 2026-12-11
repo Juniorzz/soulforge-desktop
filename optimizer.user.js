@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.3
+// @version      3.101.4
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.3'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.4'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6307,6 +6307,24 @@
           if (!left) advSet('dgDay', (liveSave().daily || {}).day); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
         } catch (e) { parts.push('Dungeons skipped: ' + gameMsg(e.message)); advSet('dgNext', Date.now() + 2 * 3600 * 1000); }
       }
+      // 1b) the Depths, before the long checks (they can take 15 min): a party left swapped by an interrupted run goes back first; then the climb is simulated
+      // (each cycle while floors are being won, after a loss once the party got stronger or 6 h passed)
+      if (advCfg('depths', true) && !liveSave().dungeon) {
+        try {
+          await depthsDone(parts, say);
+          const u = lsGet(DEPTHS_SNAP, null); // a swap left behind without a run (interrupted)
+          if (u && !advCfg('depthsRun', null)) { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Depths: farming party restored'); }
+          const s3 = liveSave();
+          // after a poor run: both the wait and a stronger party; otherwise the wait (sims are a minute of CPU)
+          const waited = Date.now() > advCfg('depthsWait', 0), stronger = !advCfg('depthsSig', '') || advCfg('depthsSig', '') !== depthsSig(s3);
+          if (s3.heroes.length >= 3 && (manual || (advCfg('depthsPoor', 0) ? waited && stronger : waited))) {
+            const D = await planDepths(say);
+            if (D.pick) await runDepths(D, parts, say);
+            else { advSet('depthsWait', Date.now() + 2 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
+          }
+        } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsWait', Date.now() + 3600 * 1000); }
+        if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
+      }
       // 2) lineup: re-plans the party when heroes, storage or levels changed (new hero from a chest, egg, fusion…)
       const rosterSig = advSig(liveSave()).split('|').slice(0, 2).join('|');
       if (!PARTY || rosterSig !== ADV_PARTY_SIG) {
@@ -6339,24 +6357,6 @@
         try { levelingNew = await autoLineup(parts, say); } catch (e) { parts.push('Lineup skipped: ' + gameMsg(e.message)); }
       }
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
-      // 3d) the Depths: a party left swapped by an interrupted run goes back first; then the climb is simulated
-      // (each cycle while floors are being won, after a loss once the party got stronger or 6 h passed)
-      if (advCfg('depths', true) && !liveSave().dungeon) {
-        try {
-          await depthsDone(parts, say);
-          const u = lsGet(DEPTHS_SNAP, null); // a swap left behind without a run (interrupted)
-          if (u && !advCfg('depthsRun', null)) { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Depths: farming party restored'); }
-          const s3 = liveSave();
-          // after a poor run: both the wait and a stronger party; otherwise the wait (sims are a minute of CPU)
-          const waited = Date.now() > advCfg('depthsWait', 0), stronger = !advCfg('depthsSig', '') || advCfg('depthsSig', '') !== depthsSig(s3);
-          if (s3.heroes.length >= 3 && (manual || (advCfg('depthsPoor', 0) ? waited && stronger : waited))) {
-            const D = await planDepths(say);
-            if (D.pick) await runDepths(D, parts, say);
-            else { advSet('depthsWait', Date.now() + 2 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
-          }
-        } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsWait', Date.now() + 3600 * 1000); }
-        if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
-      }
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
       let levelHold = false;
       if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
