@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.0
+// @version      3.101.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.0'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -176,6 +176,7 @@
     depthsSeeds: 3,         // the Depths: runs simulated per lineup (the worse half decides)
     depthsLineups: 3,       // …and how many other role mixes from the planner are tried besides the current party
     depthsMaxGain: 400,     // floors simulated at most per run (a strong party can climb hundreds)
+    depthsMinFloors: 5,     // a Depths trip only when it should clear at least this many new floors (after the sims-vs-real correction)
     questMaxMin: 45,        // daily quests: a detour (map, element or stage-5 Boss quest) only when it finishes within 45 min
     recentPartyH: 48,       // a hero who played in the party in the last 48 h is never used up (fusion fodder, XP donor)
     // codex: each monster page (1k/20k/100k kills of a mob, 5/50/500 of a field boss) is +0.4% ATK for good, about +0.3%
@@ -451,6 +452,11 @@
       const sim = await loadSim();
       const v = await sim.call(`self.__sfoVal(${JSON.stringify([it])})`);
       return v && v[0] && v[0].gold > 0 ? null : "the items' reference value wasn't found";
+    });
+    await t('hunting simulator', async () => {
+      const sim = await loadSim(); await sim.setSave(s);
+      const r = (await sim.farmMany([{ map: s.lastHuntMap, stage: s.stage || 1, pts: {}, tacs: null }], [2000], 20))[0];
+      return r && r.sec > 0 ? null : 'no result';
     });
     await t('daily dungeons', async () => {
       const sim = await loadSim();
@@ -3210,29 +3216,30 @@
     const dDf = opt1(/function ([\w$]+)\(e,t\)\{return e\.unlockedMaps\.includes\([\w$]+\[[\w$]+\[t\]\.reqMap-1\]\)\}/g);
     const dDefs = opt1(/([\w$]+)=\[\{name:`Normal`,reqMap:[^\]]+\],(?:[\w$]+=\[[^\]]*\];function [\w$]+\(e,t\)\{[^}]*\}const )?([\w$]+)=\{biblioteca:/g);
     const dungeonCode = dPf && dUf && dDf && dDefs ? `
-      self.__sfoDgDefs=()=>({list:Object.values(${dDefs[2]}).map(d=>({id:d.id,name:d.name,blurb:d.blurb})),diffs:${dDefs[1]}.map((c,i)=>({i,name:c.name,reqMap:c.reqMap,rewardMul:c.rewardMul,open:!!${dDf[1]}(self.__sfoSave,i)})),
-        entries:Object.fromEntries(Object.keys(${dDefs[2]}).map(id=>[id,${dUf[1]}(self.__sfoSave,id)]))});
+      self.__SfoDP=${dPf[1]};self.__SfoDU=${dUf[1]};self.__SfoDD=${dDf[1]};self.__sfoDgDefs=()=>({list:Object.values(${dDefs[2]}).map(d=>({id:d.id,name:d.name,blurb:d.blurb})),diffs:${dDefs[1]}.map((c,i)=>({i,name:c.name,reqMap:c.reqMap,rewardMul:c.rewardMul,open:!!self.__SfoDD(self.__sfoSave,i)})),
+        entries:Object.fromEntries(Object.keys(${dDefs[2]}).map(id=>[id,self.__SfoDU(self.__sfoSave,id)]))});
       self.__sfoDaily=(id,diff,seeds)=>{let wins=0,sec=0;for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.daily.used={};s.settings.autoDepths=false;
-        const p=new ${cm[1]}(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=${dPf[1]}(g,id,diff);if(err)return{err:String(err)};
+        const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=self.__SfoDP(g,id,diff);if(err)return{err:String(err)};
         const t0=g.save.playSeconds,w0=g.save.dungeonsWon||0;let n=0;while(g.save.dungeon&&n<40000){g.step();n++;}
         wins+=(g.save.dungeonsWon||0)>w0?1:0;sec+=g.save.playSeconds-t0;}return{wins,runs:seeds.length,sec:sec/seeds.length}};` : '';
     // the Depths: the game's own start (next floor) with its auto-climb on, run until the party loses; restarted when
     // the game stops on a floor of its own (a won chain that ended). Floors gained per seed and the time it took.
     const dDp = opt1(/function ([\w$]+)\(e\)\{let t=e\.save;if\(!e\.partyFull\)return`[^`]*`;if\(t\.dungeon\)return`[^`]*`;[\w$]+\(t\);let n=t\.depthsFloor\+1/g);
     const depthsCode = dDp ? `
-      self.__sfoDepths=(seeds,maxGain)=>{const out=[];for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.settings.autoDepths=true;const f0=s.depthsFloor||0;
-        const p=new ${cm[1]}(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
-        for(let k=0;k<maxGain;k++){const b=g.save.depthsFloor||0;if(b-f0>=maxGain)break;const err=${dDp[1]}(g);if(err)return{err:String(err)};let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
+      self.__SfoDS=${dDp[1]};self.__sfoDepths=(seeds,maxGain)=>{const out=[];for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.settings.autoDepths=true;const f0=s.depthsFloor||0;
+        const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
+        for(let k=0;k<maxGain;k++){const b=g.save.depthsFloor||0;if(b-f0>=maxGain)break;const err=self.__SfoDS(g);if(err)return{err:String(err)};let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
         out.push({gain:(g.save.depthsFloor||0)-f0,sec:g.save.playSeconds-t0});}return out};` : '';
-    const init = `self.__sfoSim=(map,pts,seeds,stage)=>{const s=structuredClone(self.__sfoSave);for(const [u,p] of Object.entries(pts)){const h=s.heroes.find(h=>h.uid===+u);if(h)h.skillPts=p;}
+    // the game's functions are kept under private names first: a minified name (c0, g, p…) can match a local variable below
+    const init = `self.__SfoSimC=${cm[1]};self.__SfoEg=${eg};self.__sfoSim=(map,pts,seeds,stage)=>{const s=structuredClone(self.__sfoSave);for(const [u,p] of Object.entries(pts)){const h=s.heroes.find(h=>h.uid===+u);if(h)h.skillPts=p;}
       const b={mapId:map,stage:stage||5,useMine:true,potions:s.potions,maxSeconds:600};let cost=0,wins=0,sec=0,deaths=0;
-      for(const sd of seeds){const r=${eg}(s,b,sd);cost+=(r.win?r.seconds:600+600*r.bossHp)+5*r.deaths;wins+=r.win?1:0;sec+=r.seconds;deaths+=r.deaths;}
+      for(const sd of seeds){const r=self.__SfoEg(s,b,sd);cost+=(r.win?r.seconds:600+600*r.bossHp)+5*r.deaths;wins+=r.win?1:0;sec+=r.seconds;deaths+=r.deaths;}
       return{cost,wins,runs:seeds.length,sec,deaths}};
       self.__sfoReset=(lvl)=>${wn}(lvl);
       self.__sfoVal=(its)=>${xm ? 'its.map(it=>' + xm[1] + '({item:it}))' : 'null'};
       self.__sfoFarm=(map,stage,pts,tacs,secs,seeds,mods)=>{let xp=0,sec=0,kills=0,deaths=0,wipes=0,boss=0,gold=0,drops=0,chests=0;const xpBy={};
         for(const sd of seeds){const s=structuredClone(self.__sfoSave);for(const h of s.heroes){if(pts[h.uid])h.skillPts=pts[h.uid];if(tacs&&tacs[h.uid])h.tactics=tacs[h.uid];if(mods&&mods.eq&&mods.eq[h.uid])h.equippedSkills=mods.eq[h.uid];h.baseXp=0;}if(mods&&mods.order)s.heroes=mods.order.map(u=>s.heroes.find(h=>h.uid===u)).filter(Boolean);const L0=Object.fromEntries(s.heroes.map(h=>[h.uid,h.baseLevel]));const g0=s.gold||0;const c0=s.chests||0;const u0=new Set((s.bag||[]).map(i=>i.uid));
-          const k0=s.totalKills||0;const p=new ${cm[1]}(s,{mapId:map,stage,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;
+          const k0=s.totalKills||0;const p=new self.__SfoSimC(s,{mapId:map,stage,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;
           g.save.trophyMiss={};const tm=()=>Object.values(g.save.trophyMiss||{}).reduce((a,b)=>a+b,0);let lt=0;
           const dead=new Set();while(p.seconds<secs&&!g.wipes&&!g.isTown){g.step();g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});
             const t=tm();if(t>lt)boss+=t-lt;else if(t<lt)boss+=1;lt=t;}
@@ -5018,7 +5025,12 @@
     const ok = cands.filter((c) => c.gains);
     // best: the most floors in the worse half of the runs, then the safest; the current party wins ties (no swap)
     ok.sort((a, b) => b.median - a.median || b.min - a.min || (b.cur ? 1 : 0) - (a.cur ? 1 : 0));
-    DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, pick: ok[0] && ok[0].median >= 1 ? ok[0] : null };
+    // a trip only for a real climb: the worse half of the runs, scaled by how real runs compared with sims so far
+    // (depthsCal), must clear CFG.depthsMinFloors new floors, twice that after two poor runs in a row
+    const cal = advCfg('depthsCal', 1), poor = advCfg('depthsPoor', 0);
+    const need = CFG.depthsMinFloors * (poor >= 2 ? 2 : 1);
+    for (const c of ok) c.expect = Math.floor(c.median * cal);
+    DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, cal, need, pick: ok[0] && ok[0].expect >= need ? ok[0] : null };
     return DEPTHS;
   }
   // gear of a planned lineup, as apply() changes
@@ -5050,7 +5062,7 @@
     }
     // the game climbs floor after floor on its own until the party loses (it can take hours): nothing waits for it.
     // The Advisor doesn't run during a dungeon; the first cycle after it ends wraps up (depthsDone).
-    advSet('depthsRun', { t: Date.now(), f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median });
+    advSet('depthsRun', { t: Date.now(), f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
     parts.push(`Depths: climbing from floor ${f0 + 1}${swapped ? ` with ${c.name} (${c.names.join(', ')})` : ''}; sims cleared ${c.median >= CFG.depthsMaxGain ? `${CFG.depthsMaxGain}+` : c.median} floor${c.median > 1 ? 's' : ''}`);
     CAMP_BY_US = false;
   }
@@ -5064,8 +5076,17 @@
     const f1 = liveSave().depthsFloor || 0, won = f1 > run.f0, mins = Math.round((Date.now() - run.t) / 60000);
     const msg = won ? `Depths: floors ${run.f0 + 1}–${f1} cleared in ${mins >= 60 ? `${Math.floor(mins / 60)} h ${mins % 60} min` : `${mins} min`}${run.name ? ` (${run.name})` : ''}` : `Depths: floor ${run.f0 + 1} not cleared`;
     parts.push(msg + (u ? ' · farming party back' : ''));
-    // a run ends on a loss: look again once the party is stronger, or in 6 h (sooner after a long climb: 1 h)
-    advSet('depthsNext', Date.now() + (won ? 1 : 6) * 3600 * 1000);
+    // sims vs reality: the ratio of floors really cleared to the floors the sims promised (a run the sims capped
+    // proves nothing about the ratio unless it fell short of the cap). Kept as a running average, between 0.1 and 1.
+    const gained = f1 - run.f0;
+    if (run.median > 0 && (!run.simCap || gained < run.median)) {
+      const ratio = Math.max(0.1, Math.min(1, gained / run.median));
+      advSet('depthsCal', +(advCfg('depthsCal', 1) * 0.6 + ratio * 0.4).toFixed(3));
+    }
+    // a poor run (fewer than the floors a trip needs): wait for a stronger party; two in a row: a longer wait
+    const poor = gained < CFG.depthsMinFloors ? advCfg('depthsPoor', 0) + 1 : 0;
+    advSet('depthsPoor', poor);
+    advSet('depthsNext', Date.now() + (poor ? (poor >= 2 ? 6 : 2) : 1) * 3600 * 1000);
     advSet('depthsSig', depthsSig(liveSave()));
   }  // party strength for the Depths: heroes, rarity, levels and worn gear (a change here earns another look)
   const depthsSig = (s) => s.heroes.map((h) => `${h.uid}.${h.rarity}.${h.baseLevel}.${SLOTS.map((k) => h.equipment[k] ? `${h.equipment[k].uid}${h.equipment[k].refine || 0}${h.equipment[k].stars || 0}` : '').join('')}`).join(',')
@@ -6323,10 +6344,12 @@
           const u = lsGet(DEPTHS_SNAP, null); // a swap left behind without a run (interrupted)
           if (u && !advCfg('depthsRun', null)) { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Depths: farming party restored'); }
           const s3 = liveSave();
-          if (s3.heroes.length >= 3 && (manual || Date.now() > advCfg('depthsNext', 0) || (advCfg('depthsSig', '') && advCfg('depthsSig', '') !== depthsSig(s3)))) {
+          // after a poor run: both the wait and a stronger party; otherwise the wait (sims are a minute of CPU)
+          const waited = Date.now() > advCfg('depthsNext', 0), stronger = !advCfg('depthsSig', '') || advCfg('depthsSig', '') !== depthsSig(s3);
+          if (s3.heroes.length >= 3 && (manual || (advCfg('depthsPoor', 0) ? waited && stronger : waited))) {
             const D = await planDepths(say);
             if (D.pick) await runDepths(D, parts, say);
-            else { advSet('depthsNext', Date.now() + 3 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
+            else { advSet('depthsNext', Date.now() + 2 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
           }
         } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsNext', Date.now() + 3600 * 1000); }
         if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
