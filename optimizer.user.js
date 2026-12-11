@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.99.2
+// @version      3.99.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.99.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.99.3'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5544,7 +5544,7 @@
       // a donor is used up (only 30% of its XP arrives), so only one whose option you'd still have: another hero
       // of the same subclass (same element and kit) at least as rare stays in the roster
       const all = [...save.heroes, ...(save.roster || [])];
-      const redundant = (d, recv) => all.some((o) => o.uid !== d.uid && o.uid !== recv.uid && o.subclassId === d.subclassId && o.rarity >= d.rarity);
+      const redundant = (d, recv) => all.some((o) => o.uid !== recv.uid && replaces(o, d));
       for (const recv of recvs) {
         let bestX = null;
         for (const donor of save.roster || []) {
@@ -5581,7 +5581,10 @@
    * next maps. A fusion or transfer can't be undone, so this check stands on its own.
    */
   // a hero is spare only while another of the same subclass, at least as rare, stays (main and other partners aside)
-  const hasTwin = (s, h, skip) => [...s.heroes, ...(s.roster || [])].some((o) => o.uid !== h.uid && !skip.has(o.uid) && o.subclassId === h.subclassId && o.rarity >= h.rarity);
+  // …and only a twin that's ready to take over counts: at most CFG.levelGap levels below. A Lv 1 Legendary doesn't replace
+  // a Lv 39 Epic: leveling it costs a day or more of party XP, and a level transfer keeps only 30% of what's given away.
+  const replaces = (o, h) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= h.rarity && o.baseLevel >= h.baseLevel - CFG.levelGap;
+  const hasTwin = (s, h, skip) => [...s.heroes, ...(s.roster || [])].some((o) => !skip.has(o.uid) && replaces(o, h));
   function consumeGuard(uids) {
     const s = liveSave(), roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])];
     const guard = new Set(roleGuards()), carry = carrySet(), uses = usesKeep(), recent = recentParty();
@@ -5591,7 +5594,7 @@
       if (guard.has(uid)) throw new Error(`kept ${h.name}: your best ${role === 'tank' ? 'tank' : 'healer'}`);
       if (recent.has(uid)) throw new Error(`kept ${h.name}: played in the party in the last ${CFG.recentPartyH} h`);
       if ((role === 'tank' || role === 'heal') && all.filter((x) => roleOf(x, roles) === role && !uids.includes(x.uid)).length === 0) throw new Error(`kept ${h.name}: your last ${role === 'tank' ? 'tank' : 'healer'}`);
-      if (!all.some((o) => !uids.includes(o.uid) && o.subclassId === h.subclassId && o.rarity >= h.rarity)) throw new Error(`kept ${h.name}: the last ${RARITY(h.rarity)}+ of their class`);
+      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h))) throw new Error(`kept ${h.name}: no other ${RARITY(h.rarity)}+ of their class within ${CFG.levelGap} levels (Lv ${h.baseLevel})`);
       if (carry.has(uid)) throw new Error(`kept ${h.name}: kept for a trait`);
       if (uses.has(uid)) throw new Error(`kept ${h.name}: useful on ${((USES.why || {})[uid] || ['a coming map']).join(', ')}`);
     }
