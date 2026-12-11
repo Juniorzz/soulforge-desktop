@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.99.5
+// @version      3.99.6
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.99.5'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.99.6'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1760,7 +1760,7 @@
   // The game is only partly translated: with the game in English the buttons say "Camp (G)" and "Mara, the Pawnbroker",
   // but "Ver a caça em …" stays in Portuguese. The script used to find only the Portuguese names, so in
   // English the forge and Sell stopped with "couldn't open the Camp / Mara". It looks for both.
-  const RX_CAMP = /^(Acampamento|Camp)\b/i;
+  const RX_CAMP = /^(Acampamento|Camp)(?![a-z])/i; // the button may carry a badge ("Camp1")
   const RX_LEAVE = /^(Ver a caça|Ver o grupo caçando|See the hunt|View the hunt|Back to the hunt|Watch the hunt)/i;
   const RX_MARA = /^Mara,/;
   const ariaOf = (x) => x.getAttribute('aria-label') || x.title || '';
@@ -2611,9 +2611,10 @@
           ${undoAvail() ? `<button class="b" data-act="undo" title="Puts back the party and gear from before: ${esc(undoAvail().what)}">${ic('undo')}Undo</button>` : ''}</div></div>
       <div class="card"><div class="ch"><b>Roles</b><span>Focus: ${focus === 'chefe' ? 'Boss' : 'Adds'} ${info('Follows the Boss / Adds buttons next to the Optimizer button: Boss = single-target damage, Adds = area damage.')}</span></div>`;
     save.heroes.forEach((h) => {
-      const r = roleOf(h, roles);
+      // Auto (no choice saved) follows the class: Warrior = Tank, Healer = Healer, everyone else = DPS
+      const r = roles[h.uid] || '', auto = ROLE_NAME[roleOf(h, {})];
       html += `<div class="hr"><div class="n"><b>${esc(h.name)}</b> <span>${esc(cls(h))} · Lv ${h.baseLevel}</span></div>
-        <select data-uid="${h.uid}" aria-label="${esc(h.name)}'s role">${Object.entries(ROLE_NAME).map(([k, v]) => `<option value="${k}"${k === r ? ' selected' : ''}>${v}</option>`).join('')}</select></div>`;
+        <select data-uid="${h.uid}" aria-label="${esc(h.name)}'s role"><option value=""${r ? '' : ' selected'}>Auto (${auto})</option>${Object.entries(ROLE_NAME).map(([k, v]) => `<option value="${k}"${k === r ? ' selected' : ''}>${v}</option>`).join('')}</select></div>`;
     });
     html += `</div>
       <div class="card"><div class="ch"><b>Automatic</b><span>every 30 min</span></div>
@@ -2681,7 +2682,7 @@
 
     const resetPlan = () => { PLAN = null; FORGE = null; LAST_SIG = ''; };
     box.querySelectorAll('select[data-uid]').forEach((sel) => sel.addEventListener('change', () => {
-      const r = loadRoles(); r[sel.dataset.uid] = sel.value; lsSet(LS.roles, r); resetPlan();
+      const r = loadRoles(); if (sel.value) r[sel.dataset.uid] = sel.value; else delete r[sel.dataset.uid]; lsSet(LS.roles, r); resetPlan();
     }));
     const onSw = (key, fn) => { const el = box.querySelector(`[data-sw="${key}"]`); if (el) el.addEventListener('change', (e) => fn(e.target.checked)); };
     onSw('auto', (v) => { lsSet(LS.auto, v); LAST_SIG = ''; setBtn(); render(); });
@@ -5597,7 +5598,10 @@
       if (guard.has(uid)) throw new Error(`kept ${h.name}: your best ${role === 'tank' ? 'tank' : 'healer'}`);
       if (recent.has(uid)) throw new Error(`kept ${h.name}: played in the party in the last ${CFG.recentPartyH} h`);
       if ((role === 'tank' || role === 'heal') && all.filter((x) => roleOf(x, roles) === role && !uids.includes(x.uid)).length === 0) throw new Error(`kept ${h.name}: your last ${role === 'tank' ? 'tank' : 'healer'}`);
-      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h))) throw new Error(`kept ${h.name}: no other ${RARITY(h.rarity)}+ of their class within ${CFG.levelGap} levels (Lv ${h.baseLevel})`);
+      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h))) {
+        const far = all.some((o) => !uids.includes(o.uid) && o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= h.rarity);
+        throw new Error(far ? `kept ${h.name} (Lv ${h.baseLevel}): every other ${RARITY(h.rarity)}+ of their class is more than ${CFG.levelGap} levels lower` : `kept ${h.name}: the last ${RARITY(h.rarity)}+ of their class`);
+      }
       if (carry.has(uid)) throw new Error(`kept ${h.name}: kept for a trait`);
       if (uses.has(uid)) throw new Error(`kept ${h.name}: useful on ${((USES.why || {})[uid] || ['a coming map']).join(', ')}`);
     }
