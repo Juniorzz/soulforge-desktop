@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.21
+// @version      3.101.22
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.21'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.22'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -171,7 +171,7 @@
     advMinGapSec: 10 * 60,  // and never two full checks closer than this
     petGoldShare: 0.05,     // pets: a pet fusion costs at most 5% of the spare gold (2k Common, 10k Rare, 50k Epic, 250k Legendary)
     petLadderPerCycle: 6,   // pets: spare-pet fusions per Advisor pass
-    fragSlack: 0.35,
+    fragSlack: 0.5,
     potLow: 500,            // potions: below 500 health or mana potions, a restock trip…
     potFill: 3000,          // …tops both up to 3,000 (12 and 15 gold each), after the current fight/boss
     investBigGain: 0.50,    // your rule: the bigger gain levels first: a stored hero whose lineup wins by 50%+ XP/h at their level takes the leveling slot from a tank/healer catch-up
@@ -579,6 +579,13 @@
     // lineup score reuse: a key must change whenever what a fast score reads changes (else a stale score is reused),
     // and stay the same for what it doesn't read (gold, kills, new stored heroes), or reuse would never help
     // the gear search's stat cache must give exactly what working every stat out again gives (two passes, as a lineup score)
+    // the 200 daily fragment rolls follow the game's day (UTC-3), not the UTC date
+    await t('fragment roll day', () => {
+      const h = { uid: -9, baseLevel: 50, subclassId: 'x', evolved: false };
+      if (fragWanted({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 200 } }).length) return 'a day with all 200 rolls used still hunts fragments';
+      if (!fragWanted({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 120 } }).length) return 'rolls left today but no fragment hunt';
+      return null;
+    });
     await t('stat cache', () => {
       const one = (on) => { const was = CFG.statCache; CFG.statCache = on;
         try { const vs = JSON.parse(JSON.stringify(s)), m = on ? new Map() : undefined;
@@ -5120,7 +5127,8 @@
   const fragOk = (s, m, st) => stageLv(m, st) > fragLine(s);
   /** Party heroes who could evolve now but for their fragment, while today's fragment rolls aren't used up. */
   function fragWanted(s) {
-    const roll = s.fragmentRoll || {}, today = new Date().toISOString().slice(0, 10);
+    // the game's day (UTC-3), as fragmentRoll.day: the UTC date turned over at 9 PM there and read the rolls as fresh
+    const roll = s.fragmentRoll || {}, today = dayKey();
     if (roll.day === today && (roll.today || 0) >= 200) return [];
     return s.heroes.filter((h) => !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0));
   }
@@ -5151,10 +5159,12 @@
     for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => x.o.stage === 5 && !x.r.wipes).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === 5)) opts.push(x.o);
     const needFrag = fragWanted(save);
     if (needFrag.length) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => !x.r.wipes && fragOk(save, x.o.map, x.o.stage)).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === x.o.stage)) opts.push(x.o);
+    // …and the 2 with the most stage-boss kills (a boss rolls 0.4%, an alpha 0.1%, both use one of the 200 daily rolls)
+    if (needFrag.length) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => !x.r.wipes && fragOk(save, x.o.map, x.o.stage) && (x.r.bossH || 0) > 0).sort((a, b) => (b.r.bossH - a.r.bossH) || (b.r.xph - a.r.xph)).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === x.o.stage)) opts.push(x.o);
     const seeds = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
     const rs = await eta(status, `Checking the best ${opts.length} stages…`, 'farm', opts.length * seeds.length, () => sim.farmMany(opts, seeds, CFG.farmSeconds));
     const n = Math.max(1, save.heroes.length);
-    const rows = opts.map((o, i) => ({ map: o.map, stage: o.stage, xph: rs[i].xph / n, wipes: rs[i].wipes, runs: rs[i].runs, killsH: rs[i].killsH, goldH: rs[i].goldH, dropsH: rs[i].dropsH, chestH: chestRate(o.map, rs[i], o.stage), deathsH: rs[i].sec ? rs[i].deaths / rs[i].sec * 3600 : 0 }));
+    const rows = opts.map((o, i) => ({ map: o.map, stage: o.stage, xph: rs[i].xph / n, wipes: rs[i].wipes, runs: rs[i].runs, killsH: rs[i].killsH, goldH: rs[i].goldH, dropsH: rs[i].dropsH, chestH: chestRate(o.map, rs[i], o.stage), bossH: rs[i].bossH || 0, deathsH: rs[i].sec ? rs[i].deaths / rs[i].sec * 3600 : 0 }));
     // a spot where this party really wiped lately counts as wiping, whatever the simulation says (fresh heroes die fast)
     for (const r of rows) if (realWiped(save, r.map, r.stage)) { r.wipes = Math.max(1, r.wipes || 0); r.realWipe = true; }
     // codex pages each spot would bring in the next CFG.codexWindowH hours (mobs split by their spawn counts)
@@ -5188,11 +5198,14 @@
       if (mp && mp.map !== best.map) best = { ...mp, matPick: true, xpLoss: 1 - mp.xph / top, short: gt.short[mp.map] };
       else if (mp) best = { ...best, matPick: true, xpLoss: 0, short: gt.short[mp.map] };
     }
-    // evolution comes first: while a party hero needs a fragment, farm where fragments can drop (best XP among those)
-    if (best && needFrag.length && !fragOk(save, best.map, best.stage)) {
-      const top = best.chestPick ? best.xph / (1 - best.xpLoss) : best.xph;
-      const fr = pool.filter((r) => fragOk(save, r.map, r.stage) && r.xph >= top * (1 - CFG.fragSlack)).sort((a, b) => b.xph - a.xph)[0];
-      if (fr) best = { ...fr, fragPick: true, xpLoss: 1 - fr.xph / top, who: needFrag.map((h) => h.name) };
+    // evolution comes first (your rule): while a party hero needs a fragment and today's rolls aren't used up, farm the
+    // safe fragment spot with the most stage-boss kills an hour (a boss rolls 0.4%, an alpha 0.1%, and both count toward
+    // the 500-roll guarantee: ~12 boss rolls/h at a stage 5 is ~5x the fragment chance of alpha rolls on a stage 1-4),
+    // most XP among equals; within CFG.fragSlack of the best XP/h. No boss spot: the best XP where fragments drop.
+    if (best && needFrag.length) {
+      const top = best.chestPick ? best.xph / (1 - best.xpLoss) : best.matPick ? best.xph / (1 - (best.xpLoss || 0)) : best.xph;
+      const fr = pool.filter((r) => fragOk(save, r.map, r.stage) && r.xph >= top * (1 - CFG.fragSlack)).sort((a, b) => (b.bossH - a.bossH) || (b.xph - a.xph))[0];
+      if (fr && (!fragOk(save, best.map, best.stage) || fr.bossH > (best.bossH || 0))) best = { ...fr, fragPick: true, xpLoss: 1 - fr.xph / top, who: needFrag.map((h) => h.name) };
     }
     const now = rows.find((r) => r.map === cur.map && r.stage === cur.stage) || null;
     const winRate = boss.runs ? boss.wins / boss.runs : 0;
@@ -5208,7 +5221,7 @@
     const easyBoss = (boss.deaths ?? 0) <= CFG.pushMaxBossDeaths;
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
-    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || best.xph > now.xph * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.chestPick && now.chestH < best.chestH / 1.5) || (best.fragPick && !fragOk(save, now.map, now.stage)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
+    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || best.xph > now.xph * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.chestPick && now.chestH < best.chestH / 1.5) || (best.fragPick && (!fragOk(save, now.map, now.stage) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
       action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `hero chests ${best.chestH.toFixed(1)}/h vs ${best.chestBase.toFixed(1)}/h, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (next boss not beatable yet, ${boss.wins}/${boss.runs})` : `best safe XP/h (the frontier hunt wipes)` };
     }
     // the codex only steers the choice: the XP/h shown stays the real one
