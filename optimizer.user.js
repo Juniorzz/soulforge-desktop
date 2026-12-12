@@ -523,6 +523,51 @@
       await sim.setSave(s); const d = await sim.dgDefs();
       return d && d.list.length && d.diffs.length ? null : 'no dungeons or difficulties listed';
     });
+    // lineup planner rules: they must hold together (the Commons rule, screening and the twin rule never drop the party
+    // or your guarded tank/healer, which the tank/healer catch-up brings in)
+    await t('lineup rules', () => {
+      const L = partyLineups(s, roles, {}), has = (P, u) => P.cands.some((h) => h.uid === u);
+      const all = [...s.heroes, ...(s.roster || [])].filter((h) => GAME.F[h.classId]);
+      const g = roleGuards().filter((u) => all.some((h) => h.uid === u));
+      if (!s.heroes.every((h) => has(L, h.uid))) return 'a party hero is not a candidate';
+      if (!g.every((u) => has(L, u))) return 'your best tank or healer was left out';
+      if (!L.lineups.some((l) => l.every((h) => L.isParty.has(h.uid)))) return 'the current party is not among the lineups';
+      const epic = L.cands.filter((h) => h.rarity >= 2);
+      if (epic.length >= CFG.commonSkipEpic && new Set(epic.map((h) => h.subclassId)).size >= 3
+        && L.cands.some((h) => !L.isParty.has(h.uid) && h.rarity === 0 && !g.includes(h.uid))) return 'a stored Common is a candidate though you have Epic+ variety';
+      const N = partyLineups(s, roles, { only: new Set() });
+      if (!s.heroes.every((h) => has(N, h.uid)) || !g.every((u) => has(N, u))) return 'screening dropped the party or your best tank/healer';
+      if (N.cands.some((h) => !N.isParty.has(h.uid) && !g.includes(h.uid))) return 'screening kept a hero it should drop';
+      return null;
+    });
+    // lineup score reuse: a key must change whenever what a fast score reads changes (else a stale score is reused),
+    // and stay the same for what it doesn't read (gold, kills, new stored heroes), or reuse would never help
+    await t('lineup reuse keys', () => {
+      const o = {}, cl = () => JSON.parse(JSON.stringify(s)), pk = (c) => lineupPlanKey(c, roles, focus, o);
+      const h0 = s.heroes[0], hk = (c) => lineupHeroSig(c, c.heroes[0]), k0 = pk(s), s0 = hk(s);
+      const st = (c) => JSON.stringify(c.heroes.map((h) => GAME.X5(c, h))), x0 = st(s);
+      if (pk(cl()) !== k0 || hk(cl()) !== s0) return 'a key is not stable';
+      const must = [['the map', (c) => { c.mapId = c.mapId + '_x'; }], ['the stage', (c) => { c.stage = (c.stage || 1) + 1; }]];
+      const gi = (s.bag || []).findIndex((it) => { const d = GAME.B[it.defId]; return d && SLOTS.includes(d.slot); });
+      if (gi >= 0) must.push(['a bag item', (c) => { c.bag[gi].refine = (c.bag[gi].refine || 0) + 1; }]);
+      if (h0.petUid != null) must.push(['a pet', (c) => { const p = c.pets.find((x) => x.uid === h0.petUid); if (p) p.rarity = (p.rarity || 0) + 1; }]);
+      for (const [what, f] of must) { const c = cl(); f(c); if (pk(c) === k0) return `the plan key misses ${what}`; }
+      // account-wide state: whenever the party's stats change, the plan key changes, and so does the key of each hero
+      // whose own stats changed
+      for (const [what, f] of [['account level', (c) => { if (c.account) c.account.xp = 0; }], ['pets', (c) => { c.pets = []; }]]) {
+        const c = cl(); f(c);
+        if (st(c) !== x0 && pk(c) === k0) return `the plan key misses ${what}`;
+        for (let i = 0; i < s.heroes.length; i++) {
+          if (JSON.stringify(GAME.X5(c, c.heroes[i])) !== JSON.stringify(GAME.X5(s, s.heroes[i])) && lineupHeroSig(c, c.heroes[i]) === lineupHeroSig(s, s.heroes[i])) return `the hero key misses ${what}`;
+        }
+      }
+      for (const [what, f] of [['rarity', (h) => { h.rarity++; }], ['level', (h) => { h.baseLevel++; }], ['traits', (h) => { (h.traits = h.traits || []).push({ id: 'x' }); }], ['skill points', (h) => { h.skillPts = { ...(h.skillPts || {}), x: 1 }; }]]) {
+        const c = cl(); f(c.heroes[0]); if (hk(c) === s0) return `the hero key misses ${what}`;
+      }
+      const c = cl(); c.gold = (c.gold || 0) + 1; c.totalKills = (c.totalKills || 0) + 1; (c.roster = c.roster || []).push({ ...h0, uid: -1 });
+      if (pk(c) !== k0 || hk(c) !== s0) return 'gold, kills or a new stored hero change a key (reuse would never help)';
+      return null;
+    });
     await t('refine transfer math', () => { const r = transferResult({ refine: 10, stars: 1 }, { refine: 0, stars: 0 }); return r.refine > 0 ? null : 'result is empty'; });
     await t('game rules and commands', () => (GAME_RISK ? GAME_RISK : null));
     const res = { key, at: Date.now(), ok: ok.length, fails };
@@ -3521,14 +3566,14 @@
     // a stored hero below the party's rarity is skipped when a hero of the same class (same kit, same element) at the
     // party's rarity or higher exists: it can't beat that twin, so its lineups only cost time. A low-rarity hero with
     // no such twin (the only tank, the only healer, the only one of an element) is always simulated.
+    const guard = new Set(roleGuards()); // your best tank and healer: candidates whatever the pruning rules below say
     if (opts.pruneTwins !== false) {
       const minR = Math.min(...party.map((h) => h.rarity));
-      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity >= minR || !cands.some((o) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= minR));
+      cands = cands.filter((h) => isParty.has(h.uid) || guard.has(h.uid) || h.rarity >= minR || !cands.some((o) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= minR));
     }
     // your rule: once the account has a variety of Epic+ heroes (CFG.commonSkipEpic of them, of 3+ subclasses), a stored
     // Common is fusion fodder, not a lineup candidate, unless it's your best tank or healer (roleGuards: the rarest and
     // the highest-level of each, the ones the tank/healer catch-up brings in), which always stay candidates
-    const guard = new Set(roleGuards());
     const epic = cands.filter((h) => h.rarity >= 2);
     if (epic.length >= CFG.commonSkipEpic && new Set(epic.map((h) => h.subclassId)).size >= 3) {
       cands = cands.filter((h) => isParty.has(h.uid) || h.rarity > 0 || guard.has(h.uid));
@@ -3641,8 +3686,7 @@
     // the key holds everything a fast score depends on besides the lineup's own heroes: the party (who and their pets,
     // which follow the slot), roles, focus, options, the map and stage (monsters), and move speed's measured worth.
     // Each kind of plan (this map, each "Who's useful" map) keeps its own bucket; the 6 most recently used stay.
-    const ck = JSON.stringify([party.map((h) => h.uid + ':' + (h.petUid ?? '')), roles, focus, !!opts.keepRoles, !!opts.equalWeapon, !!opts.fastOnly,
-      save.mapId, save.lastHuntMap, save.stage, MOVE_E ? [MOVE_E.melee, MOVE_E.ranged] : null]);
+    const ck = lineupPlanKey(save, roles, focus, opts);
     if (!LINEUP_CACHE) LINEUP_CACHE = new Map();
     let bucket = LINEUP_CACHE.get(ck);
     if (bucket) LINEUP_CACHE.delete(ck); else bucket = { m: new Map() };
@@ -3651,8 +3695,8 @@
     const LC = bucket;
     const now = Date.now(), maxAge = CFG.lineupReuseH * 3600 * 1000;
     for (const [k, v] of LC.m) if (now - v.at > maxAge) LC.m.delete(k);
-    const hsig = (h) => [h.uid, h.rarity, h.baseLevel, h.subclassId, h.element, (h.traits || []).map((t) => t.id + (t.el || '')).join('+'),
-      JSON.stringify(h.skillBooks || {}), JSON.stringify(h.skillPts || {}), h.petUid ?? ''].join(':');
+    const sigMemo = new Map(); // one hero copy = one signature for the whole plan
+    const hsig = (h) => { let s = sigMemo.get(h); if (s == null) { s = lineupHeroSig(save, h); sigMemo.set(h, s); } return s; };
     let reused = 0;
     // one lineup's fast score (light record), from the reuse cache when its heroes are unchanged; null if it can't be scored
     const fastScore = async (lu) => {
@@ -3768,6 +3812,23 @@
   }
 
   let PARTY = null;
+  /** Reuse keys (planPartyNow). A reused score must equal a fresh one, so the keys hold everything a fast score reads
+   *  (optimizeGen and optimizeSkillsGen read the heroes, the bag, the map and the live stage; X5, the game's stat
+   *  function, reads account-wide state such as account level, pets and codex):
+   *  plan: party (who, pets, worn gear, computed stats), every equippable bag item, roles, focus, options, map, stage and
+   *  live stage level, move speed's measured worth. Hero: the hero's own fields and its computed stats (X5), so any
+   *  account-wide bonus that changes a hero changes its key. The self-test checks these keys (lineup reuse keys). */
+  const fnv = (s) => { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } return (h >>> 0).toString(36) + s.length.toString(36); };
+  const lineupPlanKey = (save, roles, focus, opts) => {
+    const stg = (store() && store().getState().stage) || {};
+    const gear = (save.bag || []).filter((it) => { const d = GAME.B[it.defId]; return d && SLOTS.includes(d.slot); });
+    return JSON.stringify([save.heroes.map((h) => h.uid + ':' + (h.petUid ?? '')), roles, focus, !!opts.keepRoles, !!opts.equalWeapon, !!opts.fastOnly,
+      save.mapId, save.lastHuntMap, save.stage, stg.mapId === save.mapId ? stg.level ?? null : null, MOVE_E ? [MOVE_E.melee, MOVE_E.ranged] : null,
+      fnv(JSON.stringify(gear)), fnv(JSON.stringify(save.heroes.map((h) => [h.equipment, h.traits, h.skillPts, h.tactics]))),
+      fnv(JSON.stringify(save.pets || [])), fnv(JSON.stringify(save.heroes.map((h) => GAME.X5(save, h))))]);
+  };
+  const lineupHeroSig = (save, h) => [h.uid, h.rarity, h.baseLevel, h.subclassId, h.classId, h.element, h.petUid ?? '', h.__sim ? 's' : '',
+    fnv(JSON.stringify([h.traits || [], h.skillBooks || {}, h.skillPts || {}, h.tactics || null, h.equipment || {}])), fnv(JSON.stringify(GAME.X5(save, h)))].join(':');
   let LINEUP_CACHE = null; // fast-pass lineup scores reused across plans (planPartyNow): Map(plan key -> { m: lineup -> score })
   async function doPartyPlan() {
     if (BUSY) return;
