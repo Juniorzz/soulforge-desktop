@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.17
+// @version      3.101.18
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.17'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.18'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -4315,12 +4315,14 @@
       for (const x of ranked) {
         const o = x.o, souls = o.currency === 'souls';
         if (!o.marketId || o.mine || (o.currency !== 'gold' && !souls)) continue;
-        if (souls && o.price > soulsLeft) continue; // Souls: within what's left of the day's budget
+        if (souls && (o.price > soulsLeft || Date.now() < lsGet('sfo.soulsHeldUntil', 0))) continue; // Souls: within what's left of the day's budget, and not while the game holds them
         const need = (souls ? 0 : o.price) + (x.forge ? x.forge.gold || 0 : 0); // gold this buy takes (price and its forge)
         if (need > budget || x.gain < bmMinGain(souls) || slotsTaken.has(x.hero + '|' + x.slot)) continue; // cheap, a real gain, one per slot
         budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
+        // the game holds card-bought Souls during the account's first 7 days: no Souls buys for a day, then try again
+        if (souls && r && r.error && /presas|held/i.test(r.error)) lsSet('sfo.soulsHeldUntil', Date.now() + 24 * 3600 * 1000);
         if (souls && !(r && r.error)) { soulsLeft -= o.price; const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); }
         const msg = r && r.error ? `Market: couldn't buy ${itemName(o.item).replace(/<[^>]+>/g, '')} (${gameMsg(r.error)})`
           : `Market: bought ${itemName(o.item).replace(/<[^>]+>/g, '')} for ${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'} → ${x.hero} (+${(x.gain * 100).toFixed(1)}%)`;
@@ -5272,20 +5274,26 @@
     if (!sim.depths) throw new Error("this game version's Depths aren't supported yet");
     const save = liveSave(), floor = save.depthsFloor || 0;
     const seeds = Array.from({ length: CFG.depthsSeeds }, (_, i) => 7000 + i * 7919);
-    const cands = [{ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true }];
+    // a party with a hero far below the others (one leveling) never goes in: that hero only dies there. The climb waits
+    // for a lineup of heroes at the party's level (the planner's, which can be missing right after a reload)
+    const lvls = save.heroes.map((h) => h.baseLevel).sort((a, b) => b - a), top2 = lvls[1] != null ? lvls[1] : lvls[0];
+    const low = (hs) => hs.some((h) => h.baseLevel < top2 - CFG.levelGap);
+    const curLow = low(save.heroes);
+    const cands = curLow ? [] : [{ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true }];
     // the planner's finalists, if they were planned for this very party and need no leveling or refining
     const P = PARTY, same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === save.heroes.map((h) => h.uid).join();
     if (same) {
       const roles = loadRoles(), mix = (f) => f.vs.heroes.map((h) => roleOf(h, roles)).sort().join('+');
-      const seen = new Set([mix(P.cur)]);
+      const seen = new Set(curLow ? [] : [mix(P.cur)]);
       for (const f of P.finals) {
-        if (f === P.cur || !f.inc.length || f.sims.length || (f.invest && f.invest.length) || seen.has(mix(f))) continue;
+        if (f === P.cur || !f.inc.length || f.sims.length || (f.invest && f.invest.length) || seen.has(mix(f)) || low(f.vs.heroes)) continue;
         const all = [...save.heroes, ...(save.roster || [])];
         if (!f.inc.every((h) => all.some((x) => x.uid === h.uid))) continue;
         seen.add(mix(f));
         cands.push({ name: mix(f).replace(/heal/g, 'healer'), names: f.names, vs: { ...f.vs, depthsFloor: floor, depthsSeason: save.depthsSeason }, f });
       }
     }
+    if (!cands.length) { DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, cal: 1, need: 0, pick: null, why: 'a hero in the party is leveling' }; return DEPTHS; }
     for (const c of cands.slice(0, 1 + CFG.depthsLineups)) {
       await sim.setSave(c.vs);
       const r = await eta(say, `Depths from floor ${floor + 1}: ${c.cur ? 'current party' : c.names.join(', ')}…`, 'depths', seeds.length, () => sim.depths(seeds, CFG.depthsMaxGain));
@@ -6780,6 +6788,7 @@
           if (s3.heroes.length >= 3 && (manual || (advCfg('depthsPoor', 0) ? waited && stronger : waited))) {
             const D = await planDepths(say);
             if (D.pick) await runDepths(D, parts, say);
+            else if (D.why) advSet('depthsWait', Date.now() + 15 * 60 * 1000); // a leveler in the party: the planner's lineups next time
             else { advSet('depthsWait', Date.now() + 2 * 3600 * 1000); advSet('depthsSig', depthsSig(liveSave())); }
           }
         } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsWait', Date.now() + 3600 * 1000); }
