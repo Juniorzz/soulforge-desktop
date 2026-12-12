@@ -123,7 +123,7 @@
     screenOver: 1500,       // party planner: above this many lineups, stored heroes are screened in single swaps first
     screenMargin: 0.15,     // and kept when one swap comes within this (log score, ~16%) of the best swap of its role mix
     commonSkipEpic: 5,      // your rule: with this many Epic+ heroes (3+ subclasses), stored Commons are fodder, not lineup candidates
-    lineupReuseH: 2,        // party planner: a lineup whose heroes didn't change keeps its fast-pass score this long
+    lineupReuseH: 2,        // party planner: a lineup's fast-pass score is reused this long while nothing it reads changed
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
     farmMinGain: 0.03,      // Farm/h: only suggests changes that yield 3%+ more XP/h
     bossNearShare: 0.6,     // the party doesn't leave a map once the stage boss is this close (share of its kills) or out
@@ -3681,7 +3681,9 @@
 
     // Fast-pass scores are reused across plans (LINEUP_CACHE): a lineup whose heroes are unchanged (same rarity, level,
     // traits, books, skill points) keeps the score it got within the last CFG.lineupReuseH hours, for the same party,
-    // roles, focus and options. A fusion or a new hero then only costs the lineups it touches. The finalists are
+    // roles, focus and options. The keys are exact, so any change in the bag (a new drop, often every minute or two)
+    // starts a fresh set: in practice reuse saves the screening swaps inside one plan (they're lineups of the full scan
+    // too), and whole plans only while the bag is unchanged. The finalists are
     // always scored again, fresh, before the real combat check. Only light records are kept (no save copy per lineup).
     // the key holds everything a fast score depends on besides the lineup's own heroes: the party (who and their pets,
     // which follow the slot), roles, focus, options, the map and stage (monsters), and move speed's measured worth.
@@ -3751,7 +3753,8 @@
     const cur = res.find((r) => !r.inc.length);
     if (!cur) throw new Error("couldn't score the current party");
     res.sort((a, b) => b.t - a.t);
-    const mixOf = (r) => r.vs.heroes.map((h) => roleOf(h, roles)).filter((x) => x === 'tank' || x === 'heal').sort().join(',');
+    const mixOf = (r) => (r.lineup || r.vs.heroes).map((h) => roleOf(h, roles)) // reused records carry the lineup, not a save copy
+      .filter((x) => x === 'tank' || x === 'heal').sort().join(',');
     const curMix = mixOf(cur), others = res.filter((r) => r !== cur);
     const bestOfMix = new Map(); // the best lineup of every other role mix (no healer, no tank…) gets the combat check too
     for (const r of others) { const m = mixOf(r); if (m !== curMix && !bestOfMix.has(m)) bestOfMix.set(m, r); }
