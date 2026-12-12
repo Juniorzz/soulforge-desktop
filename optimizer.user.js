@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.5
+// @version      3.101.6
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.5'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.6'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5898,6 +5898,7 @@
       if (uses.has(uid)) throw new Error(`kept ${h.name}: useful on ${((USES.why || {})[uid] || ['a coming map']).join(', ')}`);
     }
   }
+  const pctTxt = (c) => (Number.isFinite(c) ? `${Math.round(c * 100)}%` : 'chance');
   async function doFuse(kind, f, status) {
     if (kind === 'hero') consumeGuard(f.partners.map((p) => p.uid));
     if (kind === 'hero' && f.rarity >= CFG.runeOnlyRarity && !f.protect) throw new Error(`kept ${f.name}'s partners: ${RARITY(f.rarity)} heroes are only fused with Bond Runes (${f.rarity + 1} needed)`);
@@ -5911,7 +5912,7 @@
     const res = kind === 'hero' ? r.fusion : r.petFusion;
     const ok = res && res.success;
     const used = kind === 'hero' && !(res && res.protected) ? ` (used up: ${f.partners.map((p) => p.name).join(', ')})` : '';
-    const msg = `Fusion${used ? '' : ''}: ${f.name} ${ok ? `→ ${RARITY(f.rarity + 1)}` : res && res.protected ? 'failed (the Bond Runes kept the partners)' : 'failed'}${f.traitTxt && (ok || !f.protect) ? ` · ${f.traitTxt}` : ''}`;
+    const msg = `Fusion${used ? '' : ''}: ${f.name} ${ok ? `→ ${RARITY(f.rarity + 1)}` : res && res.protected ? `missed the ${pctTxt(f.chance)} roll (the Bond Runes kept the partners)` : `missed the ${pctTxt(f.chance)} roll`}${f.traitTxt && (ok || !f.protect) ? ` · ${f.traitTxt}` : ''}`;
     forgeLogAdd(msg + used); notify(msg);
     LAST_SIG = '';
     return msg;
@@ -6078,7 +6079,7 @@
       const grp = byR[r0].sort((a, b) => petOne(b, r0 + 1) - petOne(a, r0 + 1));
       if (!(await fuse(grp[0], grp.slice(-3)))) break;
     }
-    if (fused.ok + fused.fail) parts.push(`Pet fusions: ${fused.ok} up, ${fused.fail} failed${notes.length ? ' (' + notes.join(', ') + ')' : ''}`);
+    if (fused.ok + fused.fail) parts.push(`Pet fusions: ${fused.ok} up, ${fused.fail} missed the roll${notes.length ? ' (' + notes.join(', ') + ')' : ''}`);
     // a fused pet may now beat one the party carries: the next pass re-picks
   }
   async function ladderFuse(parts, say) {
