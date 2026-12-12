@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.10
+// @version      3.101.11
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.10'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.11'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -122,7 +122,8 @@
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
     screenOver: 1500,       // party planner: above this many lineups, stored heroes are screened in single swaps first
     screenMargin: 0.15,     // and kept when one swap comes within this (log score, ~16%) of the best swap of its role mix
-    commonSkipEpic: 5,      // your rule: with this many Epic+ heroes (3+ subclasses), stored Commons are fodder, not lineup candidates
+    commonSkipEpic: 5,      // your rule: with this many Epic+ heroes (3+ subclasses), stored Commons and Rares are fodder, not lineup candidates
+    fodderMaxRarity: 1,     // that rule's top rarity (0 Common, 1 Rare)
     lineupReuseH: 2,        // party planner: a lineup's fast-pass score is reused this long while nothing it reads changed
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
     farmMinGain: 0.03,      // Farm/h: only suggests changes that yield 3%+ more XP/h
@@ -534,7 +535,7 @@
       if (!L.lineups.some((l) => l.every((h) => L.isParty.has(h.uid)))) return 'the current party is not among the lineups';
       const epic = L.cands.filter((h) => h.rarity >= 2);
       if (epic.length >= CFG.commonSkipEpic && new Set(epic.map((h) => h.subclassId)).size >= 3
-        && L.cands.some((h) => !L.isParty.has(h.uid) && h.rarity === 0 && !g.includes(h.uid))) return 'a stored Common is a candidate though you have Epic+ variety';
+        && L.cands.some((h) => !L.isParty.has(h.uid) && h.rarity <= CFG.fodderMaxRarity && !g.includes(h.uid))) return 'a stored Common or Rare is a candidate though you have Epic+ variety';
       const N = partyLineups(s, roles, { only: new Set() });
       if (!s.heroes.every((h) => has(N, h.uid)) || !g.every((u) => has(N, u))) return 'screening dropped the party or your best tank/healer';
       if (N.cands.some((h) => !N.isParty.has(h.uid) && !g.includes(h.uid))) return 'screening kept a hero it should drop';
@@ -3572,11 +3573,11 @@
       cands = cands.filter((h) => isParty.has(h.uid) || guard.has(h.uid) || h.rarity >= minR || !cands.some((o) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= minR));
     }
     // your rule: once the account has a variety of Epic+ heroes (CFG.commonSkipEpic of them, of 3+ subclasses), a stored
-    // Common is fusion fodder, not a lineup candidate, unless it's your best tank or healer (roleGuards: the rarest and
-    // the highest-level of each, the ones the tank/healer catch-up brings in), which always stay candidates
+    // Common or Rare (rarity <= CFG.fodderMaxRarity) is fusion fodder, not a lineup candidate, unless it's your best tank
+    // or healer (roleGuards: the rarest and the highest-level of each, the ones the tank/healer catch-up brings in)
     const epic = cands.filter((h) => h.rarity >= 2);
     if (epic.length >= CFG.commonSkipEpic && new Set(epic.map((h) => h.subclassId)).size >= 3) {
-      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity > 0 || guard.has(h.uid));
+      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity > CFG.fodderMaxRarity || guard.has(h.uid));
     }
     // the screening pass (planPartyNow) can narrow the stored heroes to the ones that came close in single swaps
     if (opts.only) cands = cands.filter((h) => isParty.has(h.uid) || guard.has(h.uid) || opts.only.has(h.uid));
@@ -4961,7 +4962,10 @@
     }
     QUEST_PLAN = { at: Date.now(), todo: todo.map((q) => q.title), pick: best && { title: best.q.title, map: best.x.map, stage: best.x.stage, min: best.min } };
     if (!best) return null;
-    const rec = { id: best.q.id, title: best.q.title, map: best.x.map, stage: best.x.stage, min: Math.round(best.min), t: Date.now() };
+    const prev = advCfg('questFrom', null); // a chain of detours goes back to where the first one started
+    const from = prev && Date.now() - prev.t < 3 * 3600 * 1000 ? prev : { ...cur, t: Date.now() };
+    advSet('questFrom', from);
+    const rec = { id: best.q.id, title: best.q.title, map: best.x.map, stage: best.x.stage, min: Math.round(best.min), t: Date.now(), from: { map: from.map, stage: from.stage } };
     advSet('quest', rec);
     return { move: cur.map !== rec.map || cur.stage !== rec.stage, ...rec };
   }
@@ -5116,7 +5120,13 @@
   async function applyTravel(a, status) {
     const save = liveSave();
     if (save.dungeon) return 'in a dungeon';
-    if (save.atCamp && !CAMP_BY_US) return 'you are at the Camp';
+    if (save.atCamp) {
+      // a Camp you opened stays yours; one the optimizer opened (CAMP_BY_US, or a leave the town batch deferred) is left now
+      if (!CAMP_BY_US && !TOWN_LEAVE) return 'you are at the Camp';
+      CAMP_STAGE = null; TOWN_LEAVE = false; // no trip back to the old spot: the party is going somewhere else
+      try { await leaveCampNow(); } catch (_) { /* setStage below tells */ }
+      CAMP_BY_US = false;
+    }
     if (!a.manual && realWiped(save, a.map, a.stage)) return 'the party really wiped there lately';
     if (!save.atCamp && !inTown()) await waitBossClear(status);
     status(`Travelling to ${mapName(a.map)} ${a.stage}…`);
@@ -6748,6 +6758,33 @@
     } catch (e) { log('town watch', e); } finally { TOWN_SINCE = 0; TOWN_FIXING = false; }
   }
   setInterval(townWatch, 15000);
+  // A daily-quest detour ends the moment its quest is done: the party goes back to where the detour started (the spot
+  // travel had picked) instead of hunting the quest spot until the next Advisor pass (those can take 30-60 min).
+  // Reads the save only (no simulation); acts only while the party is out hunting, Auto is on and nothing is in a dungeon.
+  let QUEST_BACKING = false;
+  async function questWatch() {
+    const on = advCfg('quest', null);
+    if (!on || !on.from || QUEST_BACKING) return;
+    const s = liveSave();
+    if (!s || s.dungeon || autoPaused() || pausedWhy() || TAC_BUSY || inTown() || store().getState().atCamp) return;
+    const q = questList(s).find((x) => x.id === on.id);
+    if (q && !q.done) return;
+    const here = { map: s.lastHuntMap || s.mapId, stage: s.stage || 1 };
+    if (here.map !== on.map || here.stage !== on.stage) { advSet('quest', null); return; } // moved on already (you, or travel)
+    const back = on.from;
+    if ((back.map === here.map && back.stage === here.stage) || !(s.unlockedMaps || []).includes(back.map) || realWiped(s, back.map, back.stage)) { advSet('quest', null); advSet('questFrom', null); return; }
+    QUEST_BACKING = true;
+    try {
+      TRAVEL_AT = Date.now(); // a move resets the game's wipe counter: not a wipe
+      const r = await sendCmd({ type: 'setStage', mapId: back.map, stage: back.stage });
+      if (!r.error) {
+        advSet('quest', null); advSet('questFrom', null);
+        advSet('travel', { t: Date.now(), map: back.map, stage: back.stage });
+        forgeLogAdd(`Daily quest done (${on.title}): back to ${mapName(back.map)} ${back.stage}`);
+      }
+    } catch (e) { log('quest watch', e); } finally { QUEST_BACKING = false; }
+  }
+  setInterval(() => { questWatch().catch((e) => log('quest watch', e)); }, 30000);
   setInterval(() => { try { wipeWatch(); } catch (_) { /* carry on */ } }, 5000); // two numbers compared: no cost
   // Potions: the game's own trip back only fires when health potions run out (never mana), and its town restock
   // stops at your target (20). Below CFG.potLow of either, the optimizer finishes what the party is doing (the
