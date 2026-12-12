@@ -242,6 +242,11 @@
   };
   const lsGet = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (_) { return d; } };
   const lsSet = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+  // move speed's measured worth while hunting (calibrateMove): { sig, at, melee, ranged, per } or null (not measured yet)
+  const MOVE_KEY = 'sfOtim.moveE';
+  let MOVE_E = lsGet(MOVE_KEY, null);
+  const isMelee = (st) => (st.range || 0) < 3;
+  const moveE = (st) => (MOVE_E ? (isMelee(st) ? MOVE_E.melee : MOVE_E.ranged) : 0);
 
   // ------------------------------------------------------ error log (kept across reloads, for fixing later)
   // Every game action the game refused (with its reason and the command), every optimizer crash and every caught
@@ -838,6 +843,9 @@
       const xp = Math.max(0, ...rs.map((r) => (r.st.fx && r.st.fx.xp) || 0));
       const drop = Math.min(1, Math.max(0, ...rs.map((r) => r.st.dropBonus || 0)));
       s += Math.log(1 + xp) + CFG.dropWeight * Math.log(1 + drop);
+      // move speed, at its measured worth for this account (calibrateMove): walking time between kills. Same log
+      // units as damage, so faster heroes only win when the XP/h they add beats the damage (kill speed) they cost
+      if (MOVE_E) s += rs.reduce((a, r) => a + moveE(r.st) * Math.log(Math.max(0.1, r.st.move || 1)), 0);
     }
     return s + Math.log(Math.max(1e-6, dmg));
   }
@@ -5913,6 +5921,45 @@
    * the result would be Epic+ and the runes left still cover the party's next fusion.
    */
   /**
+   * Move speed, measured. A party that kills in one or two hits spends much of the hunt walking to the next monster,
+   * so speed is worth XP/h; how much depends on the account (kill speed, melee or ranged heroes, map). The game's own
+   * hunt sims measure it: each party hero in turn moves +100% faster (Light Feet ×10, nothing else changed), and the
+   * XP/h it adds over the log of its speed ratio is that hero's worth. Melee and ranged heroes are averaged apart
+   * (melee ones walk into contact). teamScore then counts worth × ln(move) per hero in the same log units as damage,
+   * so gear, traits and pets only trade damage for speed when the speed adds more XP/h than the lost damage costs.
+   * Noise (8 hunts of 15 min each, the same seeds for every variant) below 1% XP/h counts as nothing.
+   * Re-measured when the party, map or stage changes, or after 12 h.
+   */
+  const moveSig = (s) => [s.heroes.map((h) => h.uid).sort().join('.'), s.lastHuntMap, s.stage].join('|');
+  async function calibrateMove(say, force) {
+    const s = liveSave();
+    if (!s || s.heroes.length < 3 || s.dungeon || !GAME.X5 || (GAME.TRAITS && !GAME.TRAITS.pes_leves)) return null;
+    if (!force && MOVE_E && MOVE_E.sig === moveSig(s) && Date.now() - MOVE_E.at < 12 * 3600 * 1000) return null;
+    const seeds = Array.from({ length: 8 }, (_, i) => 2000 + i * 7919), secs = 900;
+    const opt = { map: s.lastHuntMap, stage: s.stage || 1, pts: Object.fromEntries(s.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }])), tacs: null };
+    const sim = await loadSim();
+    const runOn = async (sv) => { await sim.setSave(sv); return (await sim.farmMany([opt], seeds, secs))[0]; };
+    const base = clone(s); base.dungeon = null;
+    const fast = s.heroes.map((_, i) => { const sv = clone(base); const h = sv.heroes[i]; h.traits = [...(h.traits || []), ...Array.from({ length: 10 }, () => ({ id: 'pes_leves' }))]; return sv; });
+    const rs = await simTurn(() => eta(say, 'Measuring what move speed is worth while hunting…', 'farm', (1 + fast.length) * seeds.length,
+      async () => { const out = [await runOn(base)]; for (const v of fast) out.push(await runOn(v)); await sim.setSave(liveSave()); return out; }));
+    const b = rs[0];
+    if (!b || !(b.xph > 0)) return null;
+    const per = s.heroes.map((h, i) => {
+      const st0 = GAME.X5(s, h), st1 = GAME.X5(fast[i], fast[i].heroes[i]);
+      const dl = Math.log((st1.move || 1) / (st0.move || 1)), gain = Math.log(rs[i + 1].xph / b.xph);
+      return { name: h.name, melee: isMelee(st0), gain, e: dl > 0.05 && gain > 0.01 ? Math.min(1, gain / dl) : 0 };
+    });
+    const avg = (xs) => (xs.length ? xs.reduce((a, x) => a + x.e, 0) / xs.length : null);
+    const all = avg(per), mel = avg(per.filter((x) => x.melee)), rng = avg(per.filter((x) => !x.melee));
+    const was = MOVE_E;
+    MOVE_E = { sig: moveSig(s), at: Date.now(), melee: mel ?? all, ranged: rng ?? all, per: per.map((x) => ({ name: x.name, melee: x.melee, gainPct: +((Math.exp(x.gain) - 1) * 100).toFixed(1) })) };
+    lsSet(MOVE_KEY, MOVE_E);
+    const changed = !was || Math.abs(was.melee - MOVE_E.melee) > 0.02 || Math.abs(was.ranged - MOVE_E.ranged) > 0.02;
+    if (changed) LAST_SIG = ''; // gear is re-checked with the new value
+    return { changed, txt: `Move speed measured: twice as fast adds ${MOVE_E.per.map((x) => `${x.name} ${x.gainPct > 0 ? '+' : ''}${x.gainPct}%`).join(', ')} XP/h while hunting` };
+  }
+  /**
    * Pets. Below Legendary a pet only gives farm bonuses (XP, drops, gold, move speed; combat stats start at Legendary),
    * so they're valued by what they add to the hunt, with the game's caps (XP and drops at 70% for the party).
    *  1. the party carries the best three (moved with equipPet, works anywhere);
@@ -5923,11 +5970,19 @@
    */
   // farm bonuses, your order: drops first, then XP, then gold, then move speed
   const PET_W = { dropPct: 1, xpPct: 0.8, goldPct: 0.4, movePct: 0.25 };
-  function petFarm(save, assign) { // assign: heroUid -> pet (or null)
+  // eBy (heroUid -> measured move-speed worth, calibrateMove): a pet's move speed counts for the hero carrying it, in
+  // XP/h terms (weighted like XP); Legendary+ pets' move speed is already in their combat value (teamValue)
+  function petFarm(save, assign, eBy) { // assign: heroUid -> pet (or null)
     const t = { xpPct: 0, dropPct: 0, goldPct: 0, movePct: 0 };
-    for (const h of save.heroes) { const p = assign[h.uid]; if (!p) continue; const st = GAME.petStats(p.speciesId, p.rarity) || {}; for (const k of Object.keys(t)) t[k] += st[k] || 0; }
+    let mv = 0;
+    for (const h of save.heroes) {
+      const p = assign[h.uid]; if (!p) continue;
+      const st = GAME.petStats(p.speciesId, p.rarity) || {};
+      for (const k of Object.keys(t)) t[k] += st[k] || 0;
+      if (eBy && p.rarity < 3) mv += PET_W.xpPct * (eBy[h.uid] || 0) * Math.log(1 + (st.movePct || 0));
+    }
     t.xpPct = Math.min(t.xpPct, 0.7); t.dropPct = Math.min(t.dropPct, 0.7);
-    return Object.keys(t).reduce((a, k) => a + PET_W[k] * Math.log(1 + t[k]), 0);
+    return Object.keys(t).reduce((a, k) => a + (k === 'movePct' && eBy ? 0 : PET_W[k] * Math.log(1 + t[k])), 0) + mv;
   }
   const petOne = (p, r) => { const st = GAME.petStats(p.speciesId, r ?? p.rarity) || {}; return Object.keys(PET_W).reduce((a, k) => a + PET_W[k] * (st[k] || 0), 0)
     + ((r ?? p.rarity) >= 3 ? 0.5 * Object.entries(st).filter(([k]) => !(k in PET_W)).reduce((a, [, v]) => a + v, 0) : 0); };
@@ -5956,7 +6011,9 @@
       }
       return cg.get(k);
     };
-    const total = (a) => petFarm(s, a) + s.heroes.reduce((acc, h) => acc + combat(h, a[h.uid]), 0);
+    let eBy = null;
+    if (MOVE_E) { eBy = {}; for (const h of s.heroes) { try { eBy[h.uid] = moveE(GAME.X5(s, h)); } catch (_) { eBy[h.uid] = 0; } } }
+    const total = (a) => petFarm(s, a, eBy) + s.heroes.reduce((acc, h) => acc + combat(h, a[h.uid]), 0);
     // each hero × Legendary+ pet value is a full gear fit: worked out one at a time first, so the page never freezes
     for (const h of s.heroes) for (const p of pool) if (p && p.rarity >= 3 && !cg.has(h.uid + '|' + p.uid)) { combat(h, p); await yieldNow(); }
     for (let k = 0; k < 6; k++) {
@@ -6381,6 +6438,10 @@
         } catch (e) { parts.push('Depths skipped: ' + gameMsg(e.message)); advSet('depthsWait', Date.now() + 3600 * 1000); }
         if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       }
+      // 1c) what move speed is worth for this party here (gear, traits and pets use it); a few minutes of sims
+      if (advCfg('moveCal', true) && !liveSave().dungeon) {
+        try { const m = await calibrateMove(say, false); if (m && m.changed) parts.push(m.txt); } catch (e) { log('move speed', e); }
+      }
       // 2) lineup: re-plans the party when heroes, storage or levels changed (new hero from a chest, egg, fusion…)
       const rosterSig = advSig(liveSave()).split('|').slice(0, 2).join('|');
       if (!PARTY || rosterSig !== ADV_PARTY_SIG) {
@@ -6665,7 +6726,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
