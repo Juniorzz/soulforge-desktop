@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.24
+// @version      3.101.25
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.24'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.25'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6988,7 +6988,7 @@
         if (TRAVEL.action) {
           const err = await applyTravel(TRAVEL.action, say);
           parts.push(err ? `Travel skipped: ${err}` : `Travel: ${mapName(TRAVEL.action.map)} ${TRAVEL.action.stage} · ${TRAVEL.action.why}`);
-          if (!err) { TRAVEL.cur = { map: TRAVEL.action.map, stage: TRAVEL.action.stage }; TRAVEL.action = null; }
+          if (!err) { advSet('pushing', TRAVEL.action.push ? { map: TRAVEL.action.map, stage: TRAVEL.action.stage, t: Date.now() } : null); TRAVEL.cur = { map: TRAVEL.action.map, stage: TRAVEL.action.stage }; TRAVEL.action = null; }
         }
       }
       // safety net for a hero who just joined to level: if no map is safe with them, swap back and wait a day
@@ -7128,9 +7128,34 @@
     }
   }
   setInterval(() => { potionWatch().catch((e) => log('potions', e)); }, 30000);
+  // a push in progress (travel went to the frontier for an easy boss): the moment that boss falls, the next step is
+  // decided right away (the same travel plan), instead of farming the cleared stage until the next full check (up to
+  // 10 min of alpha-only rolls with the game's auto-advance off). Not while a hero levels or a quest detour runs.
+  let PUSH_BUSY = false;
+  async function pushNext() {
+    const P = advCfg('pushing', null), s = liveSave();
+    if (!P || !s || PUSH_BUSY || ADV_RUNNING || BUSY || s.dungeon) return;
+    if (Date.now() - P.t > 6 * 3600 * 1000 || s.lastHuntMap !== P.map) { advSet('pushing', null); return; }
+    if (((s.stageProgress || {})[P.map] || 0) < P.stage) return; // that boss isn't beaten yet
+    advSet('pushing', null);
+    // (a quest detour moves the party off the push map, which ends the push above)
+    if (!advCfg('travel', true) || travelHeldByUser(s) || advCfg('leveling', null)) return; // the full check decides
+    PUSH_BUSY = true; BUSY = true; window.__sfoWork = true; setBtn();
+    try {
+      TRAVEL = await planTravel(doing);
+      const a = TRAVEL.action;
+      if (a) {
+        const err = await applyTravel(a, doing);
+        const msg = err ? `Travel skipped: ${err}` : `Travel: ${mapName(a.map)} ${a.stage} · ${a.why} (right after the boss)`;
+        forgeLogAdd(msg); doing(msg);
+        if (!err) { advSet('pushing', a.push ? { map: a.map, stage: a.stage, t: Date.now() } : null); TRAVEL.cur = { map: a.map, stage: a.stage }; TRAVEL.action = null; }
+      }
+    } catch (e) { log('push', e); } finally { PUSH_BUSY = false; BUSY = false; window.__sfoWork = false; setBtn(); }
+  }
   function advisorTick() {
     const s = liveSave();
     if (!s || !document.documentElement.classList.contains('sfo-in') || autoPaused()) return;
+    if (advCfg('pushing', null)) pushNext().catch((e) => log('push', e));
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
