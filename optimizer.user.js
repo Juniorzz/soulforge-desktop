@@ -5426,7 +5426,7 @@
     }
     // the game climbs floor after floor on its own until the party loses (it can take hours): nothing waits for it.
     // The Advisor doesn't run during a dungeon; the first cycle after it ends wraps up (depthsDone).
-    advSet('depthsRun', { t: Date.now(), f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
+    advSet('depthsRun', { t: Date.now(), day: dayKey(), f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
     parts.push(`Depths: climbing from floor ${f0 + 1}${swapped ? ` with ${c.name} (${c.names.join(', ')})` : ''}; sims cleared ${c.median >= CFG.depthsMaxGain ? `${CFG.depthsMaxGain}+` : c.median} floor${c.median > 1 ? 's' : ''}`);
     CAMP_BY_US = false;
   }
@@ -7238,6 +7238,15 @@
     const s = liveSave();
     if (!s || !document.documentElement.classList.contains('sfo-in') || autoPaused()) return;
     if (advCfg('pushing', null) || PUSH_SUB) pushNext().catch((e) => log('push', e));
+    // daily first (your rule): a Depths climb started after yesterday's rolls (it can last hours) ends at the game's day
+    // reset once the new rolls open for a hero who needs a fragment. A reload ends it the way the game closes a run
+    // (floors kept, no penalty); the climb resumes after the rolls. Only the Depths, never a daily dungeon.
+    const dr = advCfg('depthsRun', null);
+    if (dr && dr.day && dr.day !== dayKey() && s.dungeon && fragWanted(s).length && advCfg('depthsResetDay', '') !== dayKey()) {
+      advSet('depthsResetDay', dayKey());
+      forgeLogAdd("Depths climb ended at the day reset: today's class-fragment rolls come first (a reload ends it with no penalty, floors kept)");
+      setTimeout(() => location.reload(), 1500);
+    }
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
