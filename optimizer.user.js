@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.13
+// @version      3.101.14
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.13'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.14'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -426,7 +426,8 @@
     ['refine cost (curve)', /=e=>1\+\.04\*Math\.max\(0,e-3\)\*\*2/],
     ['ascension cost', /Math\.round\(400\*n\*n\*[\w$]+\(t\.reqLevel\)\)/],
     ['ore price', /let r=60\*t;return n\.gold<r/],
-    ['transfer rule', /n=\.5\)\{let r=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,n\*[\w$]+\(e\.stars\?\?0\),10\)\),i=Math\.max\(t\.refine,Math\.min\(10\+r,/],
+    // since 12/12 the ★ part halves for every rarity step past the first (refine unchanged)
+    ['transfer rule', /=\(e,t\)=>Math\.max\(0,t\.rarity-e\.rarity-1\)[\s\S]{0,300}?n=\.5\)\{let r=n\*\.5\*\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\)/],
     ['reforge cost', /dust:Math\.round\(6\*\(1\+t\.reqLevel\/6\)\*\(1\+e\.rarity\)\),gold:Math\.round\(40\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\)\)/],
     ['boss simulation', /function [\w$]+\(e,t,n\)\{let r=new [\w$]+\(e,t,n,!0\);for\(;;\)\{let e=r\.step\(\);if\(e\)return e\}\}/],
     ['protected refine Dust cost', /return Math\.round\(4\*n\*n\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\*\.5\)\)\}const [\w$]+=e=>\([\w$]+\[e\.refine\]\?\?0\)<1/],
@@ -509,7 +510,7 @@
     await t('bag cleanup plan', () => { planClean(s, roles); return null; });
     await t('gear target', () => { const g = gearTarget(s); return g && g.pieces ? null : 'no pieces found'; });
     await t('item prices (selling, market)', async () => {
-      const it = s.bag[0] || worn[0]; if (!it) return null;
+      const it = [...s.bag, ...worn].find((x) => GAME.B[x.defId] && SLOTS.includes(GAME.B[x.defId].slot) && !/^traje/.test(x.defId)); if (!it) return null; // costumes have no value
       const sim = await loadSim();
       const v = await sim.call(`self.__sfoVal(${JSON.stringify([it])})`);
       return v && v[0] && v[0].gold > 0 ? null : "the items' reference value wasn't found";
@@ -595,7 +596,11 @@
       if (pk(c) !== k0 || hk(c) !== s0) return 'gold, kills or a new stored hero change a key (reuse would never help)';
       return null;
     });
-    await t('refine transfer math', () => { const r = transferResult({ refine: 10, stars: 1 }, { refine: 0, stars: 0 }); return r.refine > 0 ? null : 'result is empty'; });
+    await t('refine transfer math', () => {
+      const r = transferResult({ refine: 10, stars: 1 }, { refine: 0, stars: 0 }); if (!(r.refine > 0)) return 'result is empty';
+      const st = [1, 2, 3, 4, 5, 6].map((rb) => transferResult({ rarity: 0, refine: 0, stars: 10 }, { rarity: rb, refine: 0, stars: 0 }).stars).join(',');
+      return st === '6,4,2,1,1,0' ? null : `Common ★10 transfers as ★${st}, the patch note says 6,4,2,1,1,0`;
+    });
     await t('game rules and commands', () => (GAME_RISK ? GAME_RISK : null));
     const res = { key, at: Date.now(), ok: ok.length, fails };
     lsSet('sfo.selfTest', res);
@@ -1659,8 +1664,11 @@
   const refCap = () => Math.max(CFG.forgeMaxRefine, CFG.forgeMaxRefineSafe);
   const starVal = (n) => n + n * (n + 1) / 2;
   const invLvl = (f, v, max) => { let r = 0; while (r < max && f(r + 1) <= v + 1e-9) r++; return r; };
+  // the game's Transfer (since 12/12): half the refine value; the ★ value halves again for every rarity step past the
+  // first (Common ★10 → Rare ★6, Epic ★4, Legendary ★2, Immortal ★1, Arcane ★1, Divine ★0)
   const transferResult = (a, b) => {
-    const stars = Math.max(b.stars || 0, invLvl(starVal, 0.5 * starVal(a.stars || 0), 10));
+    const sf = 0.5 * 0.5 ** Math.max(0, (b.rarity || 0) - (a.rarity || 0) - 1);
+    const stars = Math.max(b.stars || 0, invLvl(starVal, sf * starVal(a.stars || 0), 10));
     const refine = Math.max(b.refine || 0, Math.min(10 + stars, invLvl(refVal, 0.5 * refVal(a.refine || 0), 20)));
     const have = new Set((b.effects || []).map((e) => e.asc).filter(Boolean));
     const effects = [...(b.effects || []), ...(a.effects || []).filter((e) => e.asc && e.asc <= stars && !have.has(e.asc))];
