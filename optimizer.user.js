@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.22
+// @version      3.101.23
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.22'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.23'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6897,7 +6897,11 @@
           const s3 = liveSave();
           // after a poor run: both the wait and a stronger party; otherwise the wait (sims are a minute of CPU)
           const waited = Date.now() > advCfg('depthsWait', 0), stronger = !advCfg('depthsSig', '') || advCfg('depthsSig', '') !== depthsSig(s3);
-          if (s3.heroes.length >= 3 && (manual || (advCfg('depthsPoor', 0) ? waited && stronger : waited))) {
+          // fragments first (your rule): a climb can last hours and its kills roll no class fragments, while today's 200
+          // rolls are lost at midnight. The floors stay 14 days, so the Depths wait until the rolls are used up
+          const fragOn = fragWanted(s3).length > 0;
+          if (fragOn && !manual && advCfg('depthsFragNote', '') !== dayKey()) { advSet('depthsFragNote', dayKey()); parts.push("Depths wait: today's class-fragment rolls come first (the climb rolls none)"); }
+          if (s3.heroes.length >= 3 && (manual || (!fragOn && (advCfg('depthsPoor', 0) ? waited && stronger : waited)))) {
             const D = await planDepths(say);
             if (D.pick) await runDepths(D, parts, say);
             else if (D.why) advSet('depthsWait', Date.now() + 15 * 60 * 1000); // a leveler in the party: the planner's lineups next time
