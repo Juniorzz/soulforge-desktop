@@ -6916,7 +6916,15 @@
           // rolls are lost at midnight. The floors stay 14 days, so the Depths wait until the rolls are used up
           const fragOn = fragWanted(s3).length > 0;
           if (fragOn && !manual && advCfg('depthsFragNote', '') !== dayKey()) { advSet('depthsFragNote', dayKey()); parts.push("Depths wait: today's class-fragment rolls come first (the climb rolls none)"); }
-          if (s3.heroes.length >= 3 && (manual || (!fragOn && (advCfg('depthsPoor', 0) ? waited && stronger : waited)))) {
+          // then leveling (your call): after the rolls the evening goes to the hero being leveled, and the Depths wait
+          // until nobody is (one cycle after the rolls lets the leveling step decide first). Unless gold is short: the
+          // gear plan needs more than you hold (its elevations), and the Depths pay a lot of gold, so they go first, even
+          // mid-leveling (the climb takes the planner's lineup without the leveler and puts the leveling party back)
+          const gtD = gearTarget(s3, 5), goldShort = !!(gtD && gtD.gold > (s3.gold || 0) - CFG.forgeReserve);
+          const lvlDecided = Date.now() - advCfg('levelCheckedNoFrag', 0) < (2 * CFG.advFullEverySec + 15 * 60) * 1000;
+          const levelFirst = !fragOn && !goldShort && (!!advCfg('leveling', null) || !lvlDecided);
+          if (levelFirst && !manual && advCfg('depthsLevelNote', '') !== dayKey()) { advSet('depthsLevelNote', dayKey()); parts.push(`Depths wait: ${advCfg('leveling', null) ? `${advCfg('leveling', null).name} levels first` : 'the leveling step decides first'} (the Depths go first only when gold is short)`); }
+          if (s3.heroes.length >= 3 && (manual || (!fragOn && !levelFirst && (advCfg('depthsPoor', 0) ? waited && stronger : waited)))) {
             const D = await planDepths(say);
             if (D.pick) await runDepths(D, parts, say);
             else if (D.why) advSet('depthsWait', Date.now() + 15 * 60 * 1000); // a leveler in the party: the planner's lineups next time
@@ -6963,6 +6971,7 @@
         try { levelingNew = await autoLineup(parts, say); } catch (e) { parts.push('Lineup skipped: ' + gameMsg(e.message)); }
       }
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
+      if (!fragWanted(liveSave()).length) advSet('levelCheckedNoFrag', Date.now()); // the Depths step reads it (leveling first)
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
       let levelHold = false;
       if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
