@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.19
+// @version      3.101.20
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.19'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.20'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3649,7 +3649,10 @@
     const sim = (h) => {
       const c = JSON.parse(JSON.stringify(h));
       c.__realLevel = h.baseLevel;
-      if (!isParty.has(h.uid) && h.baseLevel < level) { c.baseLevel = level; c.baseXp = 0; c.skillPts = {}; c.__sim = true; }
+      // a stored hero far below the party is scored as if leveled to it (and has to level before joining); one within
+      // CFG.levelGap is ready as they are, scored at their real level (Ninja Lv 67 beside Lv 71 heroes joins right away,
+      // instead of every lineup with them waiting on a leveling that a few levels don't need)
+      if (!isParty.has(h.uid) && h.baseLevel < level - CFG.levelGap) { c.baseLevel = level; c.baseXp = 0; c.skillPts = {}; c.__sim = true; }
       return c;
     };
     let cands = [...party, ...(save.roster || [])].filter((h) => GAME.F[h.classId]).map(sim);
