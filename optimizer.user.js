@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.11
+// @version      3.101.12
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.11'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.12'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -539,6 +539,17 @@
       const N = partyLineups(s, roles, { only: new Set() });
       if (!s.heroes.every((h) => has(N, h.uid)) || !g.every((u) => has(N, u))) return 'screening dropped the party or your best tank/healer';
       if (N.cands.some((h) => !N.isParty.has(h.uid) && !g.includes(h.uid))) return 'screening kept a hero it should drop';
+      return null;
+    });
+    // your rule: a far-behind tank/healer is brought in (or kept in) to level only when content needs one
+    await t('tank/healer catch-up rule', () => {
+      const K = { uid: -1, classId: 'knight' }, D1 = { uid: -2, classId: 'x' }, D2 = { uid: -3, classId: 'y' }, D3 = { uid: -4, classId: 'z' };
+      const L = (hs, wipes, wins, inc = []) => ({ vs: { heroes: hs }, hunt: { wipes, xph: 1 }, boss: { wins, runs: 10 }, inc });
+      const P = (cur, ...f) => ({ cur, finals: [cur, ...f] });
+      if (supportNeeded(P(L([K, D1, D2], 0, 10), L([D1, D2, D3], 0, 10)), 'tank', {})) return 'a tank counts as needed though a lineup without one does as well';
+      if (!supportNeeded(P(L([K, D1, D2], 0, 10), L([D1, D2, D3], 3, 10)), 'tank', {})) return "a tank doesn't count as needed though the party wipes without one";
+      if (!supportNeeded(P(L([D1, D2, D3], 0, 5), L([K, D1, D2], 0, 10, [K])), 'tank', {})) return "a tank doesn't count as needed though it wins the boss 10/10 vs 5/10";
+      if (supportNeeded(P(L([D1, D2, D3], 0, 7), L([K, D1, D2], 0, 8, [K])), 'tank', {})) return 'a tank counts as needed for one more boss win in 10';
       return null;
     });
     // lineup score reuse: a key must change whenever what a fast score reads changes (else a stale score is reused),
@@ -6260,7 +6271,8 @@
       let f = null;
       const carry = carrySet();
       // trait carriers first as the main (they climb toward the party's rarity), never as fodder
-      for (const m of [...spare].sort((a, b) => a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
+      // your best tank and healer climb first (toward Legendary+), then the rest from the lowest rarity up
+      for (const m of [...spare].sort((a, b) => guard.has(b.uid) - guard.has(a.uid) || a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
         let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && hasTwin(save, p, new Set([m.uid]))); } catch (_) { continue; }
         // partners of one subclass can't use each other as the twin that stays
         { const picked = []; for (const p of pool.sort((a, b) => a.baseLevel - b.baseLevel)) if (hasTwin(save, p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
@@ -6479,6 +6491,14 @@
       }
     }
     const P = PARTY, c = P.cur;
+    if (L && (L.why === 'support' || (!L.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles()))))) {
+      const role = roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles());
+      if (!supportNeeded(P, role, loadRoles())) {
+        advSet('leveling', null);
+        parts.push(`${L.name} no longer held in the party to level: no content needs a ${role === 'tank' ? 'tank' : 'healer'} right now (the faster lineup can come back)`);
+        L = null;
+      }
+    }
     const fresh = (f) => f.out.every((h) => live.heroes.some((x) => x.uid === h.uid)) && f.inc.every((h) => (live.roster || []).some((x) => x.uid === h.uid));
     // faster hunting never at the cost of bosses: a lineup that wins fewer boss fights (no tank to hold it…) isn't better
     const better = (f) => f.hunt && c.hunt && f.hunt.xph > c.hunt.xph * 1.03 && f.hunt.wipes <= c.hunt.wipes && (!f.boss || !c.boss || f.boss.wins / Math.max(1, f.boss.runs) >= c.boss.wins / Math.max(1, c.boss.runs));
@@ -6490,7 +6510,7 @@
     // per swap, and they level (spare heroes' training first, then an easier spot) before the next one comes
     const oneNew = (f) => f.sims.length <= 1;
     // a lineup whose low hero is brought in: train them, swap, and mark them as the hero being leveled
-    const join = async (f, note) => {
+    const join = async (f, note, why) => {
       const want = simUids(f);
       if (want.length) await train(want, parts, say); // spare heroes' training first: instant levels for gold
       say(`Swapping in ${swapText(f)}${want.length ? ' to level up' : ''}…`);
@@ -6499,7 +6519,7 @@
       const hero = f.inc.find((h) => h.uid === want[0]);
       const lv = (liveSave().heroes.find((h) => h.uid === want[0]) || {}).baseLevel;
       if (lv != null && lv >= P.level) { parts.push(`New lineup: ${swapText(f)} (${note}; caught up by level transfer)`); return null; }
-      advSet('leveling', { uid: want[0], name: hero.name, target: P.level, until: Date.now() + 72 * 3600 * 1000 });
+      advSet('leveling', { uid: want[0], name: hero.name, target: P.level, until: Date.now() + 72 * 3600 * 1000, why: why || '' });
       parts.push(`New lineup: ${swapText(f)} (${note}; ${hero.name} levels up from Lv ${lv} to ${P.level} while playing)`);
       return { uid: want[0], name: hero.name };
     };
@@ -6511,7 +6531,7 @@
       const checked = P.finals.slice(1).filter((f) => ok(f) && fitsTemplate(f.vs.heroes, roles, tpl) && f.hunt)
         .sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (b.hunt.xph - a.hunt.xph))[0];
       const fit = checked || (P.ranked || []).filter((r) => !r.cur && r.uids && ok(r) && fitsTemplate(r.uids.map(heroOf).filter(Boolean), roles, tpl)).sort((a, b) => b.t - a.t)[0];
-      if (fit) return join(fit, `your party roles: ${tpl.slice(0, live.heroes.length).map((r) => TPL_NAME[r]).join(' · ')}`);
+      if (fit) return join(fit, `your party roles: ${tpl.slice(0, live.heroes.length).map((r) => TPL_NAME[r]).join(' · ')}`, 'roles');
     }
     const cands = P.finals.slice(1).filter((f) => f.inc.length && fresh(f) && better(f) && keepsLeveler(f) && !(f.invest && f.invest.length));
     const now = cands.find((f) => !f.sims.length);
@@ -6526,17 +6546,33 @@
     // of each you own stays within CFG.supportGap levels of the party. One that fell behind joins in place of the hero
     // whose absence costs the least, levels up, then the fastest farming lineup is free to come back.
     const sup = supportNeed(live, roles, block);
-    if (sup) {
+    if (sup && supportNeeded(P, sup.role, roles)) {
       const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === sup.h.uid && fresh(r) && keepsLeveler(r)
         && !['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === r.out[0].uid) || {}, roles))).sort((a, b) => b.t - a.t)[0];
-      if (f) return join(f, `${sup.h.name} is your best ${sup.role === 'tank' ? 'tank' : 'healer'} and was ${sup.gap} levels behind: harder content needs them ready`);
+      if (f) return join(f, `${sup.h.name} is your best ${sup.role === 'tank' ? 'tank' : 'healer'} and was ${sup.gap} levels behind: the real checks show the party needs one`, 'support');
     }
     // 3. bringing in a low-level hero costs the party strength for the whole time they level (Lv 26→39 is ~10M XP,
     // about a day): only worth it for a big, lasting gain at their target level, not a 3% one
     let later = cands.find((f) => f.sims.length && oneNew(f) && f.hunt.xph >= c.hunt.xph * (1 + CFG.investMinGain) && !blocked(f));
     if (!later) { const fp = await futurePick(P, live, block, say); if (fp) later = fp.f; }
     if (!later) return null;
-    return join(later, 'stronger once they catch up');
+    return join(later, 'stronger once they catch up', 'future');
+  }
+  /** Your rule: a tank or healer far behind is brought in to level only when content needs one, so their leveling isn't
+   *  wasted if a better one comes along. Needed = a checked lineup with that role (the real combat checks of the party
+   *  plan, the current party included, stored heroes simulated at the party's level) does clearly better at the hard
+   *  parts than the best checked lineup without one: fewer wipes while hunting, or the stage boss won 2+ times more in
+   *  10, or won comfortably (CFG.travelBossWin) where none without one does. */
+  function supportNeeded(P, role, roles) {
+    if (!P || !P.cur || !P.cur.hunt) return false;
+    const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
+    const opts = [P.cur, ...P.finals.slice(1)].filter((x) => x.hunt && x.vs);
+    const has = (x) => x.vs.heroes.some((h) => roleOf(h, roles) === role);
+    const withR = opts.filter(has), without = opts.filter((x) => !has(x));
+    if (!withR.length) return false;
+    if (!without.length) return true; // every checked lineup has one: nothing shows the party doing without
+    const wipes0 = Math.min(...without.map((x) => x.hunt.wipes)), rate0 = Math.max(...without.map(rate));
+    return withR.some((x) => x.hunt.wipes < wipes0 || rate(x) >= rate0 + 0.2 || (rate(x) >= CFG.travelBossWin && rate0 < CFG.travelBossWin));
   }
   /** The best tank or healer you own (rarest, then highest level) when none is in the party and they're more than
    *  CFG.supportGap levels below the party's middle hero: the one furthest behind first. */
