@@ -3526,14 +3526,15 @@
       cands = cands.filter((h) => isParty.has(h.uid) || h.rarity >= minR || !cands.some((o) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= minR));
     }
     // your rule: once the account has a variety of Epic+ heroes (CFG.commonSkipEpic of them, of 3+ subclasses), a stored
-    // Common is fusion fodder, not a lineup candidate, unless it's the only tank or the only healer you have
+    // Common is fusion fodder, not a lineup candidate, unless it's your best tank or healer (roleGuards: the rarest and
+    // the highest-level of each, the ones the tank/healer catch-up brings in), which always stay candidates
+    const guard = new Set(roleGuards());
     const epic = cands.filter((h) => h.rarity >= 2);
     if (epic.length >= CFG.commonSkipEpic && new Set(epic.map((h) => h.subclassId)).size >= 3) {
-      const onlyOf = (h) => { const r = roleOf(h, roles); return (r === 'tank' || r === 'heal') && !cands.some((o) => o.uid !== h.uid && roleOf(o, roles) === r); };
-      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity > 0 || onlyOf(h));
+      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity > 0 || guard.has(h.uid));
     }
     // the screening pass (planPartyNow) can narrow the stored heroes to the ones that came close in single swaps
-    if (opts.only) cands = cands.filter((h) => isParty.has(h.uid) || opts.only.has(h.uid));
+    if (opts.only) cands = cands.filter((h) => isParty.has(h.uid) || guard.has(h.uid) || opts.only.has(h.uid));
     const roleKey = (hs) => hs.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
     const want = roleKey(party), noHeal = want.split(',').filter((r) => r && r !== 'heal').join(','), noTank = want.split(',').filter((r) => r && r !== 'tank').join(',');
     const lineups = [], tpl = partyTemplate(), need = tpl ? tplNeed(tpl, size) : {};
@@ -3637,21 +3638,30 @@
     // traits, books, skill points) keeps the score it got within the last CFG.lineupReuseH hours, for the same party,
     // roles, focus and options. A fusion or a new hero then only costs the lineups it touches. The finalists are
     // always scored again, fresh, before the real combat check. Only light records are kept (no save copy per lineup).
-    const ck = JSON.stringify([party.map((h) => h.uid), roles, focus, !!opts.keepRoles, !!opts.equalWeapon, !!opts.fastOnly]);
-    if (!LINEUP_CACHE || LINEUP_CACHE.k !== ck) LINEUP_CACHE = { k: ck, m: new Map() };
+    // the key holds everything a fast score depends on besides the lineup's own heroes: the party (who and their pets,
+    // which follow the slot), roles, focus, options, the map and stage (monsters), and move speed's measured worth.
+    // Each kind of plan (this map, each "Who's useful" map) keeps its own bucket; the 6 most recently used stay.
+    const ck = JSON.stringify([party.map((h) => h.uid + ':' + (h.petUid ?? '')), roles, focus, !!opts.keepRoles, !!opts.equalWeapon, !!opts.fastOnly,
+      save.mapId, save.lastHuntMap, save.stage, MOVE_E ? [MOVE_E.melee, MOVE_E.ranged] : null]);
+    if (!LINEUP_CACHE) LINEUP_CACHE = new Map();
+    let bucket = LINEUP_CACHE.get(ck);
+    if (bucket) LINEUP_CACHE.delete(ck); else bucket = { m: new Map() };
+    LINEUP_CACHE.set(ck, bucket); // most recent last
+    while (LINEUP_CACHE.size > 6) LINEUP_CACHE.delete(LINEUP_CACHE.keys().next().value);
+    const LC = bucket;
     const now = Date.now(), maxAge = CFG.lineupReuseH * 3600 * 1000;
-    for (const [k, v] of LINEUP_CACHE.m) if (now - v.at > maxAge) LINEUP_CACHE.m.delete(k);
+    for (const [k, v] of LC.m) if (now - v.at > maxAge) LC.m.delete(k);
     const hsig = (h) => [h.uid, h.rarity, h.baseLevel, h.subclassId, h.element, (h.traits || []).map((t) => t.id + (t.el || '')).join('+'),
       JSON.stringify(h.skillBooks || {}), JSON.stringify(h.skillPts || {}), h.petUid ?? ''].join(':');
     let reused = 0;
     // one lineup's fast score (light record), from the reuse cache when its heroes are unchanged; null if it can't be scored
     const fastScore = async (lu) => {
-      const key = lu.map(hsig).join('|'), hit = LINEUP_CACHE.m.get(key);
+      const key = lu.map(hsig).join('|'), hit = LC.m.get(key);
       if (hit) { reused++; return { ...hit.r, lineup: lu }; }
       try {
         const { vs, ...light } = await score(lu);
         light.uids = vs.heroes.map((h) => h.uid);
-        LINEUP_CACHE.m.set(key, { at: now, r: light });
+        LC.m.set(key, { at: now, r: light });
         await yieldNow(); // one lineup at a time, so the game never stalls
         return { ...light, lineup: lu };
       } catch (e) { log('party planner: lineup skipped', e); return null; }
@@ -3679,7 +3689,7 @@
         if (i % 4 === 3 || i === swaps.length - 1) status(`Screening ${stored.length} stored heroes… (${i + 1}/${swaps.length})`, 0.15 * CFG.progScoreShare * (i + 1) / swaps.length);
       }
       screenLus = swaps.map((x) => x.lu);
-      const keep = new Set(swaps.filter((x) => x.t >= best.get(x.mix) - CFG.screenMargin).map((x) => x.c.uid));
+      const keep = new Set([...swaps.filter((x) => x.t >= best.get(x.mix) - CFG.screenMargin).map((x) => x.c.uid), ...roleGuards()]);
       const narrowed = partyLineups(save, roles, { ...opts, only: keep });
       screened = `screened ${stored.length} stored heroes down to ${keep.size} (${lineups.length.toLocaleString('en-US')} → ${narrowed.lineups.length.toLocaleString('en-US')} lineups)`;
       log('party planner:', screened);
@@ -3693,7 +3703,7 @@
     }
     // only the lineups that still exist stay cached (heroes fused away or sold drop out)
     const seen = new Set([...lineups, ...screenLus].map((l) => l.map(hsig).join('|'))); // screening swaps too: the next plan reuses them
-    for (const k of [...LINEUP_CACHE.m.keys()]) if (!seen.has(k)) LINEUP_CACHE.m.delete(k);
+    for (const k of [...LC.m.keys()]) if (!seen.has(k)) LC.m.delete(k);
     const cur = res.find((r) => !r.inc.length);
     if (!cur) throw new Error("couldn't score the current party");
     res.sort((a, b) => b.t - a.t);
@@ -3758,7 +3768,7 @@
   }
 
   let PARTY = null;
-  let LINEUP_CACHE = null; // fast-pass lineup scores reused across plans (planPartyNow)
+  let LINEUP_CACHE = null; // fast-pass lineup scores reused across plans (planPartyNow): Map(plan key -> { m: lineup -> score })
   async function doPartyPlan() {
     if (BUSY) return;
     BUSY = true;
