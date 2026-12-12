@@ -3258,6 +3258,10 @@
   (async () => {
     for (let i = 0; i < 120 && !liveSave(); i++) await sleep(1000); // wait for the game to connect
     await sleep(3000);
+    // a reload in the middle of an errand leaves the party at the Camp (or in town) with nobody marked as having taken
+    // it there: with no click from you since the load, it's the optimizer's, so its steps leave it as usual (else it
+    // waits there for the whole Advisor pass, earning nothing)
+    try { const sv = liveSave(); if (sv && !sv.dungeon && !USER_INPUT_AT && (store().getState().atCamp || inTown())) { CAMP_BY_US = true; CAMP_STAGE = { map: sv.lastHuntMap, stage: sv.stage }; } } catch (_) { /* carry on */ }
     autoTick();
     setInterval(autoTick, CFG.autoEverySec * 1000);
     setTimeout(forgeTick, 60000);
@@ -5122,7 +5126,7 @@
     if (save.dungeon) return 'in a dungeon';
     if (save.atCamp) {
       // a Camp you opened stays yours; one the optimizer opened (CAMP_BY_US, or a leave the town batch deferred) is left now
-      if (!CAMP_BY_US && !TOWN_LEAVE) return 'you are at the Camp';
+      if ((!CAMP_BY_US && !TOWN_LEAVE) || (!a.manual && Date.now() - USER_INPUT_AT < CFG.townIdleSec * 1000)) return 'you are at the Camp';
       CAMP_STAGE = null; TOWN_LEAVE = false; // no trip back to the old spot: the party is going somewhere else
       try { await leaveCampNow(); } catch (_) { /* setStage below tells */ }
       CAMP_BY_US = false;
