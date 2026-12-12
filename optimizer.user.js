@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.26
+// @version      3.101.27
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.26'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.27'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5578,11 +5578,16 @@
     for (let k = 0; k < 8; k++) {
       s = liveSave();
       if (advCfg('craftDay', '') === dayKey() || s.bag.length >= bagCap(s) || (!dry && Date.now() < advCfg('craftNext', 0))) break;
+      // choosing scores ~150 rolls (~45 s): the party hunts meanwhile instead of standing at the Camp an earlier errand
+      // opened (the town batch brings it back for the next town-only step)
+      if (!dry) { say(k ? 'Workshop: choosing the next piece…' : 'Workshop: choosing a piece…'); await huntWhileThinking(60000); }
       const best = await pick(s);
       if (!best || best.g < Math.log(1 + CFG.craftMinGain)) { if (!dry) advSet('craftNext', Date.now() + 6 * 3600 * 1000); break; }
       if (dry) { parts.push({ map: best.m, piece: GAME.B[best.v.defId].name, hero: best.hero.name, ev: +(best.ev * 100).toFixed(2), cost: costOf(s, best.m), have: matCount(s, mapMats(best.m)) }); return; }
       say(`Workshop: making ${GAME.B[best.v.defId].name}…`);
-      const r = await sendCmd({ type: 'craft', mapId: best.m, recipe: 'gear', defId: best.v.defId });
+      const cmd = { type: 'craft', mapId: best.m, recipe: 'gear', defId: best.v.defId };
+      let r = await sendCmd(cmd);
+      if (r.error && /cidade ou no acampamento|town or (?:the |at )?camp/i.test(String(r.error)) && await toTownOrCamp()) r = await sendCmd(cmd); // if the game wants the Camp after all
       if (r.error) {
         if (/hoje|today/i.test(r.error)) advSet('craftDay', dayKey());
         else parts.push('Workshop: ' + gameMsg(r.error));
