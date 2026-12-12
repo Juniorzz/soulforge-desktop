@@ -550,6 +550,9 @@
       if (!supportNeeded(P(L([K, D1, D2], 0, 10), L([D1, D2, D3], 3, 10)), 'tank', {})) return "a tank doesn't count as needed though the party wipes without one";
       if (!supportNeeded(P(L([D1, D2, D3], 0, 5), L([K, D1, D2], 0, 10, [K])), 'tank', {})) return "a tank doesn't count as needed though it wins the boss 10/10 vs 5/10";
       if (supportNeeded(P(L([D1, D2, D3], 0, 7), L([K, D1, D2], 0, 8, [K])), 'tank', {})) return 'a tank counts as needed for one more boss win in 10';
+      const lv = (r) => ({ heroes: [{ uid: -2, classId: 'x', rarity: 3 }, { uid: -3, classId: 'y', rarity: 4 }] });
+      if (!supportKeeper(lv(), { uid: -1, classId: 'knight', rarity: 3 }, 'tank', {})) return 'a Legendary tank in a Legendary/Immortal party is not treated as your keeper';
+      if (supportKeeper(lv(), { uid: -1, classId: 'knight', rarity: 2 }, 'tank', {})) return 'an Epic tank is treated as your keeper in a Legendary/Immortal party';
       return null;
     });
     // lineup score reuse: a key must change whenever what a fast score reads changes (else a stale score is reused),
@@ -6493,7 +6496,8 @@
     const P = PARTY, c = P.cur;
     if (L && (L.why === 'support' || (!L.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles()))))) {
       const role = roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles());
-      if (!supportNeeded(P, role, loadRoles())) {
+      const lh = [...live.heroes, ...(live.roster || [])].find((h) => h.uid === L.uid);
+      if (!supportNeeded(P, role, loadRoles()) && !(lh && supportKeeper(live, lh, role, loadRoles()))) {
         advSet('leveling', null);
         parts.push(`${L.name} no longer held in the party to level: no content needs a ${role === 'tank' ? 'tank' : 'healer'} right now (the faster lineup can come back)`);
         L = null;
@@ -6546,7 +6550,7 @@
     // of each you own stays within CFG.supportGap levels of the party. One that fell behind joins in place of the hero
     // whose absence costs the least, levels up, then the fastest farming lineup is free to come back.
     const sup = supportNeed(live, roles, block);
-    if (sup && supportNeeded(P, sup.role, roles)) {
+    if (sup && (supportNeeded(P, sup.role, roles) || supportKeeper(live, sup.h, sup.role, roles))) {
       const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === sup.h.uid && fresh(r) && keepsLeveler(r)
         && !['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === r.out[0].uid) || {}, roles))).sort((a, b) => b.t - a.t)[0];
       if (f) return join(f, `${sup.h.name} is your best ${sup.role === 'tank' ? 'tank' : 'healer'} and was ${sup.gap} levels behind: the real checks show the party needs one`, 'support');
@@ -6563,6 +6567,13 @@
    *  plan, the current party included, stored heroes simulated at the party's level) does clearly better at the hard
    *  parts than the best checked lineup without one: fewer wipes while hunting, or the stage boss won 2+ times more in
    *  10, or won comfortably (CFG.travelBossWin) where none without one does. */
+  /** …or when they're already your keeper: Legendary+ and at least as rare as the party's other heroes, so a better one
+   *  is unlikely and their levels aren't wasted (you want at least one tank and one healer as strong as they can be;
+   *  the ladder fuses your best tank and healer up first). */
+  function supportKeeper(live, h, role, roles) {
+    const r = h.rarity || 0, others = live.heroes.filter((x) => x.uid !== h.uid && roleOf(x, roles) !== role);
+    return r >= CFG.runeOnlyRarity && (!others.length || r >= Math.min(...others.map((x) => x.rarity || 0)));
+  }
   function supportNeeded(P, role, roles) {
     if (!P || !P.cur || !P.cur.hunt) return false;
     const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
