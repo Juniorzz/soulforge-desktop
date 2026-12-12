@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.18
+// @version      3.101.19
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.18'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.19'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -118,6 +118,7 @@
     bmBuyMinGain: 0.10,     // …and buys on its own any piece with 5%+ more power, all buys of a round together costing at
                             // most bmBuyShare of your gold (with their forge); weapons are bought first, the rest with what's left
     bmSoulsDay: 30,         // Souls the market may spend a day on upgrades: the default of the slider on top of the panel (0–3,000)
+    statCache: true,        // gear search: each hero's stats for a set of items worked out once per search (identical results)
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
     screenOver: 1500,       // party planner: above this many lineups, stored heroes are screened in single swaps first
@@ -576,6 +577,16 @@
     });
     // lineup score reuse: a key must change whenever what a fast score reads changes (else a stale score is reused),
     // and stay the same for what it doesn't read (gold, kills, new stored heroes), or reuse would never help
+    // the gear search's stat cache must give exactly what working every stat out again gives (two passes, as a lineup score)
+    await t('stat cache', () => {
+      const one = (on) => { const was = CFG.statCache; CFG.statCache = on;
+        try { const vs = JSON.parse(JSON.stringify(s)), m = on ? new Map() : undefined;
+          let r = optimize(vs, roles, focus, undefined, m); vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
+          r = optimize(vs, roles, focus, undefined, m);
+          return JSON.stringify([r.final.map((e) => SLOTS.map((k) => e[k] && e[k].uid)), r.after.map((x) => [x.m.dps, x.m.ehp]), r.gain]);
+        } finally { CFG.statCache = was; } };
+      return one(true) === one(false) ? null : 'cached stats changed the gear plan';
+    });
     await t('lineup reuse keys', () => {
       const o = {}, cl = () => JSON.parse(JSON.stringify(s)), pk = (c) => lineupPlanKey(c, roles, focus, o);
       const h0 = s.heroes[0], hk = (c) => lineupHeroSig(c, c.heroes[0]), k0 = pk(s), s0 = hk(s);
@@ -755,10 +766,18 @@
 
   // ---------------------------------------------- monster elements
   // the game's elemental advantage: strong ×1.3, weak ×0.75
-  const elemVs = (atk, def) => {
+  // (a lookup table per game version: the planner asks this millions of times; same answers as the array scan)
+  let ELEM_T = null, ELEM_B = null;
+  const elemVsRaw = (atk, def) => {
     const B = GAME.BEATS;
     if (!atk || !def || !B[atk] || !B[def]) return 1;
     return B[atk].includes(def) ? 1.3 : B[def].includes(atk) ? 0.75 : 1;
+  };
+  const elemVs = (atk, def) => {
+    if (ELEM_B !== GAME.BEATS) { ELEM_B = GAME.BEATS; ELEM_T = new Map(); }
+    let r = ELEM_T.get(atk); if (!r) { r = new Map(); ELEM_T.set(atk, r); }
+    let v = r.get(def); if (v === undefined) { v = elemVsRaw(atk, def); r.set(def, v); }
+    return v;
   };
   /** Mix of elements you face on the map: 75% the map's element, 25% the monster's own. */
   function monsterMix(mapId, focus) {
@@ -985,9 +1004,10 @@
     for (;;) { clk.end = performance.now() + SLICE_MS; const r = g.next(); if (r.done) return r.value; await yieldNow(); }
   }
   const late = (clk) => clk.end !== Infinity && performance.now() > clk.end;
-  const optimize = (save, roles, focus, refOverride) => runGen(optimizeGen(NO_CLK, save, roles, focus, refOverride));
-  const optimizeAsync = (save, roles, focus, refOverride) => runGenAsync((clk) => optimizeGen(clk, save, roles, focus, refOverride));
-  function* optimizeGen(clk, save, roles, focus, refOverride) {
+  // memo (optional): a Map shared by searches on the same virtual save (a lineup's two gear passes), see stOf()
+  const optimize = (save, roles, focus, refOverride, memo) => runGen(optimizeGen(NO_CLK, save, roles, focus, refOverride, memo));
+  const optimizeAsync = (save, roles, focus, refOverride, memo) => runGenAsync((clk) => optimizeGen(clk, save, roles, focus, refOverride, memo));
+  function* optimizeGen(clk, save, roles, focus, refOverride, statMemo) {
     const { X5, req, B } = GAME;
     const H = save.heroes;
     const role = H.map((h) => roleOf(h, roles));
@@ -996,7 +1016,25 @@
     const eq = H.map((h) => ({ ...h.equipment })); // current assignment (mutable)
     const copies = H.map((h, i) => ({ ...h, equipment: eq[i] }));
     const saveCopy = { ...save, heroes: copies };
-    const stats = H.map((_, i) => X5(saveCopy, copies[i]));
+    // a hero's stats depend only on that hero (and the account, fixed here), never on the others' gear: within one
+    // search the same items on the same hero give the same stats, so each set of items is worked out once (the game's
+    // stat function was 65% of the planner's time, mostly repeating tries). Keyed by the item objects themselves.
+    // The same stat object also lets evalAll() reuse the combat model. Results are identical (self-test 'stat cache').
+    // A shared memo (same virtual save, same item objects) also keys the hero's uid and skill points, the only hero
+    // field that changes between a lineup's two passes.
+    const x5memo = statMemo || new Map();
+    const dupKeys = new WeakMap(); // an item's content without its uid (two bag copies of the same item share it)
+    const dupKey = (it) => { let k = dupKeys.get(it); if (k == null) { k = JSON.stringify({ ...it, uid: 0 }); dupKeys.set(it, k); } return k; };
+    if (!x5memo.oid) { const w = new WeakMap(); let n = 0; x5memo.oid = (o) => { if (!o) return 0; let v = w.get(o); if (!v) { v = ++n; w.set(o, v); } return v; }; }
+    const oid = x5memo.oid;
+    const hk = H.map((h) => h.uid + '|' + JSON.stringify(h.skillPts || {}) + '|' + Object.keys(h).length);
+    const stOf = (i) => {
+      if (!CFG.statCache) return X5(saveCopy, copies[i]);
+      const e = eq[i]; let k = hk[i]; for (const s of SLOTS) k += ',' + oid(e[s]);
+      let v = x5memo.get(k); if (!v) { v = X5(saveCopy, copies[i]); x5memo.set(k, v); }
+      return v;
+    };
+    const stats = H.map((_, i) => stOf(i));
 
     const mix = monsterMix(save.mapId, focus);
     const stg = (store() && store().getState().stage) || {};
@@ -1068,7 +1106,7 @@
             const old = {};
             for (const sl of pick) { old[sl] = eq[i][sl]; eq[i][sl] = m[sl]; }
             const sts = cur.map((r) => r.st);
-            sts[i] = X5(saveCopy, copies[i]);
+            sts[i] = stOf(i);
             evals++;
             const rs = evalAll(sts), t = total(rs);
             for (const sl of pick) { if (old[sl]) eq[i][sl] = old[sl]; else delete eq[i][sl]; }
@@ -1088,10 +1126,14 @@
           if (locked(i, slot)) continue;
           const mine = eq[i][slot];
           let best = null;
+          const tried = CFG.statCache ? new Set() : null; // bag copies already tried here (see dupKey)
           for (const cand of pool) {
             if (B[cand.defId].slot !== slot || (mine && cand.uid === mine.uid) || !canUse(i, cand)) continue;
             const j = holder(cand.uid);
             if (j >= 0 && (!CFG.moveBetweenHeroes || locked(j, slot))) continue;
+            // an exact copy of a bag item already tried gives the very same score, and only a strictly better try
+            // replaces the best one, so the copy can never be picked: skipped (identical plan, ~14% fewer tries)
+            if (tried && j < 0) { const dk = dupKey(cand); if (tried.has(dk)) continue; tried.add(dk); }
             // apply tentatively
             eq[i][slot] = cand;
             let giveBack;
@@ -1100,8 +1142,8 @@
               if (giveBack) eq[j][slot] = giveBack; else delete eq[j][slot];
             }
             const sts = cur.map((r) => r.st);
-            sts[i] = X5(saveCopy, copies[i]);
-            if (j >= 0) sts[j] = X5(saveCopy, copies[j]);
+            sts[i] = stOf(i);
+            if (j >= 0) sts[j] = stOf(j);
             evals += j >= 0 ? 2 : 1;
             const rs = evalAll(sts);
             const t = total(rs);
@@ -3711,10 +3753,11 @@
     const score = async (lineup) => {
       const { vs, out, inc, pets, invest } = virtual(lineup);
       // each step pauses every few ms (with today's bigger bags one step took 250-650 ms and froze the page)
-      let r = await optimizeAsync(vs, roles, focus, refOverride);
+      const memo = new Map(); // the two gear passes share their hero stats (same save, same items; skill points keyed)
+      let r = await optimizeAsync(vs, roles, focus, refOverride, memo);
       vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
       for (const s of await optimizeSkillsAsync(vs, roles, focus, r.final, true)) vs.heroes[s.hero].skillPts = { ...(s.keep || {}) };
-      r = await optimizeAsync(vs, roles, focus, refOverride);
+      r = await optimizeAsync(vs, roles, focus, refOverride, memo);
       vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
       const used = new Set(vs.heroes.flatMap((h) => SLOTS.map((s) => h.equipment[s] && h.equipment[s].uid)).filter(Boolean));
       vs.bag = vs.bag.filter((it) => !used.has(it.uid));
@@ -6829,11 +6872,12 @@
       }
       // 2) lineup: re-plans the party when heroes, storage or levels changed (new hero from a chest, egg, fusion…)
       const rosterSig = advSig(liveSave()).split('|').slice(0, 2).join('|');
+      let usesDue = false; // "Who's useful" runs after the swap (3b): a stronger party goes in minutes sooner
       if (!PARTY || rosterSig !== ADV_PARTY_SIG) {
         say('Looking for a stronger lineup…');
         PARTY = await planParty(clone(liveSave()), loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet('sfOtim.partyEqualWeapon', false) }, say);
         ADV_PARTY_SIG = rosterSig;
-        try { await heroUses(say); } catch (e) { log('hero uses', e); }
+        usesDue = true;
         const c = PARTY.cur, now = PARTY.finals.slice(1).find((f) => f.hunt && c.hunt && f.hunt.xph > c.hunt.xph * 1.03 && f.hunt.wipes <= c.hunt.wipes && !f.sims.length && !(f.invest && f.invest.length));
         const key = now ? now.inc.map((h) => h.uid).join(',') : '';
         if (now && key !== advCfg('lineupSeen', '') && !advCfg('swap', true)) { advSet('lineupSeen', key); parts.push(`Stronger lineup ready: ${now.inc.map((h, i) => `${now.out[i].name} → ${h.name}`).join(', ')} (Party tab)`); }
@@ -6859,6 +6903,9 @@
       if (advCfg('swap', true) && PARTY) {
         try { levelingNew = await autoLineup(parts, say); } catch (e) { parts.push('Lineup skipped: ' + gameMsg(e.message)); }
       }
+      // who has a use on the coming maps (kept from fusions and sales; the last answer is stored, so the steps before
+      // still had it): several maps of lineup scoring, so after the swap
+      if (usesDue) { try { await heroUses(say); } catch (e) { log('hero uses', e); } }
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
       let levelHold = false;
