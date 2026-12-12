@@ -7186,6 +7186,7 @@
     PUSH_MEM = P;
     if (!P) { pushListen(); return; }
     if (!s || PUSH_BUSY || s.dungeon || CYCLE_TRAVEL) return; // the cycle's own travel step decides right now
+    if (autoPaused() || pausedWhy() || !document.documentElement.classList.contains('sfo-in')) return; // paused (you, a test, a game update)
     if (Date.now() - P.t > 6 * 3600 * 1000 || s.lastHuntMap !== P.map) { pushSet(null); return; }
     if (((s.stageProgress || {})[P.map] || 0) < P.stage) { pushListen(); return; } // that boss isn't beaten yet
     if (!advCfg('travel', true) || travelHeldByUser(s) || advCfg('leveling', null)) { pushSet(null); return; } // the full check decides
