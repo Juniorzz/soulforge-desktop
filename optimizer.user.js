@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.20
+// @version      3.101.21
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.20'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.21'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -394,7 +394,8 @@
     if (r && r.error) {
       (window.__sfoFails = window.__sfoFails || []).unshift(`${new Date().toLocaleTimeString()} ${cmd && cmd.type}: ${String(r.error).slice(0, 80)}`);
       window.__sfoFails.length = Math.min(window.__sfoFails.length, 20);
-      if (!/cidade ou no acampamento|town or (?:the |at )?camp/i.test(String(r.error))) errLog('game refused', cmd && cmd.type, String(r.error) + ' | ' + JSON.stringify(cmd).slice(0, 200));
+      // "nothing to collect" (the hourly pass check when no reward is due) is an answer, not a malfunction
+      if (!/cidade ou no acampamento|town or (?:the |at )?camp/i.test(String(r.error)) && !(cmd && cmd.type === 'passClaim' && /nada para coletar|nothing to collect/i.test(String(r.error)))) errLog('game refused', cmd && cmd.type, String(r.error) + ' | ' + JSON.stringify(cmd).slice(0, 200));
       // town-only work refused during a dungeon (the Depths can run for hours) waits; it isn't a malfunction
       const waits = (/cidade ou no acampamento|in a dungeon|masmorra/i.test(String(r.error))) && (liveSave() || {}).dungeon;
       if (!waits && ++GUARD.fails >= CFG.guardMaxFails) tripGuard(`${GUARD.fails} game actions failed in a row (last: ${cmd && cmd.type}: ${String(r.error).slice(0, 60)})`);
@@ -6683,6 +6684,29 @@
       await swapLineup(now, say);
       parts.push(`New lineup: ${swapText(now)} (stronger now)`);
       return null;
+    }
+    // safety net: a hero far below the party who isn't leveling (left behind when their leveling ended, or by hand)
+    // only dies where the party farms. Any ready lineup without them that wipes no more and wins as many boss fights
+    // goes in, even under the usual 3% margin and before its refining; none: said once, so it never stays silent
+    {
+      const lv = live.heroes.map((h) => h.baseLevel).sort((a, b) => b - a), top2 = lv[1] != null ? lv[1] : lv[0];
+      const stray = live.heroes.filter((h) => h.baseLevel < top2 - CFG.levelGap && (!L || h.uid !== L.uid));
+      if (stray.length) {
+        const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
+        const out = (f) => stray.every((h) => f.out.some((o) => o.uid === h.uid));
+        // a lineup that also wants some refining is taken too: the gear is re-fitted on the swap and the forge refines
+        // afterwards (Ninja with today's shurikens still far beats a hero who only dies)
+        const fix = P.finals.slice(1).filter((f) => f.inc.length && fresh(f) && out(f) && keepsLeveler(f) && !f.sims.length
+          && f.hunt && c.hunt && f.hunt.wipes <= c.hunt.wipes && rate(f) >= rate(c)).sort((a, b) => b.hunt.xph - a.hunt.xph)[0];
+        if (fix) {
+          say(`Swapping out ${stray.map((h) => h.name).join(', ')} (far below the party, not leveling)…`);
+          await swapLineup(fix, say);
+          parts.push(`New lineup: ${swapText(fix)} (${stray.map((h) => `${h.name} Lv ${h.baseLevel}`).join(', ')} was far below the party and not leveling)`);
+          return null;
+        }
+        const k = stray.map((h) => h.uid).join(',');
+        if (advCfg('strayNoted', '') !== k) { advSet('strayNoted', k); parts.push(`${stray.map((h) => `${h.name} (Lv ${h.baseLevel})`).join(', ')} is far below the party and not leveling, but no ready lineup replaces them yet`); }
+      }
     }
     // the best stored hero to level (checked lineups first, then the look-ahead), and how much their lineup gains
     const bigD = dpsBig(live, roles), dpsIn = (f) => bigD || f.inc.every((h) => upFirst(h, false, roles)); // DPS first
