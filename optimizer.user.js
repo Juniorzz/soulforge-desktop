@@ -5577,7 +5577,9 @@
     };    const made = [];
     for (let k = 0; k < 8; k++) {
       s = liveSave();
-      if (advCfg('craftDay', '') === dayKey() || s.bag.length >= bagCap(s) || (!dry && Date.now() < advCfg('craftNext', 0))) break;
+      // the game's daily Workshop limit (4 today): learned from its first refusal, then never tried past (its toast)
+      const usedW = ((s.daily || {}).used || {}).oficina || 0, capW = advCfg('craftCap', 0);
+      if (advCfg('craftDay', '') === dayKey() || (capW && usedW >= capW) || s.bag.length >= bagCap(s) || (!dry && Date.now() < advCfg('craftNext', 0))) break;
       // choosing scores ~150 rolls (~45 s): the party hunts meanwhile instead of standing at the Camp an earlier errand
       // opened (the town batch brings it back for the next town-only step)
       if (!dry) { say(k ? 'Workshop: choosing the next piece…' : 'Workshop: choosing a piece…'); await huntWhileThinking(60000); }
@@ -5589,7 +5591,7 @@
       let r = await sendCmd(cmd);
       if (r.error && /cidade ou no acampamento|town or (?:the |at )?camp/i.test(String(r.error)) && await toTownOrCamp()) r = await sendCmd(cmd); // if the game wants the Camp after all
       if (r.error) {
-        if (/hoje|today/i.test(r.error)) advSet('craftDay', dayKey());
+        if (/hoje|today/i.test(r.error)) { advSet('craftDay', dayKey()); if (usedW > 0) advSet('craftCap', usedW); }
         else parts.push('Workshop: ' + gameMsg(r.error));
         break;
       }
