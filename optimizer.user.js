@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.7
+// @version      3.101.8
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.7'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.8'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -120,6 +120,7 @@
     bmSoulsDay: 30,         // Souls the market may spend a day on upgrades: the default of the slider on top of the panel (0–3,000)
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
+    lineupReuseH: 2,        // party planner: a lineup whose heroes didn't change keeps its fast-pass score this long
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
     farmMinGain: 0.03,      // Farm/h: only suggests changes that yield 3%+ more XP/h
     bossNearShare: 0.6,     // the party doesn't leave a map once the stage boss is this close (share of its kills) or out
@@ -3620,13 +3621,34 @@
       };
     };
 
+    // Fast-pass scores are reused across plans (LINEUP_CACHE): a lineup whose heroes are unchanged (same rarity, level,
+    // traits, books, skill points) keeps the score it got within the last CFG.lineupReuseH hours, for the same party,
+    // roles, focus and options. A fusion or a new hero then only costs the lineups it touches. The finalists are
+    // always scored again, fresh, before the real combat check. Only light records are kept (no save copy per lineup).
+    const ck = JSON.stringify([party.map((h) => h.uid), roles, focus, !!opts.keepRoles, !!opts.equalWeapon, !!opts.fastOnly]);
+    if (!LINEUP_CACHE || LINEUP_CACHE.k !== ck) LINEUP_CACHE = { k: ck, m: new Map() };
+    const now = Date.now(), maxAge = CFG.lineupReuseH * 3600 * 1000;
+    for (const [k, v] of LINEUP_CACHE.m) if (now - v.at > maxAge) LINEUP_CACHE.m.delete(k);
+    const hsig = (h) => [h.uid, h.rarity, h.baseLevel, h.subclassId, h.element, (h.traits || []).map((t) => t.id + (t.el || '')).join('+'),
+      JSON.stringify(h.skillBooks || {}), JSON.stringify(h.skillPts || {}), h.petUid ?? ''].join(':');
     const res = [];
+    let reused = 0;
     await huntWhileThinking(lineups.length > 20 ? 120000 : 0);
     for (let i = 0; i < lineups.length; i++) {
-      try { res.push(await score(lineups[i])); } catch (e) { log('party planner: lineup skipped', e); }
-      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length})`, CFG.progScoreShare * (i + 1) / lineups.length);
+      const key = lineups[i].map(hsig).join('|'), hit = LINEUP_CACHE.m.get(key);
+      if (hit) { res.push({ ...hit.r, lineup: lineups[i] }); reused++; continue; }
+      try {
+        const { vs, ...light } = await score(lineups[i]);
+        light.uids = vs.heroes.map((h) => h.uid);
+        LINEUP_CACHE.m.set(key, { at: now, r: light });
+        res.push({ ...light, lineup: lineups[i] });
+      } catch (e) { log('party planner: lineup skipped', e); }
+      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length}${reused ? `, ${reused} reused` : ''})`, CFG.progScoreShare * (i + 1) / lineups.length);
       await yieldNow(); // one lineup at a time, so the game never stalls
     }
+    // only the lineups that still exist stay cached (heroes fused away or sold drop out)
+    const seen = new Set(lineups.map((l) => l.map(hsig).join('|')));
+    for (const k of [...LINEUP_CACHE.m.keys()]) if (!seen.has(k)) LINEUP_CACHE.m.delete(k);
     const cur = res.find((r) => !r.inc.length);
     if (!cur) throw new Error("couldn't score the current party");
     res.sort((a, b) => b.t - a.t);
@@ -3635,6 +3657,10 @@
     const bestOfMix = new Map(); // the best lineup of every other role mix (no healer, no tank…) gets the combat check too
     for (const r of others) { const m = mixOf(r); if (m !== curMix && !bestOfMix.has(m)) bestOfMix.set(m, r); }
     const finals = [cur, ...others.filter((r) => mixOf(r) === curMix).slice(0, 3), ...bestOfMix.values()];
+    // the finalists are scored again now (fresh gear fit and their full virtual save, which the checks below need)
+    for (const f of finals) { try { Object.assign(f, await score(f.lineup)); } catch (e) { log('party planner: finalist rescore', e); } await yieldNow(); }
+    if (!cur.vs) throw new Error("couldn't score the current party");
+    for (let k = finals.length - 1; k > 0; k--) if (!finals[k].vs) finals.splice(k, 1);
 
     // real check with the game's combat engine
     const map = save.lastHuntMap || save.mapId;
@@ -3660,7 +3686,7 @@
     }
     // with what a swap needs (who goes in and out, pets): the party roles and the tank/healer catch-up pick from these
     const ranked = res.map((r) => ({ names: r.names, sims: r.sims, t: r.t, dps: r.dps, ehp: r.ehp, cur: r === cur,
-      uids: r.vs.heroes.map((h) => h.uid), inc: r.inc, out: r.out, pets: r.pets, invest: r.invest }));
+      uids: r.uids || r.vs.heroes.map((h) => h.uid), inc: r.inc, out: r.out, pets: r.pets, invest: r.invest }));
     return { level, count: lineups.length, keepRoles: !!opts.keepRoles, equalWeapon: !!opts.equalWeapon, cur, finals, ranked, map, savedAt: Date.now() };
   }
 
@@ -3687,6 +3713,7 @@
   }
 
   let PARTY = null;
+  let LINEUP_CACHE = null; // fast-pass lineup scores reused across plans (planPartyNow)
   async function doPartyPlan() {
     if (BUSY) return;
     BUSY = true;
