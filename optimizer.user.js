@@ -5577,8 +5577,11 @@
     };    const made = [];
     for (let k = 0; k < 8; k++) {
       s = liveSave();
-      // the game's daily Workshop limit (4 today): learned from its first refusal, then never tried past (its toast)
-      const usedW = ((s.daily || {}).used || {}).oficina || 0, capW = advCfg('craftCap', 0);
+      // the game's daily Workshop limit (4 today): learned from its first refusal, then never tried past (its toast).
+      // A patch may change it: after a game update (another bundle) the old limit is forgotten and learned again (one
+      // refusal at most), so a raised limit is used the same day and a lowered one costs a single toast
+      const usedW = ((s.daily || {}).used || {}).oficina || 0, capR = advCfg('craftCap', 0);
+      const capW = capR && capR.bundle === LOADED_BUNDLE ? capR.n : 0;
       if (advCfg('craftDay', '') === dayKey() || (capW && usedW >= capW) || s.bag.length >= bagCap(s) || (!dry && Date.now() < advCfg('craftNext', 0))) break;
       // choosing scores ~150 rolls (~45 s): the party hunts meanwhile instead of standing at the Camp an earlier errand
       // opened (the town batch brings it back for the next town-only step)
@@ -5591,7 +5594,7 @@
       let r = await sendCmd(cmd);
       if (r.error && /cidade ou no acampamento|town or (?:the |at )?camp/i.test(String(r.error)) && await toTownOrCamp()) r = await sendCmd(cmd); // if the game wants the Camp after all
       if (r.error) {
-        if (/hoje|today/i.test(r.error)) { advSet('craftDay', dayKey()); if (usedW > 0) advSet('craftCap', usedW); }
+        if (/hoje|today/i.test(r.error)) { advSet('craftDay', dayKey()); if (usedW > 0) advSet('craftCap', { n: usedW, bundle: LOADED_BUNDLE }); }
         else parts.push('Workshop: ' + gameMsg(r.error));
         break;
       }
