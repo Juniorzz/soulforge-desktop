@@ -5241,6 +5241,10 @@
     }
     if (!a.manual && realWiped(save, a.map, a.stage)) return 'the party really wiped there lately';
     if (!save.atCamp && !inTown()) await waitBossClear(status);
+    // the boss wait can be long: a run started meanwhile (a move would forfeit it) or a trip to the Camp/town (someone
+    // else's errand) cancels this move
+    if ((liveSave() || {}).dungeon) return 'in a dungeon';
+    if (!save.atCamp && !inTown() && atTownOrCamp()) return 'the party went to the Camp or town';
     status(`Travelling to ${mapName(a.map)} ${a.stage}…`);
     TRAVEL_AT = Date.now(); // the game resets its wipe counter on a move: not a wipe
     const r = await sendCmd({ type: 'setStage', mapId: a.map, stage: a.stage });
@@ -6979,7 +6983,9 @@
       }
       // 4) travel. While a hero is being leveled only progress overrides it: a beatable next boss (with a safe hunt to it)
       // always wins, so leveling never stalls the frontier
-      if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
+      if (PUSH_P) { try { await PUSH_P; } catch (_) { /* logged there */ } } // a push in flight finishes first
+      if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) try {
+        CYCLE_TRAVEL = true;
         const prevBeat = TRAVEL && TRAVEL.boss.wins / Math.max(1, TRAVEL.boss.runs) >= CFG.travelBossWin;
         TRAVEL = await planTravel(say);
         const beat = TRAVEL.boss.wins / Math.max(1, TRAVEL.boss.runs) >= CFG.travelBossWin;
@@ -6992,10 +6998,11 @@
           if (!err) {
             const A = TRAVEL.action, P = A.push ? { map: A.map, stage: A.stage, t: Date.now() } : null;
             pushSet(P); TRAVEL.cur = { map: A.map, stage: A.stage }; TRAVEL.action = null;
+            CYCLE_TRAVEL = false; // the push is set: from here its boss kill is watched (even during the plan ahead)
             if (P) await pushPlanAhead(P, say); // ready before the boss falls (Who's useful waits ~1 min more)
           }
         }
-      }
+      } finally { CYCLE_TRAVEL = false; }
       // safety net for a hero who just joined to level: if no map is safe with them, swap back and wait a day
       if (levelingNew) {
         const T = TRAVEL && TRAVEL.at > Date.now() - 600000 ? TRAVEL : await planTravel(say);
@@ -7142,6 +7149,7 @@
   //  - rechecked: a fresh plan right after the move, which corrects it if anything changed since it was planned.
   // Not while a hero levels or when you moved the party yourself; a quest detour (off the push map) ends the push.
   let PUSH_BUSY = false, PUSH_PRE = null, PUSH_SUB = null, PUSH_SUB_R = null, PUSH_MEM = null, PUSH_FIRE = 0;
+  let PUSH_P = null, CYCLE_TRAVEL = false; // the push in flight (the cycle's travel waits for it) / the cycle's travel step
   function pushSet(P) {
     advSet('pushing', P); PUSH_MEM = P; if (!P) PUSH_PRE = null;
     pushListen();
@@ -7166,11 +7174,18 @@
     try { const T = await planTravel(say, what); if (PUSH_MEM && PUSH_MEM.map === P.map && PUSH_MEM.stage === P.stage) PUSH_PRE = { map: P.map, stage: P.stage, action: T.action }; }
     catch (e) { log('push plan', e); }
   }
-  async function pushNext() {
+  function pushNext() {
+    if (PUSH_P) return PUSH_P;
+    const p = pushNextNow(); PUSH_P = p;
+    const done = () => { if (PUSH_P === p) PUSH_P = null; };
+    p.then(done, done);
+    return p;
+  }
+  async function pushNextNow() {
     const P = advCfg('pushing', null), s = liveSave();
     PUSH_MEM = P;
     if (!P) { pushListen(); return; }
-    if (!s || PUSH_BUSY || s.dungeon) return;
+    if (!s || PUSH_BUSY || s.dungeon || CYCLE_TRAVEL) return; // the cycle's own travel step decides right now
     if (Date.now() - P.t > 6 * 3600 * 1000 || s.lastHuntMap !== P.map) { pushSet(null); return; }
     if (((s.stageProgress || {})[P.map] || 0) < P.stage) { pushListen(); return; } // that boss isn't beaten yet
     if (!advCfg('travel', true) || travelHeldByUser(s) || advCfg('leveling', null)) { pushSet(null); return; } // the full check decides
@@ -7179,12 +7194,16 @@
     PUSH_BUSY = true; if (own) { BUSY = true; window.__sfoWork = true; setBtn(); }
     const pre = PUSH_PRE && PUSH_PRE.map === P.map && PUSH_PRE.stage === P.stage ? PUSH_PRE : null;
     pushSet(null);
-    let next = null;
+    let next = null, here = { map: P.map, stage: P.stage };
     const go = async (a, how) => {
+      // only from where the push left the party: a quest detour, the leveling spot, your own move or the cycle's travel
+      // that came in meanwhile stands (and ends the push)
+      const sv = liveSave() || {};
+      if (sv.lastHuntMap !== here.map || (sv.stage || 1) !== here.stage || advCfg('leveling', null) || travelHeldByUser(sv) || CYCLE_TRAVEL) { next = null; return false; }
       const err = await applyTravel(a, say);
       const msg = err ? `Travel skipped: ${err}` : `Travel: ${mapName(a.map)} ${a.stage} · ${a.why} (${how})`;
       forgeLogAdd(msg); if (own) doing(msg);
-      if (!err) { next = a.push ? { map: a.map, stage: a.stage, t: Date.now() } : null; if (TRAVEL) { TRAVEL.cur = { map: a.map, stage: a.stage }; TRAVEL.action = null; } }
+      if (!err) { here = { map: a.map, stage: a.stage }; next = a.push ? { map: a.map, stage: a.stage, t: Date.now() } : null; if (TRAVEL) { TRAVEL.cur = { map: a.map, stage: a.stage }; TRAVEL.action = null; } }
       return !err;
     };
     try {
@@ -7192,7 +7211,8 @@
       if (moved && next) pushSet(next); // the next boss is pushed at once: its own kill is watched while this rechecks
       // the fresh plan: confirms the move planned ahead, or makes it (no plan ahead, or a stage 5)
       const T = await planTravel(say);
-      if (!PUSH_MEM || (next && PUSH_MEM.stage === next.stage)) {
+      const sv = liveSave() || {};
+      if ((!PUSH_MEM || (next && PUSH_MEM.stage === next.stage)) && sv.lastHuntMap === here.map && (sv.stage || 1) === here.stage) {
         TRAVEL = T;
         const st = advCfg('pushStats', { ok: 0, fixed: 0, fresh: 0 });
         if (pre) st[T.action ? 'fixed' : 'ok']++; else st.fresh++;
