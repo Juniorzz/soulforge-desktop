@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.25
+// @version      3.101.26
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.25'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.26'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5133,8 +5133,9 @@
     return s.heroes.filter((h) => !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0));
   }
   function planTravel(...a) { return simTurn(() => planTravelNow(...a)); }
-  async function planTravelNow(status) {
-    const save = liveSave();
+  // what: a save to plan for instead of the live one (the push plans ahead with its boss counted as beaten)
+  async function planTravelNow(status, what) {
+    const save = what || liveSave();
     const maps = huntMaps(save);
     if (!maps.length) throw new Error('no hunting map unlocked');
     const frontier = maps[maps.length - 1];
@@ -6988,7 +6989,11 @@
         if (TRAVEL.action) {
           const err = await applyTravel(TRAVEL.action, say);
           parts.push(err ? `Travel skipped: ${err}` : `Travel: ${mapName(TRAVEL.action.map)} ${TRAVEL.action.stage} · ${TRAVEL.action.why}`);
-          if (!err) { advSet('pushing', TRAVEL.action.push ? { map: TRAVEL.action.map, stage: TRAVEL.action.stage, t: Date.now() } : null); TRAVEL.cur = { map: TRAVEL.action.map, stage: TRAVEL.action.stage }; TRAVEL.action = null; }
+          if (!err) {
+            const A = TRAVEL.action, P = A.push ? { map: A.map, stage: A.stage, t: Date.now() } : null;
+            pushSet(P); TRAVEL.cur = { map: A.map, stage: A.stage }; TRAVEL.action = null;
+            if (P) await pushPlanAhead(P, say); // ready before the boss falls (Who's useful waits ~1 min more)
+          }
         }
       }
       // safety net for a hero who just joined to level: if no map is safe with them, swap back and wait a day
@@ -7128,34 +7133,80 @@
     }
   }
   setInterval(() => { potionWatch().catch((e) => log('potions', e)); }, 30000);
-  // a push in progress (travel went to the frontier for an easy boss): the moment that boss falls, the next step is
-  // decided right away (the same travel plan), instead of farming the cleared stage until the next full check (up to
-  // 10 min of alpha-only rolls with the game's auto-advance off). Not while a hero levels or a quest detour runs.
-  let PUSH_BUSY = false;
+  // A push in progress (travel went to the frontier for an easy boss). The game's auto-advance is off, so after the boss
+  // the party would farm the cleared stage (alpha-only 0.1% fragment rolls) until someone moves it. So:
+  //  - planned ahead: while the party fights toward the boss, the travel plan runs for the moment after it (the same
+  //    plan, on the save with that boss counted as beaten). Not for a stage 5: it opens a new map, planned fresh after.
+  //  - seen at once: a listener on the game's state notices the boss kill on the next update (no 60 s timer), even
+  //    mid-cycle (a move is one command); it waits only while the party is at the Camp or in town, or during a run.
+  //  - rechecked: a fresh plan right after the move, which corrects it if anything changed since it was planned.
+  // Not while a hero levels or when you moved the party yourself; a quest detour (off the push map) ends the push.
+  let PUSH_BUSY = false, PUSH_PRE = null, PUSH_SUB = null, PUSH_SUB_R = null, PUSH_MEM = null, PUSH_FIRE = 0;
+  function pushSet(P) {
+    advSet('pushing', P); PUSH_MEM = P; if (!P) PUSH_PRE = null;
+    pushListen();
+  }
+  function pushListen() {
+    const R = store(), on = !!PUSH_MEM;
+    if (PUSH_SUB && (!on || PUSH_SUB_R !== R)) { try { PUSH_SUB(); } catch (_) { /* gone with its store */ } PUSH_SUB = null; PUSH_SUB_R = null; }
+    if (!on || PUSH_SUB || !R) return;
+    PUSH_SUB_R = R;
+    PUSH_SUB = R.subscribe((st) => {
+      const P = PUSH_MEM, sp = st && st.save && st.save.stageProgress;
+      if (!P || PUSH_BUSY || !sp || (sp[P.map] || 0) < P.stage) return;
+      const now = Date.now(); if (now - PUSH_FIRE < 2000) return; // at most one try every 2 s (the Camp, a run)
+      PUSH_FIRE = now; setTimeout(() => pushNext().catch((e) => log('push', e)), 0);
+    });
+  }
+  async function pushPlanAhead(P, say) {
+    PUSH_PRE = null;
+    const s = liveSave();
+    if (!P || !s || P.stage >= 5) return;
+    const what = { ...s, stageProgress: { ...(s.stageProgress || {}), [P.map]: Math.max(P.stage, (s.stageProgress || {})[P.map] || 0) } };
+    try { const T = await planTravel(say, what); if (PUSH_MEM && PUSH_MEM.map === P.map && PUSH_MEM.stage === P.stage) PUSH_PRE = { map: P.map, stage: P.stage, action: T.action }; }
+    catch (e) { log('push plan', e); }
+  }
   async function pushNext() {
     const P = advCfg('pushing', null), s = liveSave();
-    if (!P || !s || PUSH_BUSY || ADV_RUNNING || BUSY || s.dungeon) return;
-    if (Date.now() - P.t > 6 * 3600 * 1000 || s.lastHuntMap !== P.map) { advSet('pushing', null); return; }
-    if (((s.stageProgress || {})[P.map] || 0) < P.stage) return; // that boss isn't beaten yet
-    advSet('pushing', null);
-    // (a quest detour moves the party off the push map, which ends the push above)
-    if (!advCfg('travel', true) || travelHeldByUser(s) || advCfg('leveling', null)) return; // the full check decides
-    PUSH_BUSY = true; BUSY = true; window.__sfoWork = true; setBtn();
+    PUSH_MEM = P;
+    if (!P) { pushListen(); return; }
+    if (!s || PUSH_BUSY || s.dungeon) return;
+    if (Date.now() - P.t > 6 * 3600 * 1000 || s.lastHuntMap !== P.map) { pushSet(null); return; }
+    if (((s.stageProgress || {})[P.map] || 0) < P.stage) { pushListen(); return; } // that boss isn't beaten yet
+    if (!advCfg('travel', true) || travelHeldByUser(s) || advCfg('leveling', null)) { pushSet(null); return; } // the full check decides
+    if (s.atCamp || inTown()) return; // the party is at the Camp or in town: the move waits until it's back out
+    const own = !ADV_RUNNING && !BUSY, say = own ? doing : () => {};
+    PUSH_BUSY = true; if (own) { BUSY = true; window.__sfoWork = true; setBtn(); }
+    const pre = PUSH_PRE && PUSH_PRE.map === P.map && PUSH_PRE.stage === P.stage ? PUSH_PRE : null;
+    pushSet(null);
+    let next = null;
+    const go = async (a, how) => {
+      const err = await applyTravel(a, say);
+      const msg = err ? `Travel skipped: ${err}` : `Travel: ${mapName(a.map)} ${a.stage} · ${a.why} (${how})`;
+      forgeLogAdd(msg); if (own) doing(msg);
+      if (!err) { next = a.push ? { map: a.map, stage: a.stage, t: Date.now() } : null; if (TRAVEL) { TRAVEL.cur = { map: a.map, stage: a.stage }; TRAVEL.action = null; } }
+      return !err;
+    };
     try {
-      TRAVEL = await planTravel(doing);
-      const a = TRAVEL.action;
-      if (a) {
-        const err = await applyTravel(a, doing);
-        const msg = err ? `Travel skipped: ${err}` : `Travel: ${mapName(a.map)} ${a.stage} · ${a.why} (right after the boss)`;
-        forgeLogAdd(msg); doing(msg);
-        if (!err) { advSet('pushing', a.push ? { map: a.map, stage: a.stage, t: Date.now() } : null); TRAVEL.cur = { map: a.map, stage: a.stage }; TRAVEL.action = null; }
+      const moved = pre && pre.action ? await go(pre.action, 'right after the boss, planned ahead') : false;
+      if (moved && next) pushSet(next); // the next boss is pushed at once: its own kill is watched while this rechecks
+      // the fresh plan: confirms the move planned ahead, or makes it (no plan ahead, or a stage 5)
+      const T = await planTravel(say);
+      if (!PUSH_MEM || (next && PUSH_MEM.stage === next.stage)) {
+        TRAVEL = T;
+        const st = advCfg('pushStats', { ok: 0, fixed: 0, fresh: 0 });
+        if (pre) st[T.action ? 'fixed' : 'ok']++; else st.fresh++;
+        advSet('pushStats', st);
+        if (T.action) { next = null; await go(T.action, pre ? 'rechecked after the boss' : 'right after the boss'); }
+        pushSet(next);
+        if (next) await pushPlanAhead(next, say);
       }
-    } catch (e) { log('push', e); } finally { PUSH_BUSY = false; BUSY = false; window.__sfoWork = false; setBtn(); }
+    } catch (e) { log('push', e); } finally { PUSH_BUSY = false; if (own) { BUSY = false; window.__sfoWork = false; setBtn(); } }
   }
   function advisorTick() {
     const s = liveSave();
     if (!s || !document.documentElement.classList.contains('sfo-in') || autoPaused()) return;
-    if (advCfg('pushing', null)) pushNext().catch((e) => log('push', e));
+    if (advCfg('pushing', null) || PUSH_SUB) pushNext().catch((e) => log('push', e));
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
@@ -7255,7 +7306,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, pushState: () => ({ pushing: advCfg('pushing', null), pre: PUSH_PRE, listening: !!PUSH_SUB, busy: PUSH_BUSY, stats: advCfg('pushStats', null) }), moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
