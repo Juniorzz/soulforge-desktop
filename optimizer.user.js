@@ -237,13 +237,13 @@
   const clickPause = () => sleep(CFG.clickPauseMs[0] + Math.random() * (CFG.clickPauseMs[1] - CFG.clickPauseMs[0]));
   const log = (...a) => {
     console.log('%c[Optimizer]', 'color:#e0a040', ...a);
-    const err = a.find((x) => x instanceof Error); // a caught error, logged where it was handled
+    const err = a.find(isErr); // a caught error, logged where it was handled
     if (err) errLog('caught', a.filter((x) => typeof x === 'string').join(' ') || 'error', errText(err));
   };
   const lsGet = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (_) { return d; } };
   const lsSet = (k, v) => localStorage.setItem(k, JSON.stringify(v));
   // move speed's measured worth while hunting (calibrateMove): { sig, at, melee, ranged, per } or null (not measured yet)
-  const MOVE_KEY = 'sfOtim.moveE';
+  const MOVE_KEY = 'sfOtim.moveE', MOVE_CACHE_KEY = 'sfOtim.moveCache';
   let MOVE_E = lsGet(MOVE_KEY, null);
   const isMelee = (st) => (st.range || 0) < 3;
   const moveE = (st) => (MOVE_E ? (isMelee(st) ? MOVE_E.melee : MOVE_E.ranged) : 0);
@@ -253,8 +253,10 @@
   // error, with what was being done and where the party was. The last CFG-free 200 entries; the same error again
   // within the last 10 entries is counted on its first entry instead of added. Read it with __sfoDebug.errors().
   const ERR_KEY = 'sfOtim.errLog', ERR_MAX = 200;
+  // an error from the game's iframe or a worker isn't this page's Error: recognised by its shape
+  function isErr(x) { return !!x && typeof x === 'object' && typeof x.message === 'string' && 'stack' in x; }
   function errText(e) {
-    if (!(e instanceof Error)) return String(e);
+    if (!isErr(e)) return String(e);
     const at = String(e.stack || '').split('\n').slice(1, 4).map((s) => s.trim().replace(/^at /, '')).join(' < ');
     return e.message + (at ? ' @ ' + at : '');
   }
@@ -283,7 +285,7 @@
     console.error = (...a) => {
       try {
         if (typeof a[0] === 'string' && a[0].startsWith('[Optimizer]')) {
-          const err = a.find((x) => x instanceof Error);
+          const err = a.find(isErr);
           errLog('crash', a[0].replace(/^\[Optimizer\]\s*/, ''), err ? errText(err) : a.slice(1).map(String).join(' '));
         }
       } catch (_) { /* never in the way */ }
@@ -5934,7 +5936,12 @@
   async function calibrateMove(say, force) {
     const s = liveSave();
     if (!s || s.heroes.length < 3 || s.dungeon || !GAME.X5 || (GAME.TRAITS && !GAME.TRAITS.pes_leves)) return null;
-    if (!force && MOVE_E && MOVE_E.sig === moveSig(s) && Date.now() - MOVE_E.at < 12 * 3600 * 1000) return null;
+    // measurements are kept per party and spot (the last 8): a quest detour or a leveling trip and the way back reuse them
+    const cache = lsGet(MOVE_CACHE_KEY, {}), hit = cache[moveSig(s)];
+    if (!force && hit && Date.now() - hit.at < 12 * 3600 * 1000) {
+      if (!MOVE_E || MOVE_E.sig !== hit.sig) { const was = MOVE_E; MOVE_E = hit; lsSet(MOVE_KEY, MOVE_E); if (!was || Math.abs(was.melee - hit.melee) > 0.02 || Math.abs(was.ranged - hit.ranged) > 0.02) LAST_SIG = ''; }
+      return null;
+    }
     const seeds = Array.from({ length: 8 }, (_, i) => 2000 + i * 7919), secs = 900;
     const opt = { map: s.lastHuntMap, stage: s.stage || 1, pts: Object.fromEntries(s.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }])), tacs: null };
     const sim = await loadSim();
@@ -5955,6 +5962,8 @@
     const was = MOVE_E;
     MOVE_E = { sig: moveSig(s), at: Date.now(), melee: mel ?? all, ranged: rng ?? all, per: per.map((x) => ({ name: x.name, melee: x.melee, gainPct: +((Math.exp(x.gain) - 1) * 100).toFixed(1) })) };
     lsSet(MOVE_KEY, MOVE_E);
+    cache[MOVE_E.sig] = MOVE_E;
+    lsSet(MOVE_CACHE_KEY, Object.fromEntries(Object.entries(cache).sort((x, y) => y[1].at - x[1].at).slice(0, 8)));
     const changed = !was || Math.abs(was.melee - MOVE_E.melee) > 0.02 || Math.abs(was.ranged - MOVE_E.ranged) > 0.02;
     if (changed) LAST_SIG = ''; // gear is re-checked with the new value
     return { changed, txt: `Move speed measured: twice as fast adds ${MOVE_E.per.map((x) => `${x.name} ${x.gainPct > 0 ? '+' : ''}${x.gainPct}%`).join(', ')} XP/h while hunting` };

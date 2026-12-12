@@ -140,7 +140,7 @@ namespace SoulForgeDesktop
             {
                 if (web == null || web.CoreWebView2 == null) return "idle";
                 string r = await web.CoreWebView2.ExecuteScriptAsync("(()=>{try{const D=window.__sfoDebug,s=D&&D.liveSave&&D.liveSave();return s&&s.dungeon?'dungeon':window.__sfoWork?'work':'idle'}catch(e){return 'idle'}})()");
-                return r.Trim('"');
+                return r == "\"dungeon\"" ? "dungeon" : r == "\"work\"" ? "work" : "idle"; // "null" mid-navigation = idle, as before
             }
             catch { return "idle"; }
         }
