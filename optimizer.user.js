@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.23
+// @version      3.101.24
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.23'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.24'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6916,7 +6916,7 @@
       }
       // 2) lineup: re-plans the party when heroes, storage or levels changed (new hero from a chest, egg, fusion…)
       const rosterSig = advSig(liveSave()).split('|').slice(0, 2).join('|');
-      let usesDue = false; // "Who's useful" runs after the swap (3b): a stronger party goes in minutes sooner
+      let usesDue = false; // "Who's useful" runs at the end of the cycle: the swap and the travel go minutes sooner
       if (!PARTY || rosterSig !== ADV_PARTY_SIG) {
         say('Looking for a stronger lineup…');
         PARTY = await planParty(clone(liveSave()), loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet('sfOtim.partyEqualWeapon', false) }, say);
@@ -6947,9 +6947,6 @@
       if (advCfg('swap', true) && PARTY) {
         try { levelingNew = await autoLineup(parts, say); } catch (e) { parts.push('Lineup skipped: ' + gameMsg(e.message)); }
       }
-      // who has a use on the coming maps (kept from fusions and sales; the last answer is stored, so the steps before
-      // still had it): several maps of lineup scoring, so after the swap
-      if (usesDue) { try { await heroUses(say); } catch (e) { log('hero uses', e); } }
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
       let levelHold = false;
@@ -7006,6 +7003,9 @@
           PARTY = null; ADV_PARTY_SIG = '';
         }
       }
+      // who has a use on the coming maps (kept from fusions and sales; the last answer is stored, so the steps before
+      // still had it): several maps of lineup scoring (minutes), so last, after the swap and the travel
+      if (usesDue) { try { await heroUses(say); } catch (e) { log('hero uses', e); } }
       ADV_LAST_SIG = advSig(liveSave()); ADV_LAST_RUN = Date.now();
       advSet('lastRun', ADV_LAST_RUN);
       if (parts.length) { const msg = parts.join(' | '); forgeLogAdd(msg); notify(msg); if (manual) setStatus(msg); }
