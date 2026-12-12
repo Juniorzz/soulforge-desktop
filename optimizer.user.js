@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.15
+// @version      3.101.16
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.15'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.16'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6531,6 +6531,16 @@
       }
     }
     const P = PARTY, c = P.cur;
+    // your rule: fragments first, with the stronger party. While the party hunts class fragments (today's rolls not used
+    // up), a tank/healer leveling with the party steps out so the faster lineup kills more bosses and alphas; it comes
+    // back to level (at the leveling spot) once the rolls are done, until its target, even inside the usual interval
+    const fragPhase = fragWanted(live).length > 0;
+    if (L && fragPhase && (L.why === 'support' || (!L.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles()))))) {
+      advSet('leveling', null);
+      advSet('supportPaused', { uid: L.uid, name: L.name, t: Date.now() });
+      parts.push(`${L.name} steps out while the party hunts class fragments (the stronger lineup finds them faster); back to leveling once today's fragment rolls are used up`);
+      L = null;
+    }
     if (L && (L.why === 'support' || (!L.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles()))))) {
       const role = roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles());
       const lh = [...live.heroes, ...(live.roster || [])].find((h) => h.uid === L.uid);
@@ -6562,6 +6572,7 @@
       const lv = (liveSave().heroes.find((h) => h.uid === want[0]) || {}).baseLevel;
       if (lv != null && lv >= target) { parts.push(`New lineup: ${swapText(f)} (${note}; caught up by level transfer)`); return null; }
       advSet('leveling', { uid: want[0], name: hero.name, target, until: Date.now() + 72 * 3600 * 1000, why: why || '' });
+      if (why === 'support') advSet('supportPaused', null);
       parts.push(`New lineup: ${swapText(f)} (${note}; ${hero.name} levels up from Lv ${lv} to ${target} while playing)`);
       return { uid: want[0], name: hero.name };
     };
@@ -6590,7 +6601,7 @@
     // whose absence costs the least, levels up, then the fastest farming lineup is free to come back.
     const sup = supportNeed(live, roles, block);
     const needS = sup && sup.behind && supportNeeded(P, sup.role, roles);
-    if (sup && (needS || sup.catchUp)) {
+    if (sup && !fragPhase && (needS || sup.catchUp)) {
       const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === sup.h.uid && fresh(r) && keepsLeveler(r)
         && !['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === r.out[0].uid) || {}, roles))).sort((a, b) => b.t - a.t)[0];
       const rn = sup.role === 'tank' ? 'tank' : 'healer';
@@ -6650,7 +6661,9 @@
       if (party.some((h) => roleOf(h, roles) === role)) continue; // one is playing: they level with the party
       const best = all.filter((h) => roleOf(h, roles) === role).sort((a, b) => (b.rarity || 0) - (a.rarity || 0) || b.baseLevel - a.baseLevel)[0];
       if (!best || block[best.uid] > Date.now()) continue;
-      const catchUp = best.baseLevel < low - CFG.supportBehind - CFG.supportHyst, behind = best.baseLevel < mid - CFG.supportGap;
+      const pz = advCfg('supportPaused', null); // stepped out for fragment hunting (3 days at most)
+      const resume = !!(pz && pz.uid === best.uid && Date.now() - pz.t < 3 * 24 * 3600 * 1000);
+      const catchUp = best.baseLevel < low - CFG.supportBehind - (resume ? 0 : CFG.supportHyst), behind = best.baseLevel < mid - CFG.supportGap;
       if (!catchUp && !behind) continue;
       out.push({ role, h: best, gap: mid - best.baseLevel, catchUp, behind, target: low - CFG.supportBehind, low });
     }
