@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.16
+// @version      3.101.17
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.16'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.17'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -173,6 +173,7 @@
     fragSlack: 0.35,
     potLow: 500,            // potions: below 500 health or mana potions, a restock trip…
     potFill: 3000,          // …tops both up to 3,000 (12 and 15 gold each), after the current fight/boss
+    investBigGain: 0.50,    // your rule: the bigger gain levels first: a stored hero whose lineup wins by 50%+ XP/h at their level takes the leveling slot from a tank/healer catch-up
     investMinGain: 0.10,    // a lineup that needs a low-level hero leveled first must beat today's by 10%+ XP/h at their target level
     supportBehind: 10,      // your rule: your best tank and healer, when not in the party, level up to this many levels below the party's lowest DPS…
     supportHyst: 5,         // …and come back only once they fall this many more levels behind (so they don't swap in at every DPS level)
@@ -6479,7 +6480,7 @@
       const f = F.finals.slice(1).find((x) => x.sims.length === 1 && (big || x.inc.every((h) => upFirst(h, false))) && x.inc.some((h, i) => rar(h.uid) > rar(x.out[i].uid))
         && x.hunt && c.hunt && x.hunt.xph >= c.hunt.xph * (1 + CFG.futureMinGain) && !x.hunt.wipes
         && (!x.boss || !c.boss || x.boss.wins >= c.boss.wins) && x.inc.every((h) => !(block[h.uid] > Date.now())));
-      if (f) pick = { f, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})` };
+      if (f) pick = { f, gain: f.hunt.xph / c.hunt.xph - 1, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})` };
     }
     FUTURE = { sig, pick, until: Date.now() + (pick ? 12 : 1) * 3600 * 1000 }; // a 'nobody' answer is re-checked hourly
     return pick;
@@ -6532,12 +6533,28 @@
     }
     const P = PARTY, c = P.cur;
     // your rule: fragments first, with the stronger party. While the party hunts class fragments (today's rolls not used
-    // up), a tank/healer leveling with the party steps out so the faster lineup kills more bosses and alphas; it comes
-    // back to level (at the leveling spot) once the rolls are done, until its target, even inside the usual interval
+    // up), a hero leveling with the party steps out so the faster lineup kills more bosses and alphas, and no one joins
+    // to level; they come back (at the leveling spot) once the rolls are done, until their target (a tank/healer even
+    // inside the usual interval). Party-roles levelers stay: you asked for those roles.
     const fragPhase = fragWanted(live).length > 0;
-    if (L && fragPhase && (L.why === 'support' || (!L.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === L.uid) || {}, loadRoles()))))) {
+    const heroBy = (u) => live.heroes.find((h) => h.uid === u) || (live.roster || []).find((h) => h.uid === u);
+    // a tank or healer levels as the catch-up (your best one, below) or as a real upgrade: rarer than every other one of
+    // that role you own (an Epic Lv 3 tank isn't worth restarting from when an Epic Lv 16 one is already leveling)
+    const levelWorth = (u) => {
+      const h = heroBy(u), R0 = loadRoles(); if (!h) return false;
+      const r = roleOf(h, R0); if (r !== 'tank' && r !== 'heal') return true;
+      return [...live.heroes, ...(live.roster || [])].every((x) => x.uid === u || roleOf(x, R0) !== r || (x.rarity || 0) < (h.rarity || 0));
+    };
+    if (L && L.why === 'future' && !levelWorth(L.uid)) {
       advSet('leveling', null);
-      advSet('supportPaused', { uid: L.uid, name: L.name, t: Date.now() });
+      parts.push(`${L.name} no longer held in the party to level: not rarer than the ${roleOf(heroBy(L.uid) || {}, loadRoles()) === 'tank' ? 'tank' : 'healer'} you already have`);
+      L = null;
+    }
+    const isSupport = (x) => x.why === 'support' || (!x.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === x.uid) || {}, loadRoles())));
+    if (L && fragPhase && L.why !== 'roles') {
+      advSet('leveling', null);
+      if (isSupport(L)) advSet('supportPaused', { uid: L.uid, name: L.name, t: Date.now() });
+      else advSet('futurePaused', { uid: L.uid, name: L.name, target: L.target, t: Date.now() });
       parts.push(`${L.name} steps out while the party hunts class fragments (the stronger lineup finds them faster); back to leveling once today's fragment rolls are used up`);
       L = null;
     }
@@ -6573,6 +6590,7 @@
       if (lv != null && lv >= target) { parts.push(`New lineup: ${swapText(f)} (${note}; caught up by level transfer)`); return null; }
       advSet('leveling', { uid: want[0], name: hero.name, target, until: Date.now() + 72 * 3600 * 1000, why: why || '' });
       if (why === 'support') advSet('supportPaused', null);
+      if (why === 'future') advSet('futurePaused', null);
       parts.push(`New lineup: ${swapText(f)} (${note}; ${hero.name} levels up from Lv ${lv} to ${target} while playing)`);
       return { uid: want[0], name: hero.name };
     };
@@ -6594,14 +6612,51 @@
       parts.push(`New lineup: ${swapText(now)} (stronger now)`);
       return null;
     }
+    // the best stored hero to level (checked lineups first, then the look-ahead), and how much their lineup gains
+    const bigD = dpsBig(live, roles), dpsIn = (f) => bigD || f.inc.every((h) => upFirst(h, false, roles)); // DPS first
+    let LATER;
+    const later = async () => {
+      if (LATER !== undefined) return LATER;
+      // a fair comparison: the newcomer is simulated at the party's level, so whoever goes out must be near it too, or
+      // the newcomer must be rarer (else it only measures levels, not heroes)
+      const fair = (f) => simUids(f).every((u) => { const i = f.inc.findIndex((h) => h.uid === u), o = f.out[i] && heroBy(f.out[i].uid), n = heroBy(u);
+        return levelWorth(u) && (!o || (n && (n.rarity || 0) > (o.rarity || 0)) || o.baseLevel >= P.level - CFG.levelGap); });
+      const x = cands.find((f) => f.sims.length && oneNew(f) && dpsIn(f) && fair(f) && f.hunt.xph >= c.hunt.xph * (1 + CFG.investMinGain) && !blocked(f));
+      if (x) return (LATER = { f: x, gain: x.hunt.xph / c.hunt.xph - 1 });
+      const fp = await futurePick(P, live, block, say);
+      return (LATER = fp && dpsIn(fp.f) && fp.f.inc.every((h) => levelWorth(h.uid)) ? { f: fp.f, gain: fp.gain || 0 } : null);
+    };
+    // your rule: the bigger gain levels first. A tank/healer catch-up gives the leveling slot to a stored hero whose lineup
+    // wins by CFG.investBigGain+ at their level, and comes back afterwards (even inside the usual interval)
+    if (L && !fragPhase && isSupport(L)) {
+      const lt = await later();
+      if (lt && lt.gain >= CFG.investBigGain) {
+        advSet('leveling', null);
+        advSet('supportPaused', { uid: L.uid, name: L.name, t: Date.now() });
+        parts.push(`${L.name} steps aside: ${lt.f.inc.map((h) => h.name).join(', ')} gains more (+${Math.round(lt.gain * 100)}% XP/h at their level) and levels first`);
+        L = null;
+      }
+    }
     if (L) { await train([L.uid], parts, say); return null; } // one hero levels at a time; spare heroes' training helps
+    if (fragPhase) return null; // no one joins to level while the party hunts class fragments
+    // a hero who stepped out for fragment hunting comes back to their target
+    const fz = advCfg('futurePaused', null);
+    if (fz) {
+      const h = (live.roster || []).find((x) => x.uid === fz.uid);
+      if (!h || h.baseLevel >= fz.target || !levelWorth(fz.uid) || Date.now() - fz.t > 3 * 24 * 3600 * 1000) advSet('futurePaused', null);
+      else {
+        const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === fz.uid && fresh(r) && !blocked(r)).sort((a, b) => b.t - a.t)[0];
+        if (f) return join(f, 'back to leveling after fragment hunting', 'future', fz.target);
+      }
+    }
+    { const lt = await later(); if (lt && lt.gain >= CFG.investBigGain) return join(lt.f, `stronger once they catch up (+${Math.round(lt.gain * 100)}% XP/h at their level)`, 'future'); }
     // 2. harder content (dungeons, trials, the Depths) needs a real tank and healer, not just farm speed: the best one
     // of each you own levels to CFG.supportBehind below the lowest DPS (your rule), or to the party when content needs one
     // (supportGap). One that fell behind joins in place of the hero
     // whose absence costs the least, levels up, then the fastest farming lineup is free to come back.
     const sup = supportNeed(live, roles, block);
     const needS = sup && sup.behind && supportNeeded(P, sup.role, roles);
-    if (sup && !fragPhase && (needS || sup.catchUp)) {
+    if (sup && (needS || sup.catchUp)) {
       const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === sup.h.uid && fresh(r) && keepsLeveler(r)
         && !['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === r.out[0].uid) || {}, roles))).sort((a, b) => b.t - a.t)[0];
       const rn = sup.role === 'tank' ? 'tank' : 'healer';
@@ -6610,11 +6665,9 @@
     }
     // 3. bringing in a low-level hero costs the party strength for the whole time they level (Lv 26→39 is ~10M XP,
     // about a day): only worth it for a big, lasting gain at their target level, not a 3% one
-    const bigD = dpsBig(live, roles), dpsIn = (f) => bigD || f.inc.every((h) => upFirst(h, false, roles)); // DPS first
-    let later = cands.find((f) => f.sims.length && oneNew(f) && dpsIn(f) && f.hunt.xph >= c.hunt.xph * (1 + CFG.investMinGain) && !blocked(f));
-    if (!later) { const fp = await futurePick(P, live, block, say); if (fp && dpsIn(fp.f)) later = fp.f; }
-    if (!later) return null;
-    return join(later, 'stronger once they catch up', 'future');
+    const lt = await later();
+    if (!lt) return null;
+    return join(lt.f, 'stronger once they catch up', 'future');
   }
   /** Your rule: a tank or healer far behind is brought in to level only when content needs one, so their leveling isn't
    *  wasted if a better one comes along. Needed = a checked lineup with that role (the real combat checks of the party
