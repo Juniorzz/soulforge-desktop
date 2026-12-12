@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.8
+// @version      3.101.9
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.8'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.9'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -120,6 +120,9 @@
     bmSoulsDay: 30,         // Souls the market may spend a day on upgrades: the default of the slider on top of the panel (0–3,000)
     farmSeconds: 600,       // Farm/h: simulated hunting seconds per test
     farmFastSeeds: 2,       // Farm/h: hunts per option in the screening round
+    screenOver: 1500,       // party planner: above this many lineups, stored heroes are screened in single swaps first
+    screenMargin: 0.15,     // and kept when one swap comes within this (log score, ~16%) of the best swap of its role mix
+    commonSkipEpic: 5,      // your rule: with this many Epic+ heroes (3+ subclasses), stored Commons are fodder, not lineup candidates
     lineupReuseH: 2,        // party planner: a lineup whose heroes didn't change keeps its fast-pass score this long
     farmSeeds: 4,           // Farm/h: hunts per option in the final check
     farmMinGain: 0.03,      // Farm/h: only suggests changes that yield 3%+ more XP/h
@@ -3522,6 +3525,15 @@
       const minR = Math.min(...party.map((h) => h.rarity));
       cands = cands.filter((h) => isParty.has(h.uid) || h.rarity >= minR || !cands.some((o) => o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= minR));
     }
+    // your rule: once the account has a variety of Epic+ heroes (CFG.commonSkipEpic of them, of 3+ subclasses), a stored
+    // Common is fusion fodder, not a lineup candidate, unless it's the only tank or the only healer you have
+    const epic = cands.filter((h) => h.rarity >= 2);
+    if (epic.length >= CFG.commonSkipEpic && new Set(epic.map((h) => h.subclassId)).size >= 3) {
+      const onlyOf = (h) => { const r = roleOf(h, roles); return (r === 'tank' || r === 'heal') && !cands.some((o) => o.uid !== h.uid && roleOf(o, roles) === r); };
+      cands = cands.filter((h) => isParty.has(h.uid) || h.rarity > 0 || onlyOf(h));
+    }
+    // the screening pass (planPartyNow) can narrow the stored heroes to the ones that came close in single swaps
+    if (opts.only) cands = cands.filter((h) => isParty.has(h.uid) || opts.only.has(h.uid));
     const roleKey = (hs) => hs.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
     const want = roleKey(party), noHeal = want.split(',').filter((r) => r && r !== 'heal').join(','), noTank = want.split(',').filter((r) => r && r !== 'tank').join(',');
     const lineups = [], tpl = partyTemplate(), need = tpl ? tplNeed(tpl, size) : {};
@@ -3546,7 +3558,7 @@
       for (let i = start; i < cands.length; i++) { acc.push(cands[i]); pick(i + 1, acc); acc.pop(); }
     };
     pick(0, []);
-    return { level, lineups, isParty };
+    return { level, lineups, isParty, cands };
   }
 
   /** One check at a time: they all load their party into the same simulators. */
@@ -3556,7 +3568,7 @@
     const { X5 } = GAME;
     const party = save.heroes, size = party.length;
     if (!size) throw new Error('no heroes in the party');
-    const { level, lineups, isParty } = partyLineups(save, roles, opts);
+    let { level, lineups, isParty, cands } = partyLineups(save, roles, opts);
 
     const mix = monsterMix(save.mapId, focus);
     const ref0 = party.map((h) => { const st = X5(save, h); return st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0))
@@ -3631,23 +3643,56 @@
     for (const [k, v] of LINEUP_CACHE.m) if (now - v.at > maxAge) LINEUP_CACHE.m.delete(k);
     const hsig = (h) => [h.uid, h.rarity, h.baseLevel, h.subclassId, h.element, (h.traits || []).map((t) => t.id + (t.el || '')).join('+'),
       JSON.stringify(h.skillBooks || {}), JSON.stringify(h.skillPts || {}), h.petUid ?? ''].join(':');
-    const res = [];
     let reused = 0;
-    await huntWhileThinking(lineups.length > 20 ? 120000 : 0);
-    for (let i = 0; i < lineups.length; i++) {
-      const key = lineups[i].map(hsig).join('|'), hit = LINEUP_CACHE.m.get(key);
-      if (hit) { res.push({ ...hit.r, lineup: lineups[i] }); reused++; continue; }
+    // one lineup's fast score (light record), from the reuse cache when its heroes are unchanged; null if it can't be scored
+    const fastScore = async (lu) => {
+      const key = lu.map(hsig).join('|'), hit = LINEUP_CACHE.m.get(key);
+      if (hit) { reused++; return { ...hit.r, lineup: lu }; }
       try {
-        const { vs, ...light } = await score(lineups[i]);
+        const { vs, ...light } = await score(lu);
         light.uids = vs.heroes.map((h) => h.uid);
         LINEUP_CACHE.m.set(key, { at: now, r: light });
-        res.push({ ...light, lineup: lineups[i] });
-      } catch (e) { log('party planner: lineup skipped', e); }
-      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length}${reused ? `, ${reused} reused` : ''})`, CFG.progScoreShare * (i + 1) / lineups.length);
-      await yieldNow(); // one lineup at a time, so the game never stalls
+        await yieldNow(); // one lineup at a time, so the game never stalls
+        return { ...light, lineup: lu };
+      } catch (e) { log('party planner: lineup skipped', e); return null; }
+    };
+    await huntWhileThinking(lineups.length > 20 ? 120000 : 0);
+    // Screening, for big pools (more than CFG.screenOver lineups, e.g. after opening many chests): each stored hero first
+    // goes into the party alone, in every slot, with the same fast score. Lineups are compared only within the same role
+    // mix (a tank adds a survival term), and a hero stays a candidate when one of its swaps comes within
+    // CFG.screenMargin of the best swap of that mix. The full scan then combines only those heroes.
+    let screened = null, screenLus = [];
+    if (lineups.length > CFG.screenOver) {
+      const pc = party.map((h) => cands.find((x) => x.uid === h.uid) || h);
+      const stored = cands.filter((h) => !isParty.has(h.uid));
+      const swaps = [];
+      for (const c of stored) for (let i = 0; i < size; i++) {
+        const lu = pc.map((h, j) => (j === i ? c : h));
+        if (new Set(lu.map((h) => h.subclassId)).size === size) swaps.push({ c, lu });
+      }
+      const mixKey = (lu) => lu.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
+      const best = new Map();
+      for (let i = 0; i < swaps.length; i++) {
+        const r = await fastScore(swaps[i].lu);
+        swaps[i].t = r ? r.t : -Infinity; swaps[i].mix = mixKey(swaps[i].lu);
+        if (r && !(best.get(swaps[i].mix) >= r.t)) best.set(swaps[i].mix, r.t);
+        if (i % 4 === 3 || i === swaps.length - 1) status(`Screening ${stored.length} stored heroes… (${i + 1}/${swaps.length})`, 0.15 * CFG.progScoreShare * (i + 1) / swaps.length);
+      }
+      screenLus = swaps.map((x) => x.lu);
+      const keep = new Set(swaps.filter((x) => x.t >= best.get(x.mix) - CFG.screenMargin).map((x) => x.c.uid));
+      const narrowed = partyLineups(save, roles, { ...opts, only: keep });
+      screened = `screened ${stored.length} stored heroes down to ${keep.size} (${lineups.length.toLocaleString('en-US')} → ${narrowed.lineups.length.toLocaleString('en-US')} lineups)`;
+      log('party planner:', screened);
+      lineups = narrowed.lineups;
+    }
+    const res = [];
+    for (let i = 0; i < lineups.length; i++) {
+      const r = await fastScore(lineups[i]);
+      if (r) res.push(r);
+      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length}${reused ? `, ${reused} reused` : ''})`, CFG.progScoreShare * ((screened ? 0.15 : 0) + (screened ? 0.85 : 1) * (i + 1) / lineups.length));
     }
     // only the lineups that still exist stay cached (heroes fused away or sold drop out)
-    const seen = new Set(lineups.map((l) => l.map(hsig).join('|')));
+    const seen = new Set([...lineups, ...screenLus].map((l) => l.map(hsig).join('|'))); // screening swaps too: the next plan reuses them
     for (const k of [...LINEUP_CACHE.m.keys()]) if (!seen.has(k)) LINEUP_CACHE.m.delete(k);
     const cur = res.find((r) => !r.inc.length);
     if (!cur) throw new Error("couldn't score the current party");
@@ -3687,7 +3732,7 @@
     // with what a swap needs (who goes in and out, pets): the party roles and the tank/healer catch-up pick from these
     const ranked = res.map((r) => ({ names: r.names, sims: r.sims, t: r.t, dps: r.dps, ehp: r.ehp, cur: r === cur,
       uids: r.uids || r.vs.heroes.map((h) => h.uid), inc: r.inc, out: r.out, pets: r.pets, invest: r.invest }));
-    return { level, count: lineups.length, keepRoles: !!opts.keepRoles, equalWeapon: !!opts.equalWeapon, cur, finals, ranked, map, savedAt: Date.now() };
+    return { level, count: lineups.length, screened, keepRoles: !!opts.keepRoles, equalWeapon: !!opts.equalWeapon, cur, finals, ranked, map, savedAt: Date.now() };
   }
 
   /** Puts a lineup in place: unequip the outgoing heroes, swap the new ones in, move pets, then re-fit gear. */
