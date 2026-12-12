@@ -5318,14 +5318,32 @@
   const gearChanges = (vs) => { const live = liveSave(), ch = [];
     vs.heroes.forEach((v) => { const hi = live.heroes.findIndex((h) => h.uid === v.uid); if (hi < 0) return; SLOTS.forEach((sl) => { if (v.equipment[sl]) ch.push({ hero: hi, slot: sl, to: { uid: v.equipment[sl].uid } }); }); });
     return ch; };
+  // the farming party as it is (party, pets, gear), kept until it's back (survives a reload: the next cycle puts it back)
+  const snapParty = (what) => { const s0 = liveSave(); lsSet(DEPTHS_SNAP, { t: Date.now(), what, party: s0.heroes.map((h) => h.uid), pets: s0.heroes.map((h) => [h.uid, h.petUid]), eq: s0.heroes.map((h) => ({ uid: h.uid, slots: Object.fromEntries(SLOTS.map((k) => [k, h.equipment[k] ? h.equipment[k].uid : null])) })) }); };
+  /** Your rule: the Depths and dungeons are only good for their rewards, so they're fought only with the strongest party,
+   *  never with a hero who is leveling (far below the others). The strongest = the planner's ready lineup (no leveling,
+   *  every hero near the party's level) with the fewest hunt wipes, then the most boss wins, then XP/h.
+   *  Returns { f } (null: the party as it is) or { wait } when it can't be set yet (no plan right after a reload). */
+  function strongestReady() {
+    const save = liveSave();
+    const lv = save.heroes.map((h) => h.baseLevel).sort((a, b) => b - a), top2 = lv[1] != null ? lv[1] : lv[0];
+    const low = (hs) => hs.some((h) => h.baseLevel < top2 - CFG.levelGap);
+    const P = PARTY, same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === save.heroes.map((h) => h.uid).join();
+    if (!same) return low(save.heroes) ? { wait: "a hero in the party is leveling and the strongest lineup isn't planned yet" } : { f: null };
+    const all = [...save.heroes, ...(save.roster || [])];
+    const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
+    const ok = P.finals.filter((f) => f.hunt && f.vs && !f.sims.length && !(f.invest && f.invest.length) && !low(f.vs.heroes) && f.inc.every((h) => all.some((x) => x.uid === h.uid)));
+    if (!ok.length) return { wait: 'no ready lineup without a hero who is leveling' };
+    ok.sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (rate(b) - rate(a)) || (b.hunt.xph - a.hunt.xph));
+    return { f: ok[0] === P.cur ? null : ok[0] };
+  }
   async function runDepths(D, parts, say) {
     const c = D.pick; if (!c) return;
     const s0 = liveSave(), f0 = s0.depthsFloor || 0, back = CAMP_STAGE || { map: s0.lastHuntMap, stage: s0.stage };
     if (s0.dungeon) return;
     let swapped = false;
     if (!c.cur) {
-      // the farming party as it is, kept until it's back (survives a reload: the next cycle puts it back)
-      lsSet(DEPTHS_SNAP, { t: Date.now(), what: 'the Depths', party: s0.heroes.map((h) => h.uid), pets: s0.heroes.map((h) => [h.uid, h.petUid]), eq: s0.heroes.map((h) => ({ uid: h.uid, slots: Object.fromEntries(SLOTS.map((k) => [k, h.equipment[k] ? h.equipment[k].uid : null])) })) });
+      snapParty('the Depths');
       say(`Depths party: ${c.names.join(', ')}…`);
       await applyParty(c.f, say);
       await apply({ changes: gearChanges(c.vs) }, say);
@@ -6765,15 +6783,26 @@
       // 1) daily dungeons (once per day, or when asked): every run is fought at the richest difficulty the party wins
       // CFG.dungeonWinMin+ of the time in sims. While runs are left (none winnable yet) it looks again every 2 h.
       if (advCfg('dungeons', true) && (manual || (advCfg('dgDay', '') !== (save.daily || {}).day && Date.now() > advCfg('dgNext', 0)))) {
+        let swapped = false;
         try {
-          DGN = await planDungeons(say);
-          const { done, errs } = await runDungeons(DGN, say);
-          if (done.length) parts.push('Dungeons: ' + done.join(' · '));
-          if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
-          DGN = await planDungeons(say); // what's left
-          const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
-          if (!left) advSet('dgDay', (liveSave().daily || {}).day); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
+          // a party left swapped by an interrupted run goes back first (so the snapshot is the real farming party)
+          const u0 = lsGet(DEPTHS_SNAP, null);
+          if (u0 && !advCfg('depthsRun', null)) { await restoreSnap(u0, say); localStorage.removeItem(DEPTHS_SNAP); }
+          // your rule: dungeons only with the strongest party (never a hero who is leveling)
+          const sp = strongestReady();
+          if (sp.wait) { parts.push('Dungeons wait: ' + sp.wait); advSet('dgNext', Date.now() + 15 * 60 * 1000); }
+          else {
+            if (sp.f) { snapParty('the dungeons'); say(`Dungeon party: ${sp.f.names.join(', ')}…`); await applyParty(sp.f, say); await apply({ changes: gearChanges(sp.f.vs) }, say); swapped = true; }
+            DGN = await planDungeons(say);
+            const { done, errs } = await runDungeons(DGN, say);
+            if (done.length) parts.push('Dungeons: ' + done.join(' · ') + (swapped ? ` (with ${sp.f.names.join(', ')})` : ''));
+            if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
+            DGN = await planDungeons(say); // what's left
+            const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
+            if (!left) advSet('dgDay', (liveSave().daily || {}).day); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
+          }
         } catch (e) { parts.push('Dungeons skipped: ' + gameMsg(e.message)); advSet('dgNext', Date.now() + 2 * 3600 * 1000); }
+        if (swapped && !liveSave().dungeon) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Dungeons: farming party restored'); } catch (_) { /* the next cycle puts it back */ } } }
       }
       // 1b) the Depths, before the long checks (they can take 15 min): a party left swapped by an interrupted run goes back first; then the climb is simulated
       // (each cycle while floors are being won, after a loss once the party got stronger or 6 h passed)
@@ -7110,7 +7139,7 @@
     bindAdvSw(out); fitPanel();
   }
 
-  window.__sfoDebug = { VERSION, moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
+  window.__sfoDebug = { VERSION, moveCal: () => calibrateMove(() => {}, true), moveState: () => MOVE_E, errors: (n) => errList(n), errorsRaw: () => lsGet(ERR_KEY, []), syncGameSettings, planDepths: () => planDepths(() => {}), depthsState: () => DEPTHS, strongestReady: () => strongestReady(), planDungeons: () => planDungeons(() => {}), loadSim, questList: () => questList(), questDetour: (q) => questDetour(q || (() => {})), questPlan: () => QUEST_PLAN, planGrow: () => planGrow(), rarityName: (r) => RARITY(r), roleGuards, recentParty, keepUids, supportNeed: () => supportNeed(liveSave(), loadRoles(), advCfg('levelBlock', {})), partyTemplate, fitsTemplate, realWiped: (m, st) => realWiped(liveSave(), m, st), wipeLog: () => lsGet(WIPE_KEY, []), partyLineups: (o) => partyLineups(liveSave(), loadRoles(), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), ...(o || {}) }), runeTier, sellPlan, runClean, autoSell, reforgeOptions,
     // every beaten stage of every map, with the planner's full check (CFG.farmSeeds hunts of CFG.farmSeconds), plus the planner's pick
     travelTable: () => simTurn(async () => {
       const save = liveSave(), maps = huntMaps(save), sim = await loadSim(); await sim.setSave(save);
