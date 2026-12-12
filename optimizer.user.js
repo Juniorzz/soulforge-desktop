@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.9
+// @version      3.101.10
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.9'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.10'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5386,7 +5386,8 @@
     if (!front) return;
     const dc = [550, 1100, 450, 850, 250, 150, 200, 80, 40, 100]; // the game's Workshop cost per map pair
     const costOf = (sv, m) => { const i = order.indexOf(m), c = Math.max(1, dc[Math.min(dc.length - 1, Math.floor(i / 2))]); return Math.ceil(c / (m === front ? Math.min(2, 1 + (sv.stageFails || 0) * 0.1 + (sv.stageStuckHours || 0) * 0.05) : 1)); };
-    const piecesOf = (m) => Object.values(GAME.B).filter((d) => d.region === 100 + order.indexOf(m));
+    // the game's list of craftable pieces (worker Nt): the map's region, never a Unique (the Abyss has some since 12/11)
+    const piecesOf = (m) => Object.values(GAME.B).filter((d) => d.region === 100 + order.indexOf(m) && !d.unique);
     const lvl = s.heroes.map((h) => h.baseLevel), lead = advCfg('leveling', null);
     // which piece, from which map: the best one a hero can wear now, among the maps whose materials cover it
     // a Rare rolls 2 stat lines (the item class's main stat is 3x as likely), each within the item's range
