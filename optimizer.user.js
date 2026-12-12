@@ -6610,6 +6610,17 @@
    *  plan, the current party included, stored heroes simulated at the party's level) does clearly better at the hard
    *  parts than the best checked lineup without one: fewer wipes while hunting, or the stage boss won 2+ times more in
    *  10, or won comfortably (CFG.travelBossWin) where none without one does. */
+  /** Your rule: when an upgrade (levels, rarity, gear, books, tomes, traits…) has to choose between heroes, the DPS always
+   *  come first; tanks and healers get them once the DPS are big: every party DPS CFG.dpsBigRarity+ (Immortal) and within
+   *  CFG.levelGap levels of the party's top hero. */
+  function dpsBig(save, roles = loadRoles()) {
+    const hs = ((save && save.heroes) || []).filter((h) => roleOf(h, roles) === 'dps');
+    if (!hs.length) return true;
+    const top = Math.max(...save.heroes.map((h) => h.baseLevel || 0));
+    return hs.every((h) => (h.rarity || 0) >= CFG.dpsBigRarity && (h.baseLevel || 0) >= top - CFG.levelGap);
+  }
+  /** 1 when this hero's upgrades come first (a DPS, or anyone once the DPS are big), else 0 ('off' heroes: 0). */
+  function upFirst(h, big, roles = loadRoles()) { const r = roleOf(h || {}, roles); return r === 'off' ? 0 : big || r === 'dps' ? 1 : 0; }
   function supportNeeded(P, role, roles) {
     if (!P || !P.cur || !P.cur.hunt) return false;
     const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
