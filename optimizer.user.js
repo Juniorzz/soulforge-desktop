@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.43
+// @version      3.101.44
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.43'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.44'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6152,7 +6152,19 @@
     for (const h of s ? s.heroes : []) out.add(h.uid);
     return out;
   };
-  const keepUids = () => new Set([...(PARTY ? PARTY.finals.flatMap((f) => f.inc.map((h) => h.uid)) : []), ...usesKeep(), ...roleGuards(), ...recentParty()]);
+  // the planner's picks: only the best-ranked copy of each subclass (finals come best first). The game never lets two of
+  // one subclass into the party, so a second copy the planner also listed (two Lv 1 Soul Reapers scoring alike) can
+  // never be used and stays fodder like any spare
+  const plannerKeep = () => {
+    if (!PARTY) return [];
+    const s = liveSave(), all = s ? [...s.heroes, ...(s.roster || [])] : [], bySub = new Map();
+    for (const f of PARTY.finals) for (const h of f.inc) {
+      const x = all.find((o) => o.uid === h.uid), k = x && x.subclassId ? x.subclassId : 'uid' + h.uid;
+      if (!bySub.has(k)) bySub.set(k, h.uid);
+    }
+    return [...bySub.values()];
+  };
+  const keepUids = () => new Set([...plannerKeep(), ...usesKeep(), ...roleGuards(), ...recentParty()]);
   // who the last "who has a use" answer protects. It may be older than the roster (it's kept across restarts and
   // fusions don't wait for a new one): any hero it didn't judge, or whose rarity changed since, counts as useful
   function usesKeep() {
