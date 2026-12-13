@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.31
+// @version      3.101.32
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.31'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.32'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3848,28 +3848,32 @@
       const code = `self.__sfoSc=(()=>{'use strict';let CFG=null,MOVE_E=null,STG={};const GAME=${sim.scoreGame};`
         + `const SLOTS=${JSON.stringify(SLOTS)},LS={roles:''};const log=()=>{},lsGet=(k,d)=>d,store=()=>({getState:()=>({stage:STG})}),yieldNow=()=>Promise.resolve();`
         + `const isMelee=${isMelee.toString()};const moveE=${moveE.toString()};\n${src.slice(a, b)}\n`
-        + `let C=null;return{env:(e)=>{CFG=e.CFG;MOVE_E=e.MOVE_E;STG=e.STG;return 1},`
-        + `ctx:(x)=>{C=makeScorer(x.save,x.roles,x.focus,x.opts,x.save.heroes,new Set(x.save.heroes.map((h)=>h.uid)),true);return 1},`
-        + `score:async(lu)=>{const{vs,...light}=await C.score(lu);light.uids=vs.heroes.map((h)=>h.uid);return light},clear:()=>{C=null;return 1}}})();1`;
+        + `const C=new Map();return{`
+        + `ctx:(id,x,e)=>{C.set(id,{e,s:null,x});return 1},`
+        + `score:async(id,lu)=>{const c=C.get(id);CFG=c.e.CFG;MOVE_E=c.e.MOVE_E;STG=c.e.STG;`
+        + `if(!c.s)c.s=makeScorer(c.x.save,c.x.roles,c.x.focus,c.x.opts,c.x.save.heroes,new Set(c.x.save.heroes.map((h)=>h.uid)),true);`
+        + `const{vs,...light}=await c.s.score(lu);light.uids=vs.heroes.map((h)=>h.uid);return light},clear:(id)=>{C.delete(id);return 1}}})();1`;
       try { await Promise.all(sim.calls.map((c) => c(code, 60000))); return true; } catch (e) { log('scoring workers', e); return false; }
     })();
     return (await sim.scoreReady) ? sim : null;
   }
   // light records (as fastScore keeps them) for these lineups, in order; null where a worker failed
+  let SCORE_ID = 0;
   async function scoreInWorkers(sim, save, roles, focus, opts, lus, onOne) {
     const st = (store() && store().getState().stage) || {};
+    // each batch has its own context in the workers (a self-test and a plan can overlap: neither touches the other's)
+    const id = ++SCORE_ID;
     const env = JSON.stringify({ CFG, MOVE_E, STG: { mapId: st.mapId, level: st.level } }), ctx = JSON.stringify({ save, roles, focus, opts });
-    await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.env(${env})`, 60000)));
-    await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.ctx(${ctx})`, 120000)));
+    await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.ctx(${id},${ctx},${env})`, 120000)));
     const out = new Array(lus.length).fill(null); let next = 0;
     await Promise.all(sim.calls.map(async (c) => {
       while (next < lus.length) {
         const i = next++;
-        try { out[i] = await c(`self.__sfoSc.score(${JSON.stringify(lus[i])})`, 300000); } catch (e) { log('scoring worker: lineup', e); }
+        try { out[i] = await c(`self.__sfoSc.score(${id},${JSON.stringify(lus[i])})`, 300000); } catch (e) { log('scoring worker: lineup', e); }
         if (onOne) onOne();
       }
     }));
-    try { await Promise.all(sim.calls.map((c) => c('self.__sfoSc.clear()', 30000))); } catch (_) { /* the next batch replaces it */ }
+    try { await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.clear(${id})`, 30000))); } catch (_) { /* the next batch replaces it */ }
     return out;
   }
   function planParty(...a) { return simTurn(() => planPartyNow(...a)); }
@@ -6896,7 +6900,9 @@
     // wins by CFG.investBigGain+ at their level, and comes back afterwards (even inside the usual interval)
     if (L && !fragPhase && isSupport(L)) {
       const lt = await later();
-      if (lt && lt.gain >= CFG.investBigGain) {
+      // a lineup that drops the leveler itself doesn't count: with the tank/healer leveling in the party, "a DPS in
+      // their place" looks like a big gain (a support adds little XP/h) and it would undo the catch-up
+      if (lt && lt.gain >= CFG.investBigGain && !lt.f.out.some((o) => o.uid === L.uid)) {
         advSet('leveling', null);
         advSet('supportPaused', { uid: L.uid, name: L.name, t: Date.now() });
         parts.push(`${L.name} steps aside: ${lt.f.inc.map((h) => h.name).join(', ')} gains more (+${Math.round(lt.gain * 100)}% XP/h at their level) and levels first`);
