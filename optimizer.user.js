@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.32
+// @version      3.101.33
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.32'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.33'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -590,6 +590,10 @@
       if (!sn(30) || !sn(30).catchUp || sn(30).target !== 40) return 'a tank 20 below the lowest DPS is not brought in to level to 10 below it';
       if (sn(37) && sn(37).catchUp) return 'a tank 13 below the lowest DPS swaps in again (no interval)';
       if (supportTarget(pt(30), {}, -1, false, 60) !== 40 || supportTarget(pt(30), {}, -1, true, 60) !== 60) return 'the leveling target is wrong';
+      // a DPS far below the party (just joined to level) isn't the bar: the tank still catches up to the farming DPS
+      const pl = { heroes: [{ uid: -2, classId: 'x', baseLevel: 60 }, { uid: -3, classId: 'y', baseLevel: 20 }], roster: [{ uid: -1, classId: 'knight', baseLevel: 33, rarity: 2 }] };
+      const sl = supportNeed(pl, {}, {});
+      if (!sl || !sl.catchUp || sl.target !== 50) return 'a Lv 20 DPS leveling in the party stops the tank catch-up';
       return null;
     });
     // your rule: upgrades go to the DPS first until they're big
@@ -6974,11 +6978,14 @@
    *  - behind: more than CFG.supportGap below the party's middle hero (they level to the party only when content needs
    *    them, supportNeeded).
    *  The one furthest behind first. */
+  // the party's DPS within CFG.levelGap of its highest hero (the ones actually farming; not a hero far behind)
+  const farmDps = (heroes, roles) => { const top = Math.max(0, ...heroes.map((h) => h.baseLevel || 0)); return heroes.filter((h) => roleOf(h, roles) === 'dps' && (h.baseLevel || 0) >= top - CFG.levelGap); };
   function supportNeed(live, roles, block) {
     const party = live.heroes;
     if (party.length < 2) return null;
     const lv = party.map((h) => h.baseLevel).sort((a, b) => a - b), mid = lv[Math.floor((lv.length - 1) / 2)];
-    const dps = party.filter((h) => roleOf(h, roles) === 'dps').map((h) => h.baseLevel);
+    // the farming DPS: a hero far below the party (one just joined to level) isn't the bar a tank/healer catches up to
+    const dps = farmDps(party, roles).map((h) => h.baseLevel);
     const low = dps.length ? Math.min(...dps) : lv[0];
     const all = [...party, ...(live.roster || [])].filter((h) => GAME.F[h.classId]);
     const out = [];
@@ -6998,7 +7005,7 @@
    *  CFG.supportBehind; the party's level when content needs one. */
   function supportTarget(live, roles, uid, needed, partyLevel) {
     if (needed) return partyLevel;
-    const dps = live.heroes.filter((h) => h.uid !== uid && roleOf(h, roles) === 'dps').map((h) => h.baseLevel);
+    const dps = farmDps(live.heroes.filter((h) => h.uid !== uid), roles).map((h) => h.baseLevel);
     return (dps.length ? Math.min(...dps) : partyLevel) - CFG.supportBehind;
   }
 
