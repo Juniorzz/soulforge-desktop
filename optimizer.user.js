@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.33
+// @version      3.101.35
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.33'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.35'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -173,10 +173,10 @@
     petGoldShare: 0.05,     // pets: a pet fusion costs at most 5% of the spare gold (2k Common, 10k Rare, 50k Epic, 250k Legendary)
     petLadderPerCycle: 6,   // pets: spare-pet fusions per Advisor pass
     fragSlack: 0.5,
-    // your call (Dec 12): the 200 daily class-fragment rolls take too long to be worth chasing, so the party stays on the
-    // best XP/chests/h spot and fragments come as they come (market buys and evolution Trials still run). With this off,
-    // nothing waits for the rolls: no fragment-spot travel, no stepping out of the leveling slot, no Depths hold or reset.
-    fragHunt: false,
+    // the 200 daily class-fragment rolls (your call, Dec 12, late): farmed on a stage 5 (xx-5: 0.4% a boss roll, x2 past
+    // 35 stages beaten, and only boss rolls count toward the 500 pity) until they're used up; a leveler steps out for
+    // them and comes back after, the Depths wait for them. Off: the party stays on the best XP/chests/h spot.
+    fragHunt: true,
     potLow: 500,            // potions: below 500 health or mana potions, a restock trip…
     potFill: 3000,          // …tops both up to 3,000 (12 and 15 gold each), after the current fight/boss
     investBigGain: 0.50,    // your rule: the bigger gain levels first: a stored hero whose lineup wins by 50%+ XP/h at their level takes the leveling slot from a tank/healer catch-up
@@ -5471,6 +5471,7 @@
   let DEPTHS = null;
   const PAGE_T0 = Date.now(); // this page's start: a Depths run older than it was cut by the reload
   const DEPTHS_SNAP = 'sfOtim.depthsSnap';
+  let DEPTHS_PARTY = null; // the Depths' own lineup plan while a hero levels in the party (see planDepthsNow)
   function planDepths(...a) { return simTurn(() => planDepthsNow(...a)); }
   async function planDepthsNow(say) {
     const sim = await loadSim();
@@ -5484,7 +5485,20 @@
     const curLow = low(save.heroes);
     const cands = curLow ? [] : [{ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true }];
     // the planner's finalists, if they were planned for this very party and need no leveling or refining
-    const P = PARTY, same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === save.heroes.map((h) => h.uid).join();
+    // with a hero leveling in the party, the planner (which keeps the party's roles) only has lineups with that hero
+    // when they're the only one of their role (a tank catching up): the Depths then plan their own lineups without
+    // keeping roles (the climb sims decide whether a tank pays), for this party, kept 6 h
+    let P = PARTY;
+    const partyKey = save.heroes.map((h) => h.uid).join();
+    if (curLow) {
+      if (!DEPTHS_PARTY || DEPTHS_PARTY.key !== partyKey || Date.now() - DEPTHS_PARTY.at > 6 * 3600 * 1000) {
+        say('Depths: a lineup without the hero who is leveling…');
+        const DP = await planPartyNow(clone(save), loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: false, equalWeapon: false }, say); // real gear: the climb can't wait for a refine
+        DEPTHS_PARTY = { key: partyKey, at: Date.now(), P: DP };
+      }
+      P = DEPTHS_PARTY.P;
+    }
+    const same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === partyKey;
     if (same) {
       const roles = loadRoles(), mix = (f) => f.vs.heroes.map((h) => roleOf(h, roles)).sort().join('+');
       const seen = new Set(curLow ? [] : [mix(P.cur)]);
