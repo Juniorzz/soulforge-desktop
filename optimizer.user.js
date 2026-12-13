@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.29
+// @version      3.101.30
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.29'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.30'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6600,8 +6600,11 @@
   async function futurePick(P, live, block, say) {
     const sig = advSig(live).split('|').slice(0, 2).join('|');
     if (FUTURE && FUTURE.sig === sig && FUTURE.until > Date.now()) return FUTURE.pick;
-    const floor = Math.min(...live.heroes.map((h) => h.rarity || 0));
-    const rare = (live.roster || []).filter((h) => (h.rarity || 0) > floor && h.baseLevel < P.level && !(block[h.uid] > Date.now()));
+    const core = live.heroes.filter((h) => h.baseLevel >= P.level - CFG.levelGap); // not a hero who is leveling
+    const floor = Math.min(...(core.length ? core : live.heroes).map((h) => h.rarity || 0));
+    // only heroes really behind: one within CFG.levelGap of the party is a farming hero swapped out (say, for a tank
+    // leveling), and "put them back" read as a gain made the leveler step aside for no reason
+    const rare = (live.roster || []).filter((h) => (h.rarity || 0) > floor && h.baseLevel < P.level - CFG.levelGap && !(block[h.uid] > Date.now()));
     let pick = null;
     if (rare.length) {
       const L2 = P.level + CFG.futureLevels;
