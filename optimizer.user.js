@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.44
+// @version      3.101.45
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.44'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.45'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -438,8 +438,10 @@
     ['refine cost (curve)', /=e=>1\+\.04\*Math\.max\(0,e-3\)\*\*2/],
     ['ascension cost', /Math\.round\(400\*n\*n\*[\w$]+\(t\.reqLevel\)\)/],
     ['ore price', /let r=60\*t;return n\.gold<r/],
-    // since 12/12 the ★ part halves for every rarity step past the first (refine unchanged)
-    ['transfer rule', /=\(e,t\)=>Math\.max\(0,t\.rarity-e\.rarity-1\)[\s\S]{0,300}?n=\.5\)\{let r=n\*\.5\*\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\)/],
+    // since 12/14 the ★ part is divided for every rarity step up (XFER_DIV), ascension effects stay where they are (refine unchanged)
+    ['transfer rule', /=\[1,2\.5,2\.5,4,2\.5,3,3\];function [\w$]+\(e,t\)\{let n=1;for\(let r=e\.rarity\+1;r<=t\.rarity;r\+\+\)n\/=[\w$]+\[r\]\?\?3;return n\}[\s\S]{0,300}?\{let r=n\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\);return\{\.\.\.t,stars:i,refine:a,effects:\[\.\.\.t\.effects\?\?\[\]\]\}/],
+    // …and only from an item of the same map as the new one or later (itemMap), never a Unique one (xferOk)
+    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/;function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}[\s\S]{0,4000}?Peça Única não transfere refino nem ★[\s\S]{0,600}?if\(i<a\)return`A peça de origem é do mapa/],
     ['reforge cost', /dust:Math\.round\(6\*\(1\+t\.reqLevel\/6\)\*\(1\+e\.rarity\)\),gold:Math\.round\(40\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\)\)/],
     ['boss simulation', /function [\w$]+\(e,t,n\)\{let r=new [\w$]+\(e,t,n,!0\);for\(;;\)\{let e=r\.step\(\);if\(e\)return e\}\}/],
     ['protected refine Dust cost', /return Math\.round\(4\*n\*n\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\*\.5\)\)\}const [\w$]+=e=>\([\w$]+\[e\.refine\]\?\?0\)<1/],
@@ -1831,16 +1833,29 @@
   const refCap = () => Math.max(CFG.forgeMaxRefine, CFG.forgeMaxRefineSafe);
   const starVal = (n) => n + n * (n + 1) / 2;
   const invLvl = (f, v, max) => { let r = 0; while (r < max && f(r + 1) <= v + 1e-9) r++; return r; };
-  // the game's Transfer (since 12/12): half the refine value; the ★ value halves again for every rarity step past the
-  // first (Common ★10 → Rare ★6, Epic ★4, Legendary ★2, Immortal ★1, Arcane ★1, Divine ★0)
+  // the game's Transfer (since 12/14): half the refine value; half the ★ value, divided again for every rarity step
+  // up (into Uncommon 2.5, Rare 2.5, Epic 4, Legendary 2.5, Immortal 3, Arcane 3, Divine 3). Ascension effects no longer
+  // travel: the new item keeps its own, the old one loses its own, and the game offers the new item a fresh ascension
+  // choice at its first unclaimed ★ threshold. That pick isn't counted here, so a transfer's gain is never overstated
+  const XFER_DIV = [1, 2.5, 2.5, 4, 2.5, 3, 3];
   const transferResult = (a, b) => {
-    const sf = 0.5 * 0.5 ** Math.max(0, (b.rarity || 0) - (a.rarity || 0) - 1);
+    let sf = 0.5;
+    for (let r = (a.rarity || 0) + 1; r <= (b.rarity || 0); r++) sf /= XFER_DIV[r] ?? 3;
     const stars = Math.max(b.stars || 0, invLvl(starVal, sf * starVal(a.stars || 0), 10));
     const refine = Math.max(b.refine || 0, Math.min(10 + stars, invLvl(refVal, 0.5 * refVal(a.refine || 0), 20)));
-    const have = new Set((b.effects || []).map((e) => e.asc).filter(Boolean));
-    const effects = [...(b.effects || []), ...(a.effects || []).filter((e) => e.asc && e.asc <= stars && !have.has(e.asc))];
-    return { stars, refine, effects };
+    return { stars, refine, effects: [...(b.effects || [])] };
   };
+  // the map an item belongs to (the game's own rule): an elevated item says it in its id; set pieces carry it; the rest
+  // follow their required level. Since 12/14 a transfer only goes from an item of the same map as the new one or later,
+  // and never from or to a Unique item
+  const itemMap = (defId) => {
+    const m = /^mapa(\d+)_(.+)$/.exec(defId); if (m) return Number(m[1]) - 1;
+    const d = GAME.B[defId];
+    if (d && d.setId) return d.mapIdx ?? (d.tier ?? 0) * 5 + 1;
+    return Math.max(0, Math.floor(((d && d.reqLevel != null ? d.reqLevel : 1) - 1) / 5));
+  };
+  const xferOk = (a, b) => { const da = GAME.B[a.defId], db = GAME.B[b.defId];
+    return !(da && da.unique) && !(db && db.unique) && itemMap(a.defId) >= itemMap(b.defId); };
   /** Best transfer, looking ahead (the team after the forge, with and without the transfer). */
   async function planTransfer(save, roles, focus) {
     const d = await runGenAsync((clk) => planTransferDeepGen(clk, save, roles, focus)); // pauses every few ms (one pass took ~300 ms)
@@ -1860,7 +1875,7 @@
       if (!(a.refine || a.stars) || busy(a)) continue;
       for (const b of all) {
         const da = B[a.defId], db = B[b.defId];
-        if (a.uid === b.uid || busy(b) || da.slot !== db.slot || da.classId !== db.classId || b.rarity <= a.rarity) continue;
+        if (a.uid === b.uid || busy(b) || da.slot !== db.slot || da.classId !== db.classId || b.rarity <= a.rarity || !xferOk(a, b)) continue;
         const r = transferResult(a, b);
         if (r.refine === (b.refine || 0) && r.stars === (b.stars || 0)) continue;
         const swap = new Map([[a.uid, { ...a, refine: 0, stars: 0, effects: a.effects && a.effects.filter((e) => !e.asc) }], [b.uid, { ...b, ...r }]]);
@@ -1893,7 +1908,7 @@
       if (!(a.refine || a.stars) || busy(a)) continue;
       for (const b of all) {
         const da = B[a.defId], db = B[b.defId];
-        if (a.uid === b.uid || busy(b) || da.slot !== db.slot || da.classId !== db.classId || b.rarity <= a.rarity) continue;
+        if (a.uid === b.uid || busy(b) || da.slot !== db.slot || da.classId !== db.classId || b.rarity <= a.rarity || !xferOk(a, b)) continue;
         const r = transferResult(a, b);
         if (r.refine === (b.refine || 0) && r.stars === (b.stars || 0)) continue;
         const swap = new Map([[a.uid, { ...a, refine: 0, stars: 0, effects: a.effects && a.effects.filter((e) => !e.asc) }], [b.uid, { ...b, ...r }]]);
