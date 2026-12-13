@@ -2,7 +2,7 @@
 //
 // The release holds manifest.json { "version": "1.1.0", "files": { "<name>": { "sha256": "...", "size": n } } } and the
 // files themselves as assets. A file is replaced only when its SHA-256 differs from the local one, is downloaded over
-// HTTPS from this repository's own release URLs, and matches the manifest's hash. Only the files listed in Allowed can
+// HTTPS from this repository's own release URLs, and matches the manifest's hash. Never a downgrade: a local file whose version is newer than the release's stays. Only the files listed in Allowed can
 // be written, and only next to the exe.
 //  - optimizer.user.js: swapped in place; every open account notices the change and reloads (no restart).
 //  - the exe or the WebView2 DLLs: the running files are renamed to *.old (Windows allows renaming a running exe),
@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.10";
+        public const string AppVersion = "1.1.11";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;
@@ -196,6 +196,11 @@ namespace SoulForgeDesktop
             using (var w = mk()) man = js.Deserialize<Dictionary<string, object>>(w.DownloadString(urls["manifest.json"]));
             string version = Convert.ToString(man["version"]);
             var files = (Dictionary<string, object>)man["files"];
+            // only ever forward: a local file newer than the release (a test build, a fix not yet released) stays
+            Version relApp = Ver(version), relOpt = Ver(OptPart(version));
+            Version locOpt = null;
+            try { locOpt = Ver(System.Text.RegularExpressions.Regex.Match(File.ReadAllText(Path.Combine(ExeDir, "optimizer.user.js")), @"const VERSION = '([^']+)'").Groups[1].Value); } catch { }
+            bool appNewer = relApp != null && Ver(AppVersion) > relApp, optNewer = relOpt != null && locOpt != null && locOpt > relOpt;
 
             // one updater at a time (other copies of the app in this folder)
             using (var mx = new Mutex(false, "SoulForgeDesktop.Updater"))
@@ -210,6 +215,7 @@ namespace SoulForgeDesktop
                     {
                         string name = kv.Key;
                         if (Array.IndexOf(Allowed, name) < 0) continue; // never anything else
+                        if (name == "optimizer.user.js" ? optNewer : appNewer) continue; // never a downgrade
                         string want = Convert.ToString(((Dictionary<string, object>)kv.Value)["sha256"]).ToLowerInvariant();
                         if (Sha256File(Path.Combine(ExeDir, name)) == want) continue;
                         if (!urls.ContainsKey(name)) throw new Exception(name + " is missing from the release");
@@ -234,6 +240,21 @@ namespace SoulForgeDesktop
                 }
                 finally { mx.ReleaseMutex(); }
             }
+        }
+
+        /// <summary>The first "x.y.z" in a text as a Version (null when there's none).</summary>
+        static Version Ver(string s)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(s ?? "", @"\d+(?:\.\d+){1,3}");
+            Version v;
+            return m.Success && Version.TryParse(m.Value, out v) ? v : null;
+        }
+
+        /// <summary>The optimizer's part of a manifest version, "1.1.10 (optimizer 3.101.36)" → "3.101.36".</summary>
+        static string OptPart(string s)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(s ?? "", @"optimizer\s+(\d+(?:\.\d+)+)");
+            return m.Success ? m.Groups[1].Value : null;
         }
 
         /// <summary>New binaries are in place: this account starts again on them.</summary>
