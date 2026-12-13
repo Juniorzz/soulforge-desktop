@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.47
+// @version      3.101.48
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.47'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.48'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -7211,7 +7211,10 @@
         const key = now ? now.inc.map((h) => h.uid).join(',') : '';
         if (now && key !== advCfg('lineupSeen', '') && !advCfg('swap', true)) { advSet('lineupSeen', key); parts.push(`Stronger lineup ready: ${now.inc.map((h, i) => `${now.out[i].name} → ${h.name}`).join(', ')} (Party tab)`); }
       }
-      // 3) growth
+      // 3) growth. A ladder fusion in the chores clears "who has a use" (the roster changed); without an answer every hero
+      // counts as useful, so the fusions here would never find partners while the ladder keeps going. Ask it first (the
+      // end-of-cycle step then reuses this answer: no extra work)
+      if (advCfg('fuse', true) && !USES) { try { await heroUses(say); } catch (e) { log('hero uses', e); } }
       GROW = planGrow();
       if (advCfg('traits', true) && GROW.traits && GROW.traits.scrolls > 0) {
         try { parts.push(await doTraitReroll(GROW.traits, say)); } catch (e) { parts.push('Traits skipped: ' + gameMsg(e.message)); }
