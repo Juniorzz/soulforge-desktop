@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.28
+// @version      3.101.29
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.28'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.29'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -189,6 +189,9 @@
     depthsSeeds: 3,         // the Depths: runs simulated per lineup (the worse half decides)
     depthsLineups: 3,       // …and how many other role mixes from the planner are tried besides the current party
     depthsMaxGain: 400,     // floors simulated at most per run (a strong party can climb hundreds)
+    depthsDayH: 5,          // your call (Dec 12): the Depths get the first 5-6 h of each game day: a new climb starts while
+    depthsDayMaxH: 6,       // …under 5 h were used today, one still going at 6 h is ended (reload: no penalty, floors kept);
+                            // a poor climb (under depthsMinFloors) closes the Depths for the day. The rest goes to leveling etc.
     depthsMinFloors: 5,     // a Depths trip only when it should clear at least this many new floors (after the sims-vs-real correction)
     questMaxMin: 45,        // daily quests: a detour (map, element or stage-5 Boss quest) only when it finishes within 45 min
     recentPartyH: 48,       // a hero who played in the party in the last 48 h is never used up (fusion fodder, XP donor)
@@ -588,6 +591,14 @@
       const h = { uid: -9, baseLevel: 50, subclassId: 'x', evolved: false };
       if (fragNeeds({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 200 } }).length) return 'a day with all 200 rolls used still hunts fragments';
       if (!fragNeeds({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 120 } }).length) return 'rolls left today but no fragment hunt';
+      return null;
+    });
+    // the daily Depths budget splits a climb at the game's day change (UTC-3): today's share starts when the day began
+    await t('Depths day budget', () => {
+      const t0 = dayStart(), k = (t) => new Date(t - 3 * 3600e3).toISOString().slice(0, 10);
+      if (k(t0) !== dayKey() || k(t0 - 1) === dayKey() || t0 > Date.now() || Date.now() - t0 >= 86400e3) return 'dayStart is not the start of the game day';
+      const ms = depthsToday({ t: t0 - 3600e3 }) - (advCfg('depthsDay', null) && advCfg('depthsDay', null).day === dayKey() ? advCfg('depthsDay', null).ms : 0);
+      if (Math.abs(ms - (Date.now() - t0)) > 5000) return "a climb from yesterday counts more than today's share";
       return null;
     });
     await t('stat cache', () => {
@@ -5336,6 +5347,9 @@
   // ------------------------------------------------------------ chores (what a player does by hand every day)
   // Never: opening chests/eggs/mail (the player's part), anything paid in Souls, forfeiting a dungeon.
   const dayKey = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10); // the game's day (UTC-3)
+  const dayStart = (t = Date.now()) => Math.floor((t - 3 * 3600e3) / 86400e3) * 86400e3 + 3 * 3600e3; // when it began
+  // Depths time spent today: the earlier climbs counted (depthsDay) plus the running one's share since the day began
+  const depthsToday = (run) => { const dd = advCfg('depthsDay', null), t0 = dayStart(); return (dd && dd.day === dayKey() ? dd.ms : 0) + (run ? Math.max(0, Date.now() - Math.max(run.t, t0)) : 0); };
   const sumOf = (x) => (typeof x === 'number' ? x : Object.values(x || {}).reduce((a, b) => a + (+b || 0), 0));
   // ---- the Depths: push the highest floor ------------------------------------------------------------------------
   // No entries and no cost: a lost run keeps the floor, a won floor pays its first-clear reward (floors reset every
@@ -5438,7 +5452,9 @@
     }
     // the game climbs floor after floor on its own until the party loses (it can take hours): nothing waits for it.
     // The Advisor doesn't run during a dungeon; the first cycle after it ends wraps up (depthsDone).
-    advSet('depthsRun', { t: Date.now(), day: dayKey(), f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
+    await waitUntil(() => !!liveSave().dungeon, 10);
+    const dg0 = liveSave().dungeon, dg = dg0 ? String(dg0.id || dg0.kind || '') : ''; // which run is ours (the 6 h cut checks it)
+    advSet('depthsRun', { t: Date.now(), day: dayKey(), dg, f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
     parts.push(`Depths: climbing from floor ${f0 + 1}${swapped ? ` with ${c.name} (${c.names.join(', ')})` : ''}; sims cleared ${c.median >= CFG.depthsMaxGain ? `${CFG.depthsMaxGain}+` : c.median} floor${c.median > 1 ? 's' : ''}`);
     CAMP_BY_US = false;
   }
@@ -5455,6 +5471,13 @@
     // sims vs reality: the ratio of floors really cleared to the floors the sims promised (a run the sims capped
     // proves nothing about the ratio unless it fell short of the cap). Kept as a running average, between 0.1 and 1.
     const gained = f1 - run.f0;
+    // today's Depths time; a poor climb closes the day
+    // (a climb across the day change: only the part after it counts for the new day)
+    { const dd = advCfg('depthsDay', null), cur = dd && dd.day === dayKey() ? dd : { day: dayKey(), ms: 0, stop: false };
+      cur.ms += Math.max(0, Date.now() - Math.max(run.t, dayStart()));
+      if (PAGE_T0 <= run.t && gained < CFG.depthsMinFloors) cur.stop = true;
+      advSet('depthsDay', cur);
+      if ((cur.stop || cur.ms >= CFG.depthsDayH * 3600e3) && advCfg('depthsLevelNote', '') !== dayKey()) advSet('depthsLevelNote', dayKey()), parts.push(`Depths done for today (${(cur.ms / 3600e3).toFixed(1)} h${cur.stop ? ', the climb stalled' : ''}): leveling and the rest until the next game day`); }
     // a run cut by a page reload (game update, app restart: the game ends it as 'closed') says nothing about the party
     if (PAGE_T0 > run.t) { advSet('depthsWait', Date.now() + 15 * 60 * 1000); advSet('depthsSig', ''); parts.push('(interrupted by a reload: no penalty)'); return; }
     if (run.median > 0 && (!run.simCap || gained < run.median)) {
@@ -6928,14 +6951,16 @@
           // rolls are lost at midnight. The floors stay 14 days, so the Depths wait until the rolls are used up
           const fragOn = fragWanted(s3).length > 0;
           if (fragOn && !manual && advCfg('depthsFragNote', '') !== dayKey()) { advSet('depthsFragNote', dayKey()); parts.push("Depths wait: today's class-fragment rolls come first (the climb rolls none)"); }
-          // then leveling (your call): after the rolls the evening goes to the hero being leveled, and the Depths wait
-          // until nobody is (one cycle after the rolls lets the leveling step decide first). Unless gold is short: the
-          // gear plan needs more than you hold (its elevations), and the Depths pay a lot of gold, so they go first, even
-          // mid-leveling (the climb takes the planner's lineup without the leveler and puts the leveling party back)
+          // gold short: the gear plan needs more than you hold (its elevations), and the Depths pay a lot of gold, so
+          // they may run past the day's budget, even mid-leveling (the climb takes the planner's lineup without the
+          // leveler and puts the leveling party back)
           const gtD = gearTarget(s3, 5), goldShort = !!(gtD && gtD.gold > (s3.gold || 0) - CFG.forgeReserve);
-          const lvlDecided = Date.now() - advCfg('levelCheckedNoFrag', 0) < (2 * CFG.advFullEverySec + 15 * 60) * 1000;
-          const levelFirst = !fragOn && !goldShort && (!!advCfg('leveling', null) || !lvlDecided);
-          if (levelFirst && !manual && advCfg('depthsLevelNote', '') !== dayKey()) { advSet('depthsLevelNote', dayKey()); parts.push(`Depths wait: ${advCfg('leveling', null) ? `${advCfg('leveling', null).name} levels first` : 'the leveling step decides first'} (the Depths go first only when gold is short)`); }
+          // your call (Dec 12): each game day the Depths go first for CFG.depthsDayH h (or until a climb stalls), then
+          // leveling and the rest have the day; past that, the Depths only when gold is short
+          const dd = advCfg('depthsDay', null), today = dd && dd.day === dayKey() ? dd : { ms: 0, stop: false };
+          const dayOpen = !today.stop && today.ms < CFG.depthsDayH * 3600e3;
+          const levelFirst = !fragOn && !goldShort && !dayOpen;
+          if (levelFirst && !manual && advCfg('depthsLevelNote', '') !== dayKey()) { advSet('depthsLevelNote', dayKey()); parts.push(`Depths done for today (${(today.ms / 3600e3).toFixed(1)} h${today.stop ? ', the climb stalled' : ''}): back on the next game day, or sooner if gold runs short`); }
           if (s3.heroes.length >= 3 && (manual || (!fragOn && !levelFirst && (advCfg('depthsPoor', 0) ? waited && stronger : waited)))) {
             const D = await planDepths(say);
             if (D.pick) await runDepths(D, parts, say);
@@ -6983,7 +7008,6 @@
         try { levelingNew = await autoLineup(parts, say); } catch (e) { parts.push('Lineup skipped: ' + gameMsg(e.message)); }
       }
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
-      if (!fragWanted(liveSave()).length) advSet('levelCheckedNoFrag', Date.now()); // the Depths step reads it (leveling first)
       // 3c) a hero far behind levels where they gain the most; normal travel waits until they've caught up
       let levelHold = false;
       if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
@@ -7270,6 +7294,16 @@
       advSet('depthsResetDay', dayKey());
       forgeLogAdd("Depths climb ended at the day reset: today's class-fragment rolls come first (a reload ends it with no penalty, floors kept)");
       setTimeout(() => location.reload(), 1500);
+    }
+    // the daily Depths budget: a climb still going at CFG.depthsDayMaxH h (today's earlier climbs included) is ended by
+    // a reload (no penalty, floors kept), only the run we started (same dungeon id) and once per run
+    if (dr && dr.dg && s.dungeon && String(s.dungeon.id || s.dungeon.kind || '') === dr.dg && advCfg('depthsCut', '') !== dr.t + '|' + dayKey()) {
+      const used = depthsToday(dr);
+      if (used >= CFG.depthsDayMaxH * 3600e3) {
+        advSet('depthsCut', dr.t + '|' + dayKey());
+        forgeLogAdd(`Depths climb ended after ${(used / 3600e3).toFixed(1)} h today (the daily ${CFG.depthsDayMaxH} h): a reload ends it with no penalty, floors kept; leveling and the rest get the day`);
+        setTimeout(() => location.reload(), 1500);
+      }
     }
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
