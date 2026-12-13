@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.37
+// @version      3.101.38
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.37'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.38'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1982,7 +1982,8 @@
     }
     return { junk, kept, dust: junk.reduce((a, x) => a + x.dust, 0) };
   }
-  async function runClean(status, max = Infinity) {
+  // fieldOnly: never travels (in a dungeon, where the Camp or town would forfeit the run)
+  async function runClean(status, max = Infinity, fieldOnly = false) {
     const S = store();
     const res = { done: 0, dust: 0, errs: [] };
     const plan = planClean(liveSave(), loadRoles());
@@ -2027,7 +2028,7 @@
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
       const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2 && !(holdNow() && hold.has(j.uid))).map((j) => j.uid);
-      if (sellIds.length && !there() && sellIds.length >= CFG.cleanSellTrip) {
+      if (sellIds.length && !there() && !fieldOnly && sellIds.length >= CFG.cleanSellTrip) {
         await waitBossClear(status);
         status(`Going to sell ${sellIds.length} unused item(s)…`);
         try { openedCamp = await toTownOrCamp(); } catch (_) { /* not reachable now */ }
@@ -3397,7 +3398,21 @@
     if (GAME_RISK) { setBtn('forge stopped: the game changed'); if (manual) setStatus('Stopped: the game changed (' + GAME_RISK + '). Nothing was done; update the script.'); return; }
     // the forge, reforge and bag cleaning need the town or the Camp, and leaving a dungeon forfeits it: they wait
     // for the run to end (the next forge tick after it runs them all)
-    if ((liveSave() || {}).dungeon) { if (manual) setStatus('In a dungeon: the forge waits until the run ends (leaving would forfeit it).'); return; }
+    if ((liveSave() || {}).dungeon) {
+      if (manual) setStatus('In a dungeon: the forge waits until the run ends (leaving would forfeit it).');
+      // dismantling works anywhere, a dungeon too (the game checks only the bag): a nearly full bag is cleared now,
+      // in place, instead of losing loot for the hours a Depths climb can last. No trip, no selling, no transmuting
+      const s = liveSave();
+      if (!manual && !BUSY && lsGet(LS.autoClean, true) && bagCap(s) - s.bag.length < CFG.bmBagLow) {
+        BUSY = true;
+        try {
+          const cr = await runClean(doing, Infinity, true);
+          if (cr.done) { const t = cleanMsg(cr) + ' (during the dungeon run)'; forgeLogAdd(t); log('automatic forge', t); }
+        } catch (e) { log('bag in a dungeon', e); }
+        finally { BUSY = false; }
+      }
+      return;
+    }
     BUSY = true;
     townBatchStart();
     const hm = () => new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
