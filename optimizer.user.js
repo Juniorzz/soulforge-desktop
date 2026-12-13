@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.41
+// @version      3.101.42
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.41'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.42'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6763,6 +6763,10 @@
       const L2 = P.level + CFG.futureLevels;
       const s = clone(live);
       s.heroes.forEach((h) => { if (h.baseLevel < L2) { h.baseLevel = L2; h.baseXp = 0; } });
+      // your rule (Dec 13): the ceiling counts evolution too, a normal step every hero gets (Lv 35 + a fragment): from
+      // Lv 35 everyone here is simulated evolved (+15% stats, the evolved skills), the stored heroes and the party alike,
+      // so a hero who happens to be evolved already doesn't beat a rarer one who isn't yet. Only this copy changes
+      if (L2 >= 35) for (const h of [...s.heroes, ...(s.roster || [])]) if (h.subclassId && !h.evolved) { h.evolved = true; delete h.equippedSkills; }
       const forge = lsGet(LS.autoForge, false);
       say(`Looking ahead: would a rarer hero be stronger at Lv ${L2}?`);
       const F = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: forge }, say);
