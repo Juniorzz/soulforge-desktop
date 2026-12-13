@@ -6991,7 +6991,10 @@
           const L = await levelSpot(say);
           if (L) {
             levelHold = true;
-            if (L.move) {
+            // a quest detour under way keeps the party there (it's short): moving to the leveling spot now would only
+            // walk back to the quest spot in step 3d, two trips every cycle until the quest is done
+            const qOn = advCfg('quest', null), qBusy = !!(qOn && advCfg('quests', true) && Date.now() - qOn.t <= Math.max(20, qOn.min * 2) * 60000);
+            if (L.move && !qBusy) {
               const err = await applyTravel({ map: L.map, stage: L.stage, why: 'leveling' }, say);
               parts.push(err ? `Leveling spot skipped: ${err}` : `Leveling ${L.name}: ${mapName(L.map)} ${L.stage} (${fmtK(L.xph)} XP/h for them vs ${fmtK(L.here)})`);
             }
