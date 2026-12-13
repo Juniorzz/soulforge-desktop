@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.30
+// @version      3.101.31
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -34,11 +34,11 @@
  * 5. Auto mode: when the game opens and every minute, if the bag/gear changed,
  *    it optimizes and applies on its own (turn it off in the panel).
  */
-(function () {
+(function sfoMain() {
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.30'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.31'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -109,6 +109,7 @@
     buyOre: true,           // forge buys Tempering Ore at the Blacksmith when short for a worthwhile refine
     orePrice: 60,           // ore price at the Blacksmith (buyOre command)
     dustOreKeep: 2000,      // Dust kept on top of the forge reserves before spare Dust is turned into ore (40 → 1)
+    scoreWorkers: true,     // party planner: lineup scores in the combat simulators too (in parallel; identical scores)
     simWorkers: 4,          // boss simulator: fights in parallel (each uses 1 core; the game and OBS stay free)
     simFastRuns: 8,         // fights per option in the screening round
     bmEverySec: 600,        // Black Market: looks for upgrades every 10 min
@@ -532,6 +533,25 @@
       const r = (await sim.farmMany([{ map: s.lastHuntMap, stage: s.stage || 1, pts: {}, tacs: null }], [2000], 20))[0];
       return r && r.sec > 0 ? null : 'no result';
     });
+    // the planner's lineup scores in the scoring workers must equal the page's own, number for number
+    await t('scoring workers', async () => {
+      if (!CFG.scoreWorkers) return null;
+      const sim = await scoreWorkers();
+      if (!sim) return "the combat code's tables weren't found or didn't load: lineups are scored on the page (slower, same results)";
+      const sv = clone(s), opts = { keepRoles: true, equalWeapon: false };
+      const { lineups } = partyLineups(sv, roles, opts), step = Math.max(1, Math.ceil(lineups.length / 6));
+      const lus = lineups.filter((_, i) => i % step === 0).slice(0, 6);
+      if (!lus.length) return null;
+      const sc = makeScorer(sv, roles, focus, opts, sv.heroes, new Set(sv.heroes.map((h) => h.uid)), false);
+      const page = [];
+      for (const lu of lus) { const { vs, ...l } = await sc.score(lu); l.uids = vs.heroes.map((h) => h.uid); page.push(l); }
+      const work = await scoreInWorkers(sim, sv, roles, focus, opts, lus);
+      for (let i = 0; i < lus.length; i++) {
+        const a = JSON.stringify(page[i]), b = JSON.stringify(work[i]);
+        if (a !== b) return `lineup ${i + 1} of ${lus.length} differs (page ${page[i] && page[i].t} vs workers ${work[i] && work[i].t})`;
+      }
+      return null;
+    });
     await t('daily dungeons', async () => {
       const sim = await loadSim();
       if (!sim.dgDefs) return "the game's dungeon code wasn't found";
@@ -787,6 +807,8 @@
     return GAME;
   }
 
+  // <score-core> (lines down to </score-core> also run in the scoring workers: same source, pure functions only;
+  // what they read from outside is CFG, GAME, SLOTS, LS, MOVE_E/isMelee/moveE, log, lsGet, store and yieldNow)
   // ---------------------------------------------- monster elements
   // the game's elemental advantage: strong ×1.3, weak ×0.75
   // (a lookup table per game version: the planner asks this millions of times; same answers as the array scan)
@@ -1318,6 +1340,77 @@
     }
     return out;
   }
+  /** One lineup's fast score (gear → skill points → gear → team score) for the party planner. sync: the scoring workers
+   *  (no pauses needed there; the same generators, so the same results). */
+  function makeScorer(save, roles, focus, opts, party, isParty, sync) {
+    const { X5 } = GAME, size = party.length;
+    const mix = monsterMix(save.mapId, focus);
+    const ref0 = party.map((h) => { const st = X5(save, h); return st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0))
+      / Math.max(0.05, intakeMul(st, h, mix)) / CFG.survHorizonS; });
+    const refOverride = Array(size).fill(ref0.reduce((a, b) => a + b, 0) / size);
+
+    // the save as it would be with this lineup: pets follow the slot, outgoing gear goes to the bag
+    const virtual = (lineup) => {
+      const ids = new Set(lineup.map((h) => h.uid));
+      const out = party.filter((h) => !ids.has(h.uid));
+      const inc = lineup.filter((h) => !isParty.has(h.uid));
+      const heroes = lineup.map((h) => { const c = { ...h, equipment: { ...h.equipment }, skillPts: { ...(h.skillPts || {}) } }; delete c.__sim; delete c.__realLevel; return c; });
+      const bag = [...save.bag];
+      const outCopies = out.map((h) => { for (const s of SLOTS) if (h.equipment[s]) bag.push(h.equipment[s]); return { ...h, equipment: {} }; });
+      const pets = [];
+      inc.forEach((h, k) => {
+        const from = outCopies[k], v = heroes.find((x) => x.uid === h.uid);
+        if (from && from.petUid != null && v.petUid == null) { v.petUid = from.petUid; delete from.petUid; pets.push({ to: h.uid, petUid: v.petUid }); }
+      });
+      // what-if: refine/★ don't transfer between classes, so a new hero of another class starts with unrefined
+      // weapons. With opts.equalWeapon, their best usable bag weapon gets the outgoing weapon's refine/★.
+      const invest = [];
+      if (opts.equalWeapon) inc.forEach((h, k) => {
+        const ow = out[k] && out[k].equipment.weapon;
+        if (!ow || !(ow.refine || ow.stars)) return;
+        const v = heroes.find((x) => x.uid === h.uid);
+        const owDef = GAME.B[ow.defId];
+        if (owDef && !GAME.req(v, ow)) return; // can wield the same weapon: nothing to assume
+        let best = -1;
+        bag.forEach((it, j) => {
+          const d = GAME.B[it.defId];
+          if (!d || d.slot !== 'weapon' || GAME.req(v, it)) return;
+          const key = (x) => (x.rarity || 0) * 1000 + ((GAME.B[x.defId] || {}).reqLevel || 0);
+          if (best < 0 || key(it) > key(bag[best])) best = j;
+        });
+        if (best < 0) return;
+        const it = bag[best];
+        bag[best] = { ...it, refine: Math.max(it.refine || 0, ow.refine || 0), stars: Math.max(it.stars || 0, ow.stars || 0) };
+        invest.push({ hero: h.name, item: (GAME.B[it.defId] || {}).name || it.defId, refine: bag[best].refine, stars: bag[best].stars });
+      });
+      const roster = (save.roster || []).filter((h) => !ids.has(h.uid)).concat(outCopies);
+      return { vs: { ...save, heroes, bag, roster }, out, inc, pets, invest };
+    };
+
+    // gear → skill points (simulated heroes: all of them; others: their free points) → gear again → score
+    const score = (lineup) => scoreGen(lineup, sync);
+    const scoreGen = async (lineup, sync) => {
+      const { vs, out, inc, pets, invest } = virtual(lineup);
+      // each step pauses every few ms (with today's bigger bags one step took 250-650 ms and froze the page)
+      const memo = new Map(); // the two gear passes share their hero stats (same save, same items; skill points keyed)
+      let r = sync ? optimize(vs, roles, focus, refOverride, memo) : await optimizeAsync(vs, roles, focus, refOverride, memo);
+      vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
+      for (const s of (sync ? optimizeSkills(vs, roles, focus, r.final, true) : await optimizeSkillsAsync(vs, roles, focus, r.final, true))) vs.heroes[s.hero].skillPts = { ...(s.keep || {}) };
+      r = sync ? optimize(vs, roles, focus, refOverride, memo) : await optimizeAsync(vs, roles, focus, refOverride, memo);
+      vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
+      const used = new Set(vs.heroes.flatMap((h) => SLOTS.map((s) => h.equipment[s] && h.equipment[s].uid)).filter(Boolean));
+      vs.bag = vs.bag.filter((it) => !used.has(it.uid));
+      const role = vs.heroes.map((h) => roleOf(h, roles));
+      return {
+        t: teamScore(r.after, role), dps: r.after.reduce((a, x) => a + x.m.dps, 0), ehp: r.after.reduce((a, x) => a + x.m.ehp, 0),
+        names: lineup.map((h) => h.name), sims: lineup.filter((h) => h.__sim).map((h) => ({ name: h.name, from: h.__realLevel })),
+        out: out.map((h) => ({ uid: h.uid, name: h.name })), inc: inc.map((h) => ({ uid: h.uid, name: h.name })), pets, vs,
+        invest: invest.filter((x) => vs.heroes.some((h) => SLOTS.some((s) => h.equipment[s] && (GAME.B[h.equipment[s].defId] || {}).name === x.item && (h.equipment[s].refine || 0) === x.refine))),
+      };
+    };
+    return { score };
+  }
+  // </score-core>
   async function applyFreeSkills(plan, status) {
     const S = store();
     const skipped = [];
@@ -3422,6 +3515,23 @@
     if (!cm) throw new Error('The game changed: couldn\'t find "hunt simulation". Update the script.');
     const xm = src.match(/function ([\w$]+)\(e\)\{(?:if\(e\.pet\)\{.{0,200}?\}\})?if\(e\.hero\)\{let t=Math\.min\(Math\.max\(0,e\.hero\.rarity\),6\)/); // since 12/10 a pet branch comes first
     const wn = one(/let n=e\.save,r=[\w$]+\(e,t\);if\(!r\)return`Herói inválido`;if\(![\w$]+\(r\)\)return`Nenhum ponto gasto`;let i=([\w$]+)\(r\.baseLevel\)/g, 'reset cost');
+    // the scoring workers' game tables and functions, from this same combat code (the page reads them from its copy of
+    // the main code; the self-test checks both give identical scores). Any missing: lineups are scored on the page.
+    const scoreGame = (() => {
+      const o = (re) => { const m = [...src.matchAll(re)]; return m.length === 1 ? m[0] : null; };
+      const x5 = o(/function ([\w$]+)\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}(?:var|const|let) [\w$]+=\{attack:1,aspd:/g);
+      const rq = o(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<n\.reqLevel/g);
+      const one1 = (re) => { const m = o(re); return m && m[1]; };
+      const v = {
+        SK: one1(/([\w$]+)=\{golpe_pesado:\{id:`golpe_pesado`/g), SUM: one1(/([\w$]+)=\{matilha:`stone-wolf`/g),
+        MAPS: one1(/([\w$]+)=\{soulforge:\{id:`soulforge`,name:`Soulforge`/g), MAPEL: one1(/([\w$]+)=\{campos_de_cinza:\[`fogo`,`terra`\]/g),
+        MON: one1(/([\w$]+)=\{brasinha:\{id:`brasinha`/g), BEATS: one1(/([\w$]+)=\{fogo:\[`gelo`,`sombra`\],agua:/g),
+        jn: one1(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=[\w$]+\(e\)\?\[t\.exclusive,\.\.\.t\.skills\]/g),
+        Fn: one1(/function ([\w$]+)\(e\)\{let t=Math\.floor\(e\.baseLevel\/2\)\+2\*e\.rarity;/g),
+      };
+      if (!x5 || !rq || Object.values(v).some((x) => !x)) return null;
+      return `{X5:${x5[1]},req:${rq[1]},B:${rq[2]},${Object.entries(v).map(([k, x]) => `${k}:${x}`).join(',')}}`;
+    })();
     const hook = "self.addEventListener('message',async(ev)=>{const d=ev.data;if(!d||!d.__sfo)return;ev.stopImmediatePropagation();"
       + 'try{const r=await eval(d.code);self.postMessage({__sfo:d.__sfo,ok:true,r})}catch(e){self.postMessage({__sfo:d.__sfo,ok:false,r:String(e&&e.message||e)})}});\n';
     const blobUrl = URL.createObjectURL(new Blob([hook + src.split('import.meta.url').join(JSON.stringify(url))], { type: 'text/javascript' }));
@@ -3510,7 +3620,7 @@
     const dgDefs = dungeonCode ? () => calls[0]('self.__sfoDgDefs()') : null;
     // the Depths: one seed per simulator call, all simulators at once; returns [{gain, sec}] per seed
     const depths = depthsCode ? async (seeds, maxGain = 30) => (await Promise.all(seeds.map((sd, i) => calls[i % calls.length](`self.__sfoDepths([${sd}],${maxGain})`, 900000)))).flat() : null;
-    SIM = { call: calls[0], run, setSave, farmMany, daily, dgDefs, depths, n: calls.length };
+    SIM = { call: calls[0], calls, run, setSave, farmMany, daily, dgDefs, depths, n: calls.length, scoreGame, scoreReady: null };
     return SIM;
   }
   // distributions of T points among the skills (step s; the last one takes the rest), plus the current one
@@ -3724,6 +3834,44 @@
   }
 
   /** One check at a time: they all load their party into the same simulators. */
+  // Lineup scores in parallel: the party planner's fast scores (most of a plan's time, and of "Who's useful") run in
+  // the combat simulators, which sit idle while lineups are scored. Same source (the <score-core> lines of this
+  // script), same save, same inputs, so the same numbers (the self-test compares them with the page's own scores).
+  // Any failure scores the lineup on the page instead, as before.
+  async function scoreWorkers() {
+    if (!CFG.scoreWorkers) return null;
+    const sim = await loadSim();
+    if (!sim.scoreGame) return null;
+    if (!sim.scoreReady) sim.scoreReady = (async () => {
+      const src = sfoMain.toString(), a = src.indexOf('  // <score-core>'), b = src.indexOf('  // </score-core>');
+      if (a < 0 || b < a) return false;
+      const code = `self.__sfoSc=(()=>{'use strict';let CFG=null,MOVE_E=null,STG={};const GAME=${sim.scoreGame};`
+        + `const SLOTS=${JSON.stringify(SLOTS)},LS={roles:''};const log=()=>{},lsGet=(k,d)=>d,store=()=>({getState:()=>({stage:STG})}),yieldNow=()=>Promise.resolve();`
+        + `const isMelee=${isMelee.toString()};const moveE=${moveE.toString()};\n${src.slice(a, b)}\n`
+        + `let C=null;return{env:(e)=>{CFG=e.CFG;MOVE_E=e.MOVE_E;STG=e.STG;return 1},`
+        + `ctx:(x)=>{C=makeScorer(x.save,x.roles,x.focus,x.opts,x.save.heroes,new Set(x.save.heroes.map((h)=>h.uid)),true);return 1},`
+        + `score:async(lu)=>{const{vs,...light}=await C.score(lu);light.uids=vs.heroes.map((h)=>h.uid);return light},clear:()=>{C=null;return 1}}})();1`;
+      try { await Promise.all(sim.calls.map((c) => c(code, 60000))); return true; } catch (e) { log('scoring workers', e); return false; }
+    })();
+    return (await sim.scoreReady) ? sim : null;
+  }
+  // light records (as fastScore keeps them) for these lineups, in order; null where a worker failed
+  async function scoreInWorkers(sim, save, roles, focus, opts, lus, onOne) {
+    const st = (store() && store().getState().stage) || {};
+    const env = JSON.stringify({ CFG, MOVE_E, STG: { mapId: st.mapId, level: st.level } }), ctx = JSON.stringify({ save, roles, focus, opts });
+    await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.env(${env})`, 60000)));
+    await Promise.all(sim.calls.map((c) => c(`self.__sfoSc.ctx(${ctx})`, 120000)));
+    const out = new Array(lus.length).fill(null); let next = 0;
+    await Promise.all(sim.calls.map(async (c) => {
+      while (next < lus.length) {
+        const i = next++;
+        try { out[i] = await c(`self.__sfoSc.score(${JSON.stringify(lus[i])})`, 300000); } catch (e) { log('scoring worker: lineup', e); }
+        if (onOne) onOne();
+      }
+    }));
+    try { await Promise.all(sim.calls.map((c) => c('self.__sfoSc.clear()', 30000))); } catch (_) { /* the next batch replaces it */ }
+    return out;
+  }
   function planParty(...a) { return simTurn(() => planPartyNow(...a)); }
   async function planPartyNow(save, roles, focus, opts, status) {
     await loadGame(status);
@@ -3732,69 +3880,7 @@
     if (!size) throw new Error('no heroes in the party');
     let { level, lineups, isParty, cands } = partyLineups(save, roles, opts);
 
-    const mix = monsterMix(save.mapId, focus);
-    const ref0 = party.map((h) => { const st = X5(save, h); return st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0))
-      / Math.max(0.05, intakeMul(st, h, mix)) / CFG.survHorizonS; });
-    const refOverride = Array(size).fill(ref0.reduce((a, b) => a + b, 0) / size);
-
-    // the save as it would be with this lineup: pets follow the slot, outgoing gear goes to the bag
-    const virtual = (lineup) => {
-      const ids = new Set(lineup.map((h) => h.uid));
-      const out = party.filter((h) => !ids.has(h.uid));
-      const inc = lineup.filter((h) => !isParty.has(h.uid));
-      const heroes = lineup.map((h) => { const c = { ...h, equipment: { ...h.equipment }, skillPts: { ...(h.skillPts || {}) } }; delete c.__sim; delete c.__realLevel; return c; });
-      const bag = [...save.bag];
-      const outCopies = out.map((h) => { for (const s of SLOTS) if (h.equipment[s]) bag.push(h.equipment[s]); return { ...h, equipment: {} }; });
-      const pets = [];
-      inc.forEach((h, k) => {
-        const from = outCopies[k], v = heroes.find((x) => x.uid === h.uid);
-        if (from && from.petUid != null && v.petUid == null) { v.petUid = from.petUid; delete from.petUid; pets.push({ to: h.uid, petUid: v.petUid }); }
-      });
-      // what-if: refine/★ don't transfer between classes, so a new hero of another class starts with unrefined
-      // weapons. With opts.equalWeapon, their best usable bag weapon gets the outgoing weapon's refine/★.
-      const invest = [];
-      if (opts.equalWeapon) inc.forEach((h, k) => {
-        const ow = out[k] && out[k].equipment.weapon;
-        if (!ow || !(ow.refine || ow.stars)) return;
-        const v = heroes.find((x) => x.uid === h.uid);
-        const owDef = GAME.B[ow.defId];
-        if (owDef && !GAME.req(v, ow)) return; // can wield the same weapon: nothing to assume
-        let best = -1;
-        bag.forEach((it, j) => {
-          const d = GAME.B[it.defId];
-          if (!d || d.slot !== 'weapon' || GAME.req(v, it)) return;
-          const key = (x) => (x.rarity || 0) * 1000 + ((GAME.B[x.defId] || {}).reqLevel || 0);
-          if (best < 0 || key(it) > key(bag[best])) best = j;
-        });
-        if (best < 0) return;
-        const it = bag[best];
-        bag[best] = { ...it, refine: Math.max(it.refine || 0, ow.refine || 0), stars: Math.max(it.stars || 0, ow.stars || 0) };
-        invest.push({ hero: h.name, item: (GAME.B[it.defId] || {}).name || it.defId, refine: bag[best].refine, stars: bag[best].stars });
-      });
-      const roster = (save.roster || []).filter((h) => !ids.has(h.uid)).concat(outCopies);
-      return { vs: { ...save, heroes, bag, roster }, out, inc, pets, invest };
-    };
-
-    // gear → skill points (simulated heroes: all of them; others: their free points) → gear again → score
-    const score = async (lineup) => {
-      const { vs, out, inc, pets, invest } = virtual(lineup);
-      // each step pauses every few ms (with today's bigger bags one step took 250-650 ms and froze the page)
-      const memo = new Map(); // the two gear passes share their hero stats (same save, same items; skill points keyed)
-      let r = await optimizeAsync(vs, roles, focus, refOverride, memo);
-      vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
-      for (const s of await optimizeSkillsAsync(vs, roles, focus, r.final, true)) vs.heroes[s.hero].skillPts = { ...(s.keep || {}) };
-      r = await optimizeAsync(vs, roles, focus, refOverride, memo);
-      vs.heroes.forEach((h, i) => { h.equipment = { ...r.final[i] }; });
-      const used = new Set(vs.heroes.flatMap((h) => SLOTS.map((s) => h.equipment[s] && h.equipment[s].uid)).filter(Boolean));
-      vs.bag = vs.bag.filter((it) => !used.has(it.uid));
-      const role = vs.heroes.map((h) => roleOf(h, roles));
-      return {
-        t: teamScore(r.after, role), dps: r.after.reduce((a, x) => a + x.m.dps, 0), ehp: r.after.reduce((a, x) => a + x.m.ehp, 0),
-        names: lineup.map((h) => h.name), sims: lineup.filter((h) => h.__sim).map((h) => ({ name: h.name, from: h.__realLevel })),
-        out: out.map((h) => ({ uid: h.uid, name: h.name })), inc: inc.map((h) => ({ uid: h.uid, name: h.name })), pets, vs,
-        invest: invest.filter((x) => vs.heroes.some((h) => SLOTS.some((s) => h.equipment[s] && (GAME.B[h.equipment[s].defId] || {}).name === x.item && (h.equipment[s].refine || 0) === x.refine))),
-      };
-    };
+    const { score } = makeScorer(save, roles, focus, opts, party, isParty, false);
 
     // Fast-pass scores are reused across plans (LINEUP_CACHE): a lineup whose heroes are unchanged (same rarity, level,
     // traits, books, skill points) keeps the score it got within the last CFG.lineupReuseH hours, for the same party,
@@ -3818,9 +3904,10 @@
     const hsig = (h) => { let s = sigMemo.get(h); if (s == null) { s = lineupHeroSig(save, h); sigMemo.set(h, s); } return s; };
     let reused = 0;
     // one lineup's fast score (light record), from the reuse cache when its heroes are unchanged; null if it can't be scored
+    const fromW = new Set(); // keys the scoring workers just filled (read once without counting as reused)
     const fastScore = async (lu) => {
       const key = lu.map(hsig).join('|'), hit = LC.m.get(key);
-      if (hit) { reused++; return { ...hit.r, lineup: lu }; }
+      if (hit) { if (fromW.has(key)) fromW.delete(key); else reused++; return { ...hit.r, lineup: lu }; }
       try {
         const { vs, ...light } = await score(lu);
         light.uids = vs.heroes.map((h) => h.uid);
@@ -3828,6 +3915,26 @@
         await yieldNow(); // one lineup at a time, so the game never stalls
         return { ...light, lineup: lu };
       } catch (e) { log('party planner: lineup skipped', e); return null; }
+    };
+    // a batch: the lineups not in the cache (each key once) go to the scoring workers, in parallel; then all are read in
+    // order through fastScore exactly as one by one (cache hits, repeats counted as reused, a failed one scored here)
+    const fastScoreMany = async (lus, prog) => {
+      const sim = lus.length >= 8 ? await scoreWorkers().catch((e) => { log('scoring workers', e); return null; }) : null;
+      if (sim) {
+        const keys = lus.map((lu) => lu.map(hsig).join('|')), seenK = new Set(), todo = [];
+        keys.forEach((k, i) => { if (!LC.m.has(k) && !seenK.has(k)) { seenK.add(k); todo.push(i); } });
+        let done = lus.length - todo.length;
+        if (todo.length) {
+          try {
+            const rs = await scoreInWorkers(sim, save, roles, focus, opts, todo.map((i) => lus[i]), () => { done++; if (done % 4 === 0) prog(done); });
+            todo.forEach((i, k) => { if (rs[k]) { LC.m.set(keys[i], { at: now, r: rs[k] }); fromW.add(keys[i]); } });
+          } catch (e) { log('scoring workers', e); }
+        }
+      }
+      const out = [];
+      for (let i = 0; i < lus.length; i++) { out.push(await fastScore(lus[i])); if (!sim && (i % 4 === 3 || i === lus.length - 1)) prog(i + 1); }
+      if (sim) prog(lus.length);
+      return out;
     };
     await huntWhileThinking(lineups.length > 20 ? 120000 : 0);
     // Screening, for big pools (more than CFG.screenOver lineups, e.g. after opening many chests): each stored hero first
@@ -3845,11 +3952,11 @@
       }
       const mixKey = (lu) => lu.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
       const best = new Map();
+      const rsw = await fastScoreMany(swaps.map((x) => x.lu), (k) => status(`Screening ${stored.length} stored heroes… (${k}/${swaps.length})`, 0.15 * CFG.progScoreShare * k / swaps.length));
       for (let i = 0; i < swaps.length; i++) {
-        const r = await fastScore(swaps[i].lu);
+        const r = rsw[i];
         swaps[i].t = r ? r.t : -Infinity; swaps[i].mix = mixKey(swaps[i].lu);
         if (r && !(best.get(swaps[i].mix) >= r.t)) best.set(swaps[i].mix, r.t);
-        if (i % 4 === 3 || i === swaps.length - 1) status(`Screening ${stored.length} stored heroes… (${i + 1}/${swaps.length})`, 0.15 * CFG.progScoreShare * (i + 1) / swaps.length);
       }
       screenLus = swaps.map((x) => x.lu);
       const keep = new Set([...swaps.filter((x) => x.t >= best.get(x.mix) - CFG.screenMargin).map((x) => x.c.uid), ...roleGuards()]);
@@ -3859,11 +3966,8 @@
       lineups = narrowed.lineups;
     }
     const res = [];
-    for (let i = 0; i < lineups.length; i++) {
-      const r = await fastScore(lineups[i]);
-      if (r) res.push(r);
-      if (i % 4 === 3 || i === lineups.length - 1) status(`Scoring lineups… (${i + 1}/${lineups.length}${reused ? `, ${reused} reused` : ''})`, CFG.progScoreShare * ((screened ? 0.15 : 0) + (screened ? 0.85 : 1) * (i + 1) / lineups.length));
-    }
+    const rsl = await fastScoreMany(lineups, (k) => { const i = k - 1; status(`Scoring lineups… (${i + 1}/${lineups.length}${reused ? `, ${reused} reused` : ''})`, CFG.progScoreShare * ((screened ? 0.15 : 0) + (screened ? 0.85 : 1) * (i + 1) / lineups.length)); });
+    for (const r of rsl) if (r) res.push(r);
     // only the lineups that still exist stay cached (heroes fused away or sold drop out)
     const seen = new Set([...lineups, ...screenLus].map((l) => l.map(hsig).join('|'))); // screening swaps too: the next plan reuses them
     for (const k of [...LC.m.keys()]) if (!seen.has(k)) LC.m.delete(k);
