@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.45
+// @version      3.101.46
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.45'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.46'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -665,7 +665,8 @@
     await t('refine transfer math', () => {
       const r = transferResult({ refine: 10, stars: 1 }, { refine: 0, stars: 0 }); if (!(r.refine > 0)) return 'result is empty';
       const st = [1, 2, 3, 4, 5, 6].map((rb) => transferResult({ rarity: 0, refine: 0, stars: 10 }, { rarity: rb, refine: 0, stars: 0 }).stars).join(',');
-      return st === '6,4,2,1,1,0' ? null : `Common ★10 transfers as ★${st}, the patch note says 6,4,2,1,1,0`;
+      // worked out by hand from the game's Dec 14 code: ★10 is worth 65, ×0.5 then ÷2.5 per step to Uncommon/Rare, ÷4 to Epic
+      return st === '3,2,0,0,0,0' ? null : `Common ★10 transfers as ★${st}, the game's Dec 14 rule gives 3,2,0,0,0,0`;
     });
     await t('game rules and commands', () => (GAME_RISK ? GAME_RISK : null));
     const res = { key, at: Date.now(), ok: ok.length, fails };
