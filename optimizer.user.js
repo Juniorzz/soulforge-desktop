@@ -172,6 +172,10 @@
     petGoldShare: 0.05,     // pets: a pet fusion costs at most 5% of the spare gold (2k Common, 10k Rare, 50k Epic, 250k Legendary)
     petLadderPerCycle: 6,   // pets: spare-pet fusions per Advisor pass
     fragSlack: 0.5,
+    // your call (Dec 12): the 200 daily class-fragment rolls take too long to be worth chasing, so the party stays on the
+    // best XP/chests/h spot and fragments come as they come (market buys and evolution Trials still run). With this off,
+    // nothing waits for the rolls: no fragment-spot travel, no stepping out of the leveling slot, no Depths hold or reset.
+    fragHunt: false,
     potLow: 500,            // potions: below 500 health or mana potions, a restock trip…
     potFill: 3000,          // …tops both up to 3,000 (12 and 15 gold each), after the current fight/boss
     investBigGain: 0.50,    // your rule: the bigger gain levels first: a stored hero whose lineup wins by 50%+ XP/h at their level takes the leveling slot from a tank/healer catch-up
@@ -582,8 +586,8 @@
     // the 200 daily fragment rolls follow the game's day (UTC-3), not the UTC date
     await t('fragment roll day', () => {
       const h = { uid: -9, baseLevel: 50, subclassId: 'x', evolved: false };
-      if (fragWanted({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 200 } }).length) return 'a day with all 200 rolls used still hunts fragments';
-      if (!fragWanted({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 120 } }).length) return 'rolls left today but no fragment hunt';
+      if (fragNeeds({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 200 } }).length) return 'a day with all 200 rolls used still hunts fragments';
+      if (!fragNeeds({ heroes: [h], materials: {}, fragmentRoll: { day: dayKey(), today: 120 } }).length) return 'rolls left today but no fragment hunt';
       return null;
     });
     await t('stat cache', () => {
@@ -5126,7 +5130,8 @@
   const fragLine = (s) => Object.values(s.stageProgress || {}).reduce((a, b) => a + b, 0) + 1 - 10;
   const fragOk = (s, m, st) => stageLv(m, st) > fragLine(s);
   /** Party heroes who could evolve now but for their fragment, while today's fragment rolls aren't used up. */
-  function fragWanted(s) {
+  function fragWanted(s) { return CFG.fragHunt ? fragNeeds(s) : []; }
+  function fragNeeds(s) {
     // the game's day (UTC-3), as fragmentRoll.day: the UTC date turned over at 9 PM there and read the rolls as fresh
     const roll = s.fragmentRoll || {}, today = dayKey();
     if (roll.day === today && (roll.today || 0) >= 200) return [];
