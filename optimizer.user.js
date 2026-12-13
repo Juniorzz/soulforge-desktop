@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.46
+// @version      3.101.47
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.46'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.47'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6395,7 +6395,11 @@
   }
   // worth it: the expected gain is big enough, and either the odds are fair, runes protect it, or the inherited
   // traits alone are worth it (they arrive win or lose)
-  const fuseWorth = (f, save) => !f.need && f.partners && f.ev >= CFG.fuseMinGain && (f.rarity < CFG.runeOnlyRarity || f.protect)
+  // your rule (Dec 14): a fusion Bond Runes protect loses nobody when the roll fails (only the runes and the gold), so it's
+  // judged by its gain if it succeeds; an unprotected one by chance × gain, since a failure costs the sacrifices.
+  // Which fusion goes first is still the biggest expected gain (chance × gain), so scarce runes go where they pay most
+  const fuseWorthGain = (f) => (f.protect ? (f.gain || 0) + (f.tGain || 0) : f.ev);
+  const fuseWorth = (f, save) => !f.need && f.partners && fuseWorthGain(f) >= CFG.fuseMinGain && (f.rarity < CFG.runeOnlyRarity || f.protect)
     && (f.protect || f.chance >= CFG.fuseAutoMinChance || (f.tGain || 0) >= CFG.fuseMinGain) && save.gold - f.cost >= CFG.forgeReserve;
   async function toTownOrCamp() {
     if (store().getState().atCamp || isTownNow()) return true;
@@ -7598,7 +7602,7 @@
         return `<div class="r"><div class="m"><div>${who} → ${RARITY(f.rarity + 1)} <span class="${f.gain > 0 ? 'up' : 'muted'}">+${gainPct(f.gain).toFixed(1)}%</span></div>`
           + `<div class="s" title="Sacrifices: ${esc(f.partners.map((p) => p.name).join(', '))}">${Math.round(f.chance * 100)}% chance · ${f.cost.toLocaleString('en-US')} gold${f.protect ? ` · ${f.runesNeed} Bond Rune(s)` : ''}${f.traitTxt ? ` · ${esc(f.traitTxt)}` : ''}</div></div>`
           + `<button class="b sm${worth ? ' pri' : ''}" data-fuse="${i}">Fuse</button></div>`;
-      }).join('') + `</div>${pg.html}</div><p class="lead">The gain shown is if it succeeds. ${info('Sacrifices are your weakest heroes or pets of the same rarity, never one the party planner may want. With enough Bond Runes a failed fusion keeps the sacrifices. Automatic fusion only fuses when the expected gain (chance × gain) is at least 2% and the chance is 20% or more, or any chance with Bond Runes.')}</p>`;
+      }).join('') + `</div>${pg.html}</div><p class="lead">The gain shown is if it succeeds. ${info('Sacrifices are your weakest heroes or pets of the same rarity, never one the party planner may want. With enough Bond Runes a failed fusion keeps the sacrifices. Automatic fusion without Bond Runes only fuses when the expected gain (chance × gain) is at least 2% and the chance is 20% or more. With Bond Runes (nobody is lost on a failure) it fuses at any chance when the gain if it succeeds is at least 2%.')}</p>`;
       pg.bind(out);
       out.querySelectorAll('[data-fuse]').forEach((b) => { b.onclick = async () => {
         const [k, f] = rows[+b.dataset.fuse]; if (BUSY) return;
