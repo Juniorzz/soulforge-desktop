@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.35
+// @version      3.101.36
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.35'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.36'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3988,6 +3988,12 @@
     const bestOfMix = new Map(); // the best lineup of every other role mix (no healer, no tank…) gets the combat check too
     for (const r of others) { const m = mixOf(r); if (m !== curMix && !bestOfMix.has(m)) bestOfMix.set(m, r); }
     const finals = [cur, ...others.filter((r) => mixOf(r) === curMix).slice(0, 3), ...bestOfMix.values()];
+    // the best lineup of each mix that's ready now (no one to level, no refining) gets the combat check too: lineups
+    // scored with a stored hero leveled to the party crowd the top, and without a ready one nothing can swap in (Dorn,
+    // a tank catching up, stayed in the party all through the fragment hours: Joran/Iara/Ninja was never checked)
+    const readyOfMix = new Map();
+    for (const r of others) { const m = mixOf(r); if (!readyOfMix.has(m) && !(r.sims || []).length && !(r.invest || []).length) readyOfMix.set(m, r); }
+    for (const r of readyOfMix.values()) if (!finals.includes(r)) finals.push(r);
     // the finalists are scored again now (fresh gear fit and their full virtual save, which the checks below need)
     for (const f of finals) { try { Object.assign(f, await score(f.lineup)); } catch (e) { log('party planner: finalist rescore', e); } await yieldNow(); }
     if (!cur.vs) throw new Error("couldn't score the current party");
@@ -5338,7 +5344,10 @@
     if (best && needFrag.length) {
       const top = best.chestPick ? best.xph / (1 - best.xpLoss) : best.matPick ? best.xph / (1 - (best.xpLoss || 0)) : best.xph;
       const byBoss = (a, b) => (b.bossH - a.bossH) || (b.xph - a.xph);
-      const f5 = pool.filter((r) => r.stage === 5 && !r.wipes && fragOk(save, r.map, 5)).sort(byBoss)[0];
+      // your rule (Dec 13): the best farming stage 5 the party clears without wipes: most XP/h (codex included), and
+      // within 5% of it the most hero chests, then gold and gear
+      const s5 = pool.filter((r) => r.stage === 5 && !r.wipes && fragOk(save, r.map, 5)).sort((a, b) => b.xph - a.xph);
+      const f5 = s5.filter((r) => r.xph >= s5[0].xph * 0.95).sort((a, b) => ((b.chestH || 0) - (a.chestH || 0)) || (gearOf(b) - gearOf(a)) || (b.xph - a.xph))[0];
       const fr = f5 || pool.filter((r) => fragOk(save, r.map, r.stage) && r.xph >= top * (1 - CFG.fragSlack)).sort(byBoss)[0];
       const bestOk = fragOk(save, best.map, best.stage) && (!f5 || best.stage === 5);
       if (fr && (!bestOk || fr.bossH > (best.bossH || 0))) best = { ...fr, fragPick: true, xpLoss: 1 - fr.xph / top, who: needFrag.map((h) => h.name) };
@@ -5471,7 +5480,6 @@
   let DEPTHS = null;
   const PAGE_T0 = Date.now(); // this page's start: a Depths run older than it was cut by the reload
   const DEPTHS_SNAP = 'sfOtim.depthsSnap';
-  let DEPTHS_PARTY = null; // the Depths' own lineup plan while a hero levels in the party (see planDepthsNow)
   function planDepths(...a) { return simTurn(() => planDepthsNow(...a)); }
   async function planDepthsNow(say) {
     const sim = await loadSim();
@@ -5485,19 +5493,9 @@
     const curLow = low(save.heroes);
     const cands = curLow ? [] : [{ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true }];
     // the planner's finalists, if they were planned for this very party and need no leveling or refining
-    // with a hero leveling in the party, the planner (which keeps the party's roles) only has lineups with that hero
-    // when they're the only one of their role (a tank catching up): the Depths then plan their own lineups without
-    // keeping roles (the climb sims decide whether a tank pays), for this party, kept 6 h
-    let P = PARTY;
-    const partyKey = save.heroes.map((h) => h.uid).join();
-    if (curLow) {
-      if (!DEPTHS_PARTY || DEPTHS_PARTY.key !== partyKey || Date.now() - DEPTHS_PARTY.at > 6 * 3600 * 1000) {
-        say('Depths: a lineup without the hero who is leveling…');
-        const DP = await planPartyNow(clone(save), loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: false, equalWeapon: false }, say); // real gear: the climb can't wait for a refine
-        DEPTHS_PARTY = { key: partyKey, at: Date.now(), P: DP };
-      }
-      P = DEPTHS_PARTY.P;
-    }
+    // the planner's finalists always include the best ready lineup of each role mix (no one to level), so a party with
+    // a hero leveling in it (a tank catching up) still has lineups without them to climb with
+    const P = PARTY, partyKey = save.heroes.map((h) => h.uid).join();
     const same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === partyKey;
     if (same) {
       const roles = loadRoles(), mix = (f) => f.vs.heroes.map((h) => roleOf(h, roles)).sort().join('+');
