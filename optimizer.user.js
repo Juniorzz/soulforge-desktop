@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.39
+// @version      3.101.40
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.39'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.40'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6002,6 +6002,12 @@
       if (h.evolved || h.baseLevel < 35 || Date.now() < advCfg('trial' + h.uid, 0)) continue;
       // the fragment is read from the save (fragmento_<subclass>), so a new one is used on the very next pass
       if (h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0)) continue;
+      // a rarer, unevolved copy of the same subclass that the look-ahead is bringing in keeps the fragment: it replaces
+      // this hero, and fragments drop rarely. Only while that swap is planned (DPS first can bench it for a long time,
+      // and then the fragment's power is worth more now)
+      const heir = FUTURE && FUTURE.pick && FUTURE.until > Date.now() && FUTURE.pick.f.inc.map((x) => (s.roster || []).find((r) => r.uid === x.uid))
+        .find((x) => x && x.subclassId === h.subclassId && (x.rarity || 0) > (h.rarity || 0) && !x.evolved);
+      if (heir) continue;
       if (typeof waitBossClear === 'function') await waitBossClear(say); // a nearly-spawned stage boss first
       let r = await sendCmd({ type: 'startTrial', heroUid: h.uid });
       if (r.error && /cidade|acampamento|town|camp/i.test(r.error) && (await toTownOrCamp())) r = await sendCmd({ type: 'startTrial', heroUid: h.uid });
