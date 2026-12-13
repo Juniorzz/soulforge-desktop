@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.38
+// @version      3.101.39
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.38'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.39'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -202,8 +202,7 @@
     codexWindowH: 4,        // class fragments: up to 35% less XP/h to farm where they can drop, while a party hero needs one
     travelBossWin: 0.95,    // travel: pushes to an unbeaten boss only when it's comfortable: ≥ 95% simulated wins,
     pushMaxBossDeaths: 0.3, // …at most this many hero deaths per boss fight on average,
-    pushMaxHuntDeathsH: 2,  // …a hunt to it with no wipes and at most this many hero deaths per hour,
-    pushMinKillShare: 0.6,  // …earning at least 60% of the best farming spot's XP/h on the way (no slogging through it)
+    pushMaxHuntDeathsH: 2,  // …a hunt to it with no wipes and at most this many hero deaths per hour (however slow it is)
     travelMinGain: 0.05,    // travel: only moves if the other map gives ≥ 5% more XP/h
     travelUserHoldSec: 3 * 3600, // if you move the party yourself, auto-travel leaves it alone for 3 h
     dungeonWinMin: 0.85,    // daily dungeon: only enters a new difficulty at ≥ 85% simulated wins
@@ -5379,16 +5378,18 @@
     const allBeaten = ((save.stageProgress || {})[frontier] || 0) >= 5; // last map finished: nothing left to progress
     // pushing on only pays when the party can also hunt there: a boss it beats is no use if the hunt to it wipes
     const fRow = rows.find((r) => r.map === frontier && r.stage === fStage), huntOk = !fRow || !fRow.wipes;
-    // comfortable, or not at all: after the boss the party goes straight back to farming, so a narrow win isn't worth it
-    // measured in XP/h, not kills: a newer stage's mobs are tougher and worth far more XP each, so fewer kills/h there
-    // is normal and no reason to stay behind (kills/h once kept both accounts off easy bosses for hours)
-    const topXp = Math.max(0, ...rows.filter((r) => !r.wipes).map((r) => r.xph || 0));
-    const easyHunt = !fRow || (!fRow.wipes && fRow.deathsH <= CFG.pushMaxHuntDeathsH && (fRow.xph || 0) >= topXp * CFG.pushMinKillShare);
+    // comfortable, or not at all: after the boss the party goes straight back to farming, so a narrow win isn't worth it.
+    // Your rule (Dec 13): a sure-win boss is always pushed, however slow its stage hunts (it once needed 60% of the best
+    // spot's XP/h): the party stays only until the boss shows up, wins, and goes back to farming, a few minutes at a
+    // lower XP/h for a new map. The hunt only has to be safe: no wipes, few deaths
     const easyBoss = (boss.deaths ?? 0) <= CFG.pushMaxBossDeaths;
+    const easyHunt = !fRow || (!fRow.wipes && fRow.deathsH <= CFG.pushMaxHuntDeathsH);
+    const noPush = allBeaten ? 'every map beaten' : winRate < CFG.travelBossWin ? `next boss not beatable yet, ${boss.wins}/${boss.runs}`
+      : !easyBoss ? `next boss costs ${(boss.deaths ?? 0).toFixed(1)} hero deaths a fight` : 'the hunt to the next boss isn\'t safe';
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
     } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || best.xph > now.xph * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.chestPick && now.chestH < best.chestH / 1.5) || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
-      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `hero chests ${best.chestH.toFixed(1)}/h vs ${best.chestBase.toFixed(1)}/h, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (next boss not beatable yet, ${boss.wins}/${boss.runs})` : `best safe XP/h (the frontier hunt wipes)` };
+      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `hero chests ${best.chestH.toFixed(1)}/h vs ${best.chestBase.toFixed(1)}/h, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (${noPush})` : `best safe XP/h (the frontier hunt wipes)` };
     }
     // the codex only steers the choice: the XP/h shown stays the real one
     for (const r of [...rows, best, now].filter(Boolean)) if (r.xphRaw != null && r.xph !== r.xphRaw) { r.xphEff = r.xph; r.xph = r.xphRaw; }
