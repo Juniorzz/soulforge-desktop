@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.36
+// @version      3.101.37
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.36'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.37'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1987,6 +1987,10 @@
     const res = { done: 0, dust: 0, errs: [] };
     const plan = planClean(liveSave(), loadRoles());
     if (!plan.junk.length) return res;
+    // nearly full (or past full: the game still drops loot in, then refuses unequips and market cancels): all the
+    // junk goes this round, not CFG.cleanMaxPerRun at a time
+    const bagLow = () => { const s = liveSave(); return bagCap(s) - s.bag.length < CFG.bmBagLow; };
+    if (bagLow()) max = Infinity;
     // dismantling works in the field; transmuting (twice the Dust) only in town or the Camp, so it's used only when
     // the party is already there for something else: no trip just for Dust
     const there = () => !!S.getState().atCamp || inTown();
@@ -2016,7 +2020,9 @@
     await marketFirst();
     // until Mara has seen it, Rare+ junk (never listed unsold before) waits instead of the shop or Dust: the bag is big
     const unsold = bmUnsold();
-    const holdNow = () => bmOn && !marketDone;
+    // Mara takes only a few at a time (5 slots, 10 with VIP; without VIP she's in town, seen only on a visit): with her
+    // slots full or the bag nearly full, holding Rare junk for her only fills the bag until loot is lost, so it goes now
+    const holdNow = () => bmOn && !marketDone && bmFree() > 0 && !bagLow();
     const hold = new Set(plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).map((j) => j.uid));
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
