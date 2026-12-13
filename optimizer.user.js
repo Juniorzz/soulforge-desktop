@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.40
+// @version      3.101.41
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.40'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.41'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -220,7 +220,7 @@
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeOnlyRarity: 3, // Legendary+ heroes are only ever used up in a fusion protected by Bond Runes (it waits until you have
                        // enough), and are never level-transfer donors (a transfer can't be protected)
-    dpsBigRarity: 4, // your rule: upgrades go to the DPS first; tanks and healers get them once every party DPS is this rare (Immortal) and within levelGap of the top level
+    dpsTie: 0.05, // your rule: an upgrade goes where the party gains most; two choices within 5% of each other are a tie, and a tie goes to the DPS
     runeMinRarity: 4, // Bond Runes only protect fusions whose result is Immortal or better (a failed Epic->Legendary costs ~17 chests' worth, a Legendary->Immortal one ~112: each rune saves ~6x more there)
     bookMinRarity: 4, // Skill Books and Technique Tomes only on Immortal+ heroes: they stay on the hero, so only on keepers
     bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
@@ -595,15 +595,16 @@
       if (!sl || !sl.catchUp || sl.target !== 50) return 'a Lv 20 DPS leveling in the party stops the tank catch-up';
       return null;
     });
-    // your rule: upgrades go to the DPS first until they're big
-    await t('DPS first', () => {
-      const sv = (r, l) => ({ heroes: [{ uid: -1, classId: 'knight', rarity: 4, baseLevel: 70 }, { uid: -2, classId: 'x', rarity: r, baseLevel: l }] });
-      if (dpsBig(sv(3, 70), {})) return 'a Legendary DPS counts as big';
-      if (dpsBig(sv(4, 50), {})) return 'a DPS 20 levels behind counts as big';
-      if (!dpsBig(sv(4, 65), {})) return "an Immortal DPS near the top level doesn't count as big";
-      const k = sv(3, 70).heroes[0], d = sv(3, 70).heroes[1];
-      if (upFirst(k, false, {}) || !upFirst(d, false, {})) return 'a tank comes first while the DPS are small';
-      if (!upFirst(k, true, {}) || upFirst(d, true, { [-2]: 'off' })) return "once the DPS are big a tank doesn't get upgrades (or an 'off' hero does)";
+    // your rule (Dec 13): the biggest party gain wins; a tie (within CFG.dpsTie) goes to the DPS
+    await t('Biggest gain, DPS on a tie', () => {
+      const k = { uid: -1, classId: 'knight' }, d = { uid: -2, classId: 'x' };
+      if (!isDps(d, {}) || isDps(k, {})) return 'the roles are read wrong';
+      if (upOk(d, { [-2]: 'off' })) return "an 'off' hero still takes upgrades";
+      if (!beats(1.0, 0, 0.5, 1)) return 'a tank gaining twice as much loses to a DPS';
+      if (!beats(0.98, 1, 1.0, 0)) return 'a DPS within the tie margin loses to a tank';
+      if (beats(0.5, 1, 1.0, 0)) return 'a DPS gaining half as much beats a tank';
+      const o = benefitOrder([{ n: 'tank', g: 1.0, d: 0 }, { n: 'dps', g: 0.99, d: 1 }, { n: 'heal', g: 2.0, d: 0 }], (x) => x.g, (x) => x.d).map((x) => x.n).join();
+      if (o !== 'heal,dps,tank') return 'order ' + o + ' instead of heal,dps,tank';
       return null;
     });
     // lineup score reuse: a key must change whenever what a fast score reads changes (else a stale score is reused),
@@ -1617,7 +1618,7 @@
       const weaponSteps = () => { for (const e of target) for (const s of SLOTS) { const x = e[s]; if (x && x.uid === elevUid && UX(x.defId, curIdx)) return Cae(x, curIdx).steps; } return []; };
       const eatsWeapon = (bank, nb) => weaponSteps().some((st) => { const a = mapTotal(nb, st.mapId), b = mapTotal(bank, st.mapId); return a < b && a < st.materials; });
       const weaponNeed = () => { for (const e of target) for (const s of SLOTS) { const x = e[s]; if (x && x.uid === elevUid) return lastStepNeed(x); } return 0; };
-      const bigD = dpsBig(save, roles), dp = H.map((h) => upFirst(h, bigD, roles));
+      const dp = H.map((h) => isDps(h, roles));
       for (let k = 0; k < 400; k++) {
         let best = null;
         target.forEach((e, i) => {
@@ -1632,10 +1633,9 @@
               const g = kind === 'elevate' ? Math.max(dmgLog() - d0, E.score(E.evalAll()) - cur) : E.score(E.evalAll()) - cur;
               Object.keys(it).forEach((key) => delete it[key]); Object.assign(it, keep);
               // weapons strictly first: any weapon upgrade that's affordable and helps beats every other piece's;
-              // then your rule, the DPS before tanks and healers until the DPS are big (dpsBig); among equals, the best
-              // gain per gold
+              // then your rule: the best gain per gold, a tie (CFG.dpsTie) going to the DPS
               const w = s === 'weapon' ? 1 : 0, d = dp[i], v = g / (c + 20);
-              if (g > 1e-5 && (!best || w > best.w || (w === best.w && (d > best.d || (d === best.d && v > best.v))))) best = { v, w, d, g, i, s, kind, c, ...extra };
+              if (g > 1e-5 && (!best || w > best.w || (w === best.w && beats(v, d, best.v, best.d)))) best = { v, w, d, g, i, s, kind, c, ...extra };
             };
             const rk = it.refine || 0;
             const safe = rk >= CFG.forgeSafeFrom;
@@ -1757,8 +1757,8 @@
     });
     const dg = dustGold(save);
     for (const o of out) { o.price = o.cost.gold + o.cost.dust * dg; o.need = Math.max(CFG.reforgeMinExp, o.price / (CFG.reforgeGoldPerPct * 100)); }
-    const bigD = dpsBig(save, roles), up = (o) => upFirst(H[o.i], bigD, roles); // DPS first (dpsBig)
-    return { base, scoreWith, eq, opts: out.sort((a, b) => up(b) - up(a) || b.exp / b.price - a.exp / a.price) };
+    // the best gain per price first, a tie going to the DPS
+    return { base, scoreWith, eq, opts: benefitOrder(out, (o) => o.exp / o.price, (o) => isDps(H[o.i], roles)) };
   }
   // Dust in gold: what it buys elsewhere (ore at the shop's 60 gold for 40 Dust), dearer when little is left
   const dustGold = (save) => (60 / 40) * Math.max(1, CFG.dustComfort / Math.max(1, (save.materials || {}).po_de_forja || 0));
@@ -4477,8 +4477,7 @@
     if (FRAG_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
     const s = liveSave();
     if (!s) return;
-    const bigD = dpsBig(s);
-    const want = s.heroes.filter((h) => !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0)).sort((a, b) => upFirst(b, bigD) - upFirst(a, bigD)); // DPS first
+    const want = s.heroes.filter((h) => !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0)).sort((a, b) => isDps(b) - isDps(a)); // unmeasured, so a tie: DPS first
     if (!want.length) return;
     FRAG_BUYING = true;
     try {
@@ -4514,8 +4513,9 @@
     try {
       // one budget per round (bmBuyShare of the gold now); weapons first when it can't cover everything
       let budget = (liveSave().gold || 0) * CFG.bmBuyShare;
-      const sv0 = liveSave(), bigD = dpsBig(sv0), up = (x) => upFirst(sv0.heroes.find((h) => h.name === x.hero), bigD);
-      const ranked = [...BM.list].sort((a, b) => ((b.slot === 'weapon') - (a.slot === 'weapon')) || up(b) - up(a) || (b.gain - a.gain)); // weapons strictly first, then DPS first
+      const sv0 = liveSave(), dpsOf = (x) => isDps(sv0.heroes.find((h) => h.name === x.hero)), isW = (x) => x.slot === 'weapon';
+      // weapons strictly first, then the biggest gain (a tie going to the DPS)
+      const ranked = [...benefitOrder(BM.list.filter(isW), (x) => x.gain, dpsOf), ...benefitOrder(BM.list.filter((x) => !isW(x)), (x) => x.gain, dpsOf)];
       const slotsTaken = new Set();
       const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {}), soulsDay = sd.day === day ? sd.n || 0 : 0;
       let soulsLeft = Math.min(liveSave().cash || 0, Math.max(0, soulsBudget() - soulsDay)); // save.cash = Souls
@@ -5743,9 +5743,9 @@
       const res = await itemGains(sv, items.map((x) => x.v));
       // a hero still leveling fast outgrows a piece within hours: not worth a day's piece
       const fits = (x) => x.hero && !(lead && x.hero.uid === lead.uid) && (x.d.reqLevel || 0) >= x.hero.baseLevel - 15;
-      const bigD = dpsBig(sv), up = (x) => upFirst(x.hero, bigD); // DPS first (dpsBig)
-      const seen = new Set(), top = items.map((x, i) => ({ ...x, ...res[i] })).filter((x) => x.g > 0 && fits(x))
-        .sort((p, q) => up(q) - up(p) || q.g - p.g).filter((x) => !seen.has(x.d.id) && seen.add(x.d.id)).slice(0, 6);
+      // the biggest gain first, a tie going to the DPS
+      const seen = new Set(), top = benefitOrder(items.map((x, i) => ({ ...x, ...res[i] })).filter((x) => x.g > 0 && fits(x)), (x) => x.g, (x) => isDps(x.hero))
+        .filter((x) => !seen.has(x.d.id) && seen.add(x.d.id)).slice(0, 6);
       // expected gain over 24 fixed sample rolls; a roll nobody wears is sold, so it counts as 0
       let best = null;
       for (const x of top) {
@@ -5844,9 +5844,9 @@
     const { SK, jn } = GAME, roles = loadRoles();
     const opt = { map, stage: save.stage || 1, pts: Object.fromEntries(save.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }])), tacs: null };
     const FAST = Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), FULL = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
-    const cands = [], bigD = dpsBig(save, roles);
+    const cands = [];
     for (const h of save.heroes) {
-      if (!upFirst(h, bigD, roles) || h.rarity < CFG.bookMinRarity) continue; // books stay on the hero: only keepers get them; DPS first (dpsBig)
+      if (!upOk(h, roles) || h.rarity < CFG.bookMinRarity) continue; // books stay on the hero: only keepers get them
       for (const id of jn(h)) if (SK[id] && SK[id].maxLevel > 1 && ((h.skillBooks || {})[id] || 0) < 10) cands.push({ uid: h.uid, id, name: h.name, skill: SK[id].name || id });
     }
     if (!cands.length) return null;
@@ -5858,10 +5858,12 @@
     say('Skill book: testing each skill…');
     const b0 = await run(null, FAST), fast = [];
     for (const c of cands) fast.push({ c, r: await run(c, FAST) });
-    const top = fast.filter((x) => (x.r.wipes || 0) <= (b0.wipes || 0)).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2);
+    // the biggest gain, a tie going to the DPS
+    const dpsC = (c) => isDps(save.heroes.find((h) => h.uid === c.uid), roles);
+    const top = benefitOrder(fast.filter((x) => (x.r.wipes || 0) <= (b0.wipes || 0)), (x) => x.r.xph, (x) => dpsC(x.c)).slice(0, 2);
     if (!top.length) return null;
     const bF = await run(null, FULL); let best = null;
-    for (const t of top) { const r = await run(t.c, FULL); if ((r.wipes || 0) <= (bF.wipes || 0) && (!best || r.xph > best.r.xph)) best = { c: t.c, r }; }
+    for (const t of top) { const r = await run(t.c, FULL); if ((r.wipes || 0) <= (bF.wipes || 0) && (!best || beats(r.xph, dpsC(t.c), best.r.xph, dpsC(best.c)))) best = { c: t.c, r }; }
     return best ? { ...best.c, gain: bF.xph > 0 ? best.r.xph / bF.xph - 1 : 0 } : null;
   }
 
@@ -5984,8 +5986,8 @@
     for (let k = 0; k < 10; k++) {
       const s = liveSave();
       if (!((s.materials || {}).tomo_de_tecnica > 0)) return;
-      const bigD = dpsBig(s);
-      const h = s.heroes.filter((x) => upFirst(x, bigD) && x.rarity >= CFG.bookMinRarity && (x.technique || 0) < 5).sort((a, b) => (a.technique || 0) - (b.technique || 0) || b.rarity - a.rarity)[0];
+      // unmeasured, so a tie: the DPS first (cheapest rank first among them), then the others
+      const h = s.heroes.filter((x) => upOk(x) && x.rarity >= CFG.bookMinRarity && (x.technique || 0) < 5).sort((a, b) => isDps(b) - isDps(a) || (a.technique || 0) - (b.technique || 0) || b.rarity - a.rarity)[0];
       if (!h) return;
       const r = await sendCmd({ type: 'trainTechnique', heroUid: h.uid });
       if (r.error) return;
@@ -5997,8 +5999,7 @@
   async function trials(parts, say) {
     const s = liveSave();
     if (s.dungeon || s.heroes.length < 3) return;
-    const bigD = dpsBig(s);
-    for (const h of [...s.heroes].sort((a, b) => upFirst(b, bigD) - upFirst(a, bigD))) { // DPS first
+    for (const h of [...s.heroes].sort((a, b) => isDps(b) - isDps(a))) { // unmeasured, so a tie: DPS first
       if (h.evolved || h.baseLevel < 35 || Date.now() < advCfg('trial' + h.uid, 0)) continue;
       // the fragment is read from the save (fragmento_<subclass>), so a new one is used on the very next pass
       if (h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0)) continue;
@@ -6352,11 +6353,11 @@
     // traits: the party trait that matters least is the one worth rerolling with a scroll
     if (scrolls(save) > 0) {
       let weak = null;
-      const bigD = dpsBig(save);
-      save.heroes.filter((h) => upFirst(h, bigD)).forEach((h) => (h.traits || []).forEach((tt, slot) => { // DPS first (dpsBig)
+      // the trait that matters least, a tie going to the DPS's trait
+      save.heroes.filter((h) => upOk(h)).forEach((h) => (h.traits || []).forEach((tt, slot) => {
         const sv = clone(save); sv.heroes.find((x) => x.uid === h.uid).traits.splice(slot, 1);
-        const loss = base - teamValue(sv);
-        if (!weak || loss < weak.loss) weak = { uid: h.uid, name: h.name, slot, trait: tt, loss };
+        const loss = base - teamValue(sv), d = isDps(h);
+        if (!weak || beats(-loss, d, -weak.loss, weak.d)) weak = { uid: h.uid, name: h.name, slot, trait: tt, loss, d };
       }));
       out.traits = weak ? { ...weak, scrolls: scrolls(save) } : null;
     }
@@ -6597,10 +6598,10 @@
       let f = null;
       const carry = carrySet();
       // trait carriers first as the main (they climb toward the party's rarity), never as fodder
-      // your rule: DPS mains first until the party's DPS are big (dpsBig); after that your best tank and healer climb
-      // first (toward Legendary+); then from the lowest rarity up
-      const bigD = dpsBig(save), pri = (h) => (bigD ? guard.has(h.uid) : upFirst(h, false));
-      for (const m of [...spare].sort((a, b) => pri(b) - pri(a) || a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
+      // which main fuses is decided later by the expected gain (cand below); this order only shares out partners: the
+      // DPS and your best tank and healer first (a tie between them goes to the DPS), then from the lowest rarity up
+      const pri = (h) => (isDps(h) || guard.has(h.uid) ? 1 : 0);
+      for (const m of [...spare].sort((a, b) => pri(b) - pri(a) || isDps(b) - isDps(a) || a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
         let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && hasTwin(save, p, new Set([m.uid]))); } catch (_) { continue; }
         // partners of one subclass can't use each other as the twin that stays
         { const picked = []; for (const p of pool.sort((a, b) => a.baseLevel - b.baseLevel)) if (hasTwin(save, p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
@@ -6767,10 +6768,18 @@
       const F = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: forge }, say);
       const c = F.cur;
       const rar = (uid) => ((live.heroes.find((h) => h.uid === uid) || (live.roster || []).find((h) => h.uid === uid)) || {}).rarity || 0;
-      const big = dpsBig(live);
-      const f = F.finals.slice(1).find((x) => x.sims.length === 1 && (big || x.inc.every((h) => upFirst(h, false))) && x.inc.some((h, i) => rar(h.uid) > rar(x.out[i].uid))
-        && x.hunt && c.hunt && x.hunt.xph >= c.hunt.xph * (1 + CFG.futureMinGain) && !x.hunt.wipes
-        && (!x.boss || !c.boss || x.boss.wins >= c.boss.wins) && x.inc.every((h) => !(block[h.uid] > Date.now())));
+      // the biggest gain among the lineups that qualify, a tie going to one that brings in a DPS (a rarer tank for a
+      // tank is no choice between roles: it simply wins on its gain)
+      const heroOf = (uid) => live.heroes.find((h) => h.uid === uid) || (live.roster || []).find((h) => h.uid === uid);
+      // your rule (Dec 13): a rarer hero for one of the same role (an Arcane tank for an Immortal tank) is a no-brainer:
+      // higher stats at the same level and gear, so it only has to be no worse there. A tank adds little hunting XP,
+      // so the usual +CFG.futureMinGain XP/h would keep it out for good
+      const R = loadRoles(), role = (uid) => roleOf(heroOf(uid) || {}, R);
+      const sameUp = (x) => x.inc.every((h, i) => role(h.uid) === role(x.out[i].uid) && rar(h.uid) > rar(x.out[i].uid));
+      const ok = F.finals.slice(1).filter((x) => x.sims.length === 1 && x.inc.some((h, i) => rar(h.uid) > rar(x.out[i].uid))
+        && x.hunt && c.hunt && x.hunt.xph >= c.hunt.xph * (1 + (sameUp(x) ? 0 : CFG.futureMinGain)) && !x.hunt.wipes
+        && (!x.boss || !c.boss || x.boss.wins >= c.boss.wins) && x.inc.every((h) => !(block[h.uid] > Date.now()) && upOk(heroOf(h.uid))));
+      const f = benefitOrder(ok, (x) => x.hunt.xph, (x) => x.inc.some((h) => isDps(heroOf(h.uid))))[0];
       if (f) pick = { f, gain: f.hunt.xph / c.hunt.xph - 1, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})` };
     }
     FUTURE = { sig, pick, until: Date.now() + (pick ? 12 : 1) * 3600 * 1000 }; // a 'nobody' answer is re-checked hourly
@@ -6927,7 +6936,8 @@
       }
     }
     // the best stored hero to level (checked lineups first, then the look-ahead), and how much their lineup gains
-    const bigD = dpsBig(live, roles), dpsIn = (f) => bigD || f.inc.every((h) => upFirst(h, false, roles)); // DPS first
+    // a hero you marked 'off' is never brought in to level (the gain decides the rest)
+    const dpsIn = (f) => f.inc.every((h) => upOk(live.heroes.find((x) => x.uid === h.uid) || (live.roster || []).find((x) => x.uid === h.uid), roles));
     let LATER;
     const later = async () => {
       if (LATER !== undefined) return LATER;
@@ -6990,17 +7000,29 @@
    *  plan, the current party included, stored heroes simulated at the party's level) does clearly better at the hard
    *  parts than the best checked lineup without one: fewer wipes while hunting, or the stage boss won 2+ times more in
    *  10, or won comfortably (CFG.travelBossWin) where none without one does. */
-  /** Your rule: when an upgrade (levels, rarity, gear, books, tomes, traits…) has to choose between heroes, the DPS always
-   *  come first; tanks and healers get them once the DPS are big: every party DPS CFG.dpsBigRarity+ (Immortal) and within
-   *  CFG.levelGap levels of the party's top hero. */
-  function dpsBig(save, roles = loadRoles()) {
-    const hs = ((save && save.heroes) || []).filter((h) => roleOf(h, roles) === 'dps');
-    if (!hs.length) return true;
-    const top = Math.max(...save.heroes.map((h) => h.baseLevel || 0));
-    return hs.every((h) => (h.rarity || 0) >= CFG.dpsBigRarity && (h.baseLevel || 0) >= top - CFG.levelGap);
+  /** Your rule (Dec 13): when an upgrade (levels, rarity, gear, books, tomes, traits…) has to choose between heroes, it
+   *  goes where the party gains most, and a tie goes to the DPS. Where nothing measures the gain, every choice is a tie:
+   *  the DPS first, then the others (never nobody). Weapons strictly first stays its own rule. */
+  /** 1 for a DPS (the tiebreak's favourite), else 0. */
+  function isDps(h, roles = loadRoles()) { return h && roleOf(h, roles) === 'dps' ? 1 : 0; }
+  /** A hero who takes upgrades at all (not one you marked 'off'). */
+  function upOk(h, roles = loadRoles()) { return roleOf(h || {}, roles) !== 'off'; }
+  /** Does option A (value va, DPS flag da) beat B? The bigger party gain wins; within CFG.dpsTie of each other it's a
+   *  tie, and a tie goes to the DPS. */
+  function beats(va, da, vb, db) {
+    const hi = Math.max(Math.abs(va), Math.abs(vb));
+    return Math.abs(va - vb) <= hi * CFG.dpsTie && da !== db ? da > db : va > vb;
   }
-  /** 1 when this hero's upgrades come first (a DPS, or anyone once the DPS are big), else 0 ('off' heroes: 0). */
-  function upFirst(h, big, roles = loadRoles()) { const r = roleOf(h || {}, roles); return r === 'off' ? 0 : big || r === 'dps' ? 1 : 0; }
+  /** The list ordered by that rule: each next pick is the biggest gain left, or a DPS tied with it. */
+  function benefitOrder(list, valOf, dpsOf) {
+    const rest = list.map((x) => ({ x, v: valOf(x), d: dpsOf(x) ? 1 : 0 })), out = [];
+    while (rest.length) {
+      let bi = 0;
+      for (let i = 1; i < rest.length; i++) if (beats(rest[i].v, rest[i].d, rest[bi].v, rest[bi].d)) bi = i;
+      out.push(rest.splice(bi, 1)[0].x);
+    }
+    return out;
+  }
   function supportNeeded(P, role, roles) {
     if (!P || !P.cur || !P.cur.hunt) return false;
     const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
@@ -7154,8 +7176,9 @@
       }
       if (advCfg('fuse', true)) {
         const s2 = liveSave();
-        const bigD = dpsBig(s2), dpsOk = ([k, f]) => k !== 'hero' || upFirst(s2.heroes.find((h) => h.uid === f.uid), bigD); // DPS first (dpsBig)
-        const cand = [...GROW.heroes.map((f) => ['hero', f]), ...GROW.pets.map((f) => ['pet', f])].filter(([, f]) => fuseWorth(f, s2)).filter(dpsOk).sort((a, b) => b[1].ev - a[1].ev)[0];
+        // the biggest expected gain, a tie going to a DPS's fusion
+        const dpsF = ([k, f]) => k === 'hero' && isDps(s2.heroes.find((h) => h.uid === f.uid) || (s2.roster || []).find((h) => h.uid === f.uid));
+        const cand = benefitOrder([...GROW.heroes.map((f) => ['hero', f]), ...GROW.pets.map((f) => ['pet', f])].filter(([, f]) => fuseWorth(f, s2)), (x) => x[1].ev, dpsF)[0];
         if (cand) { try { parts.push(await doFuse(cand[0], cand[1], say)); } catch (e) { parts.push('Fusion skipped: ' + gameMsg(e.message)); } GROW = planGrow(); }
       }
       // back to the hunt right after the town errands: the checks below (who's useful, lineups) can take minutes and
