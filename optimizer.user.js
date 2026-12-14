@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.51
+// @version      3.101.52
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.51'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.52'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -151,7 +151,7 @@
     weaponFirst: 1.5,       // (no longer used: weapon upgrades now always go first, the other pieces get what's left)
     forgeEverySec: 1800,    // automatic forge: checks every 30 min
     elevateSlots: ['weapon'], // map materials only go to elevating these slots, one item at a time (the best gain per material); [] = any item
-    matSlack: 0.25,         // gear target: hunts where the missing elevation materials drop if it costs at most 25% of the XP/h
+    matSlack: 0.25,         // gear target: hunts where the missing elevation materials drop if it costs at most 25% of the XP × chests score
     cleanSellDust: 20000,   // bag cleanup: with this much Tempering Dust or more, unused gear is SOLD for gold (gold is what upgrades
                             // run short of); below it, it's scrapped for Dust. Epic+ spares are still transmuted (Ascension Stones)
     forgeAutoMinGain: 0.003, // and only spends if the team improves ≥ ~0.3%
@@ -203,7 +203,7 @@
     travelBossWin: 0.95,    // travel: pushes to an unbeaten boss only when it's comfortable: ≥ 95% simulated wins,
     pushMaxBossDeaths: 0.3, // …at most this many hero deaths per boss fight on average,
     pushMaxHuntDeathsH: 2,  // …a hunt to it with no wipes and at most this many hero deaths per hour (however slow it is)
-    travelMinGain: 0.05,    // travel: only moves if the other map gives ≥ 5% more XP/h
+    travelMinGain: 0.05,    // travel: only moves if the other spot scores ≥ 5% better (XP × hero chests, see chestWeight)
     travelUserHoldSec: 3 * 3600, // if you move the party yourself, auto-travel leaves it alone for 3 h
     dungeonWinMin: 0.85,    // daily dungeon: only enters a new difficulty at ≥ 85% simulated wins
     dungeonSeeds: 8,
@@ -216,7 +216,7 @@
     usesMaps: 3, // a hero has a use if a strong lineup on the current map or the next 3 needs them…
     usesComfyBoss: 0.8, // …stopping at the first map ahead the best lineup can't beat comfortably (no wipes, boss 8/10)
     usesMargin: 0.03, // strong = within 3% of that map's best lineup (team score)
-    chestSlack: 0.15, // a spot with 1.5×+ the hero chests/h is taken if its XP/h is at most this much lower
+    chestWeight: 0.5, // your rule (Dec 14): spots score XP/h^(1-w) × hero chests/h^w, 0.5 = 50/50 (chests = heroes = power)
     dropGold: 2000, // a Rare+ drop counts as this much gold when two farming spots tie on XP/h
     runeOnlyRarity: 3, // Legendary+ heroes are only ever used up in a fusion protected by Bond Runes (it waits until you have
                        // enough), and are never level-transfer donors (a transfer can't be protected)
@@ -3693,7 +3693,11 @@
     const m = GAME.MAPS[map] || {};
     const avg = m.levelRange ? m.levelRange[0] - 1 + (stage || 1) : 1, bl = avg;
     return Math.max(0, (r.killsH || 0) - (r.bossH || 0)) * chestPerKill(avg) + (r.bossH || 0) * 10 * chestPerKill(bl);
-  }  /** One check at a time: they all load their party into the same simulators. */
+  }
+  // your rule (Dec 14): XP and hero chests count 50/50 (more chests = more heroes = more power; levels come anyway).
+  // A weighted geometric mean: with w = 0.5, 10% less XP is paid back by 10% more chests. The game's drop bonus scales
+  // every spot's chests alike, so it can't change the ranking and is left out.
+  const balScore = (xph, chestH) => Math.max(0, xph || 0) ** (1 - CFG.chestWeight) * Math.max(1e-6, chestH || 0) ** CFG.chestWeight;  /** One check at a time: they all load their party into the same simulators. */
   function bossSkills(...a) { return simTurn(() => bossSkillsNow(...a)); }
   async function bossSkillsNow(status) {
     await loadGame(status);
@@ -5063,7 +5067,7 @@
   //      only when the game's own engine wins it in ≥ 85% of simulated runs;
   //   2. traits: spends Trait Scrolls (never Souls) on the weakest trait and keeps whichever is better;
   //   3. fusion (heroes and pets): fuses when the expected team gain is worth it (Bond Runes when you have them);
-  //   4. travel: if the next boss is beatable, goes there to progress; if not, hunts on the map with the best XP/h.
+  //   4. travel: if the next boss is beatable, goes there to progress; if not, hunts where XP × hero chests (50/50) is best.
   // Everything it does is logged in "Last actions" and the daily report.
   const ADV_LS = 'sfOtim.adv';
   const advCfg = (k, d) => lsGet(`${ADV_LS}.${k}`, d);
@@ -5272,26 +5276,27 @@
     for (const m of huntMaps(save)) for (let st = 1; st <= playable(m); st++) opts.push({ map: m, stage: st, pts, tacs: null });
     const FAST = Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919), FULL = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
     const per = (r) => (r.sec ? ((r.xpBy || {})[h.uid] || 0) / r.sec * 3600 : 0);
-    const totH = (r) => (r.sec ? Object.values(r.xpBy || {}).reduce((a, b) => a + b, 0) / r.sec * 3600 : 0);
     const r1 = await eta(say, `Where does ${h.name} level fastest? (${opts.length} spots)`, 'farm', opts.length * FAST.length, () => sim.farmMany(opts, FAST, CFG.farmSeconds));
     const hurt = (o) => realWiped(save, o.map, o.stage); // the party really wiped there lately
     const ok1 = opts.map((o, i) => ({ o, r: r1[i] })).filter((x) => !x.r.wipes && !hurt(x.o));
     const top = ok1.slice().sort((a, b) => per(b.r) - per(a.r)).slice(0, 3);
-    // plus the 2 best spots for hero chests, so the chest rule below has them measured properly
+    // plus the 2 best spots for hero chests and the 2 best for XP × chests, so the 50/50 rule below has them measured properly
     for (const x of ok1.slice().sort((a, b) => chestRate(b.o.map, b.r, b.o.stage) - chestRate(a.o.map, a.r, a.o.stage)).slice(0, 2)) if (!top.includes(x)) top.push(x);
+    for (const x of ok1.slice().sort((a, b) => balScore(per(b.r), chestRate(b.o.map, b.r, b.o.stage)) - balScore(per(a.r), chestRate(a.o.map, a.r, a.o.stage))).slice(0, 2)) if (!top.includes(x)) top.push(x);
     const cur = { map: save.lastHuntMap || save.mapId, stage: save.stage || 1, pts, tacs: null };
     const r2 = await eta(say, `Where does ${h.name} level fastest? Checking the best ${top.length + 1}`, 'farm', (top.length + 1) * FULL.length, () => sim.farmMany([cur, ...top.map((x) => x.o)], FULL, CFG.farmSeconds));
     const here = per(r2[0]);
     const ch0 = chestRate(cur.map, r2[0], cur.stage);
-    let best = { map: cur.map, stage: cur.stage, xph: hurt(cur) || r2[0].wipes ? -1 : here, chestH: ch0 };
-    top.forEach((x, i) => { const r = r2[i + 1]; if (!r.wipes && per(r) > best.xph * 1.05) best = { map: x.o.map, stage: x.o.stage, xph: per(r), chestH: chestRate(x.o.map, r, x.o.stage) }; });
-    // hero chests count here too: 1.5×+ the chests for at most CFG.chestSlack less XP/h for the hero being leveled
+    // your 50/50 rule: the hero's XP/h × the party's hero chests/h (balScore); the current spot keeps it unless another
+    // scores 5%+ better. A spot that wiped (in sims or for real lately) is never picked
     const all = [{ o: cur, r: r2[0] }, ...top.map((x, i) => ({ o: x.o, r: r2[i + 1] }))].filter((x) => !x.r.wipes && !hurt(x.o))
-      .map((x) => ({ map: x.o.map, stage: x.o.stage, xph: per(x.r), chestH: chestRate(x.o.map, x.r, x.o.stage), totH: totH(x.r) }));
-    const bestTot = (all.find((x) => x.map === best.map && x.stage === best.stage) || { totH: 0 }).totH;
-    // …and the whole party's XP/h within the same slack: chests never cost the other heroes their levels
-    const ch = all.filter((x) => x.xph >= best.xph * (1 - CFG.chestSlack) && x.totH >= bestTot * (1 - CFG.chestSlack) && x.chestH >= best.chestH * 1.5 + 0.03).sort((a, b) => b.chestH - a.chestH)[0];
-    if (ch) best = { ...ch, chestPick: true };
+      .map((x) => ({ map: x.o.map, stage: x.o.stage, xph: per(x.r), chestH: chestRate(x.o.map, x.r, x.o.stage) }));
+    const sc = (x) => balScore(x.xph, x.chestH);
+    const curOk = all.find((x) => x.map === cur.map && x.stage === cur.stage);
+    const win = all.slice().sort((a, b) => sc(b) - sc(a))[0];
+    let best = !win ? { map: cur.map, stage: cur.stage, xph: -1, chestH: ch0 } : curOk && sc(curOk) * 1.05 >= sc(win) ? curOk : win;
+    const xpTop = all.slice().sort((a, b) => b.xph - a.xph)[0];
+    if (win && xpTop && best.xph < xpTop.xph && best.chestH > xpTop.chestH) best = { ...best, chestPick: true, xpLoss: 1 - best.xph / xpTop.xph };
     return { ...best, here };
   }
   // Class fragments (evolution at Lv 35): the game rolls one per stage-boss (0.4%) or alpha (0.1%) kill, doubled past 35
@@ -5334,6 +5339,8 @@
     if (!opts.some((o) => o.map === frontier && o.stage === fStage)) opts.push({ map: frontier, stage: fStage, pts, tacs: null }); // the hunt up to the next boss
     // stage-5 spots (the boss drops hero chests 10× as often): the 2 best ones with no wipes always get the full check
     for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => x.o.stage === 5 && !x.r.wipes).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === 5)) opts.push(x.o);
+    // …and the 3 safe spots with the best XP × hero chests (your 50/50 rule): often a lower map that kills much faster
+    for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => !x.r.wipes).sort((a, b) => balScore(b.r.xph, chestRate(b.o.map, b.r, b.o.stage)) - balScore(a.r.xph, chestRate(a.o.map, a.r, a.o.stage))).slice(0, 3)) if (!opts.some((o) => o.map === x.o.map && o.stage === x.o.stage)) opts.push(x.o);
     const needFrag = fragWanted(save);
     if (needFrag.length) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => !x.r.wipes && fragOk(save, x.o.map, x.o.stage)).sort((a, b) => b.r.xph - a.r.xph).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === x.o.stage)) opts.push(x.o);
     // …and the 2 safe stage-5 fragment spots with the most boss kills (your rule: the daily rolls are farmed on a xx-5)
@@ -5359,21 +5366,22 @@
     }
     const safe = rows.filter((r) => !r.wipes);
     const pool = (safe.length ? safe : rows).slice().sort((a, b) => b.xph - a.xph);
-    // within 5% of the best XP/h it's a tie on XP: take the one that also brings the most gold and Rare+ gear
+    // your 50/50 rule (Dec 14): the best XP/h (codex included) × hero chests/h (balScore); within 5% of the best score it's
+    // a tie: take the one that also brings the most gold and Rare+ gear
     const gearOf = (r) => (r.goldH || 0) + (r.dropsH || 0) * CFG.dropGold;
-    let best = pool.filter((r) => pool[0] && r.xph >= pool[0].xph * 0.95).sort((a, b) => gearOf(b) - gearOf(a))[0];
-    // hero chests: a spot (usually a stage 5) giving 1.5×+ the chests is worth up to CFG.chestSlack less XP/h; past that, no
-    if (best) {
-      const ch = pool.filter((r) => r.xph >= best.xph * (1 - CFG.chestSlack) && r.chestH >= best.chestH * 1.5 + 0.03).sort((a, b) => b.chestH - a.chestH)[0];
-      if (ch) best = { ...ch, chestPick: true, xpLoss: 1 - ch.xph / best.xph, chestBase: best.chestH };
-    }
+    const bal = (r) => (r ? balScore(r.xph, r.chestH) : 0);
+    const balTop = pool.reduce((m, r) => Math.max(m, bal(r)), 0);
+    let best = pool.filter((r) => bal(r) >= balTop * 0.95).sort((a, b) => gearOf(b) - gearOf(a))[0];
+    // the XP the balance costs, against the best-XP spot (the gear and fragment rules below measure their slack from there)
+    if (best && pool[0] && best.xph < pool[0].xph && best.chestH > pool[0].chestH) best = { ...best, chestPick: true, xpLoss: 1 - best.xph / pool[0].xph, chestBase: pool[0].chestH };
     // gear target (max refine + newest wearable tier): a map's materials drop only there, so while the party's pieces need
-    // a map's materials, hunt there if it's safe and within CFG.matSlack of the best XP/h (heroes count 5 levels ahead)
+    // a map's materials, hunt there if it's safe and within CFG.matSlack of the best XP × chests score (your 50/50 rule;
+    // heroes count 5 levels ahead)
     const gt = gearTarget(save, 5);
     if (best && gt && Object.keys(gt.short).length) {
       const top = best.chestPick ? best.xph / (1 - best.xpLoss) : best.xph;
       const want = Object.entries(gt.short).sort((a, b) => b[1] - a[1]).map(([m]) => m);
-      const mp = pool.filter((r) => want.includes(r.map) && !r.wipes && r.xph >= top * (1 - CFG.matSlack)).sort((a, b) => want.indexOf(a.map) - want.indexOf(b.map) || b.xph - a.xph)[0];
+      const mp = pool.filter((r) => want.includes(r.map) && !r.wipes && bal(r) >= balTop * (1 - CFG.matSlack)).sort((a, b) => want.indexOf(a.map) - want.indexOf(b.map) || bal(b) - bal(a))[0];
       if (mp && mp.map !== best.map) best = { ...mp, matPick: true, xpLoss: 1 - mp.xph / top, short: gt.short[mp.map] };
       else if (mp) best = { ...best, matPick: true, xpLoss: 0, short: gt.short[mp.map] };
     }
@@ -5410,8 +5418,8 @@
       : !easyBoss ? `next boss costs ${(boss.deaths ?? 0).toFixed(1)} hero deaths a fight` : 'the hunt to the next boss isn\'t safe';
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
-    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || best.xph > now.xph * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.chestPick && now.chestH < best.chestH / 1.5) || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
-      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `hero chests ${best.chestH.toFixed(1)}/h vs ${best.chestBase.toFixed(1)}/h, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (${noPush})` : `best safe XP/h (the frontier hunt wipes)` };
+    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || bal(best) > bal(now) * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
+      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `XP × hero chests 50/50: ${best.chestH.toFixed(1)} chests/h vs ${best.chestBase.toFixed(1)}/h on the best-XP spot, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (${noPush})` : `best safe XP/h (the frontier hunt wipes)` };
     }
     // the codex only steers the choice: the XP/h shown stays the real one
     for (const r of [...rows, best, now].filter(Boolean)) if (r.xphRaw != null && r.xph !== r.xphRaw) { r.xphEff = r.xph; r.xph = r.xphRaw; }
@@ -7256,7 +7264,7 @@
             const qOn = advCfg('quest', null), qBusy = !!(qOn && advCfg('quests', true) && Date.now() - qOn.t <= Math.max(20, qOn.min * 2) * 60000);
             if (L.move && !qBusy) {
               const err = await applyTravel({ map: L.map, stage: L.stage, why: 'leveling' }, say);
-              parts.push(err ? `Leveling spot skipped: ${err}` : `Leveling ${L.name}: ${mapName(L.map)} ${L.stage} (${fmtK(L.xph)} XP/h for them vs ${fmtK(L.here)})`);
+              parts.push(err ? `Leveling spot skipped: ${err}` : `Leveling ${L.name}: ${mapName(L.map)} ${L.stage} (${fmtK(L.xph)} XP/h for them vs ${fmtK(L.here)}${L.chestPick ? `, ${L.chestH.toFixed(1)} hero chests/h: XP × chests 50/50` : ''})`);
             }
           }
         } catch (e) { log('level spot', e); }
@@ -7560,7 +7568,7 @@
 
   // ------------------------------------------------------------ panel views for the Advisor
   const ADV_SW = {
-    travel: ['Auto-travel', "Goes to the next boss once it's beatable; until then, farms the map with the best XP/h"],
+    travel: ['Auto-travel', "Goes to the next boss once it's beatable; until then, farms the spot with the best XP × hero chests (50/50)"],
     dungeons: ['Daily dungeons', `Fights every run at the richest difficulty (Normal 1×, Hard 2.5×, Inferno 6×) it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims`],
     fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
     traits: ['Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one'],
