@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.53
+// @version      3.101.54
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.53'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.54'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5295,8 +5295,11 @@
       .map((x) => ({ map: x.o.map, stage: x.o.stage, xph: per(x.r), chestH: chestRate(x.o.map, x.r, x.o.stage) }));
     const sc = (x) => balScore(x.xph, x.chestH);
     const curOk = all.find((x) => x.map === cur.map && x.stage === cur.stage);
-    const win = all.slice().sort((a, b) => sc(b) - sc(a))[0];
-    let best = !win ? { map: cur.map, stage: cur.stage, xph: -1, chestH: ch0 } : curOk && sc(curOk) * 1.05 >= sc(win) ? curOk : win;
+    // within 5% of the best score it's a tie (sim noise): the most hero chests wins it (your call, Dec 14)
+    const scTop = all.reduce((m, x) => Math.max(m, sc(x)), 0);
+    const win = all.filter((x) => sc(x) >= scTop * 0.95).sort((a, b) => b.chestH - a.chestH || sc(b) - sc(a))[0];
+    const stay = curOk && sc(curOk) * 1.05 >= sc(win) && !(win.chestH > curOk.chestH * 1.15);
+    let best = !win ? { map: cur.map, stage: cur.stage, xph: -1, chestH: ch0 } : stay ? curOk : win;
     const xpTop = all.slice().sort((a, b) => b.xph - a.xph)[0];
     if (win && xpTop && best.xph < xpTop.xph && best.chestH > xpTop.chestH) best = { ...best, chestPick: true, xpLoss: 1 - best.xph / xpTop.xph };
     return { ...best, here };
@@ -5369,11 +5372,11 @@
     const safe = rows.filter((r) => !r.wipes);
     const pool = (safe.length ? safe : rows).slice().sort((a, b) => b.xph - a.xph);
     // your 50/50 rule (Dec 14): the best XP/h (codex included) × hero chests/h (balScore); within 5% of the best score it's
-    // a tie: take the one that also brings the most gold and Rare+ gear
+    // a tie (sim noise): the most hero chests wins it (your call, Dec 14), then gold and Rare+ gear
     const gearOf = (r) => (r.goldH || 0) + (r.dropsH || 0) * CFG.dropGold;
     const bal = (r) => (r ? balScore(r.xph, r.chestH) : 0);
     const balTop = pool.reduce((m, r) => Math.max(m, bal(r)), 0);
-    let best = pool.filter((r) => bal(r) >= balTop * 0.95).sort((a, b) => gearOf(b) - gearOf(a))[0];
+    let best = pool.filter((r) => bal(r) >= balTop * 0.95).sort((a, b) => (b.chestH - a.chestH) || (gearOf(b) - gearOf(a)))[0];
     // the XP the balance costs, against the best-XP spot (the gear and fragment rules below measure their slack from there)
     if (best && pool[0] && best.xph < pool[0].xph && best.chestH > pool[0].chestH) best = { ...best, chestPick: true, xpLoss: 1 - best.xph / pool[0].xph, chestBase: pool[0].chestH };
     // gear target (max refine + newest wearable tier): a map's materials drop only there, so while the party's pieces need
@@ -5420,7 +5423,7 @@
       : !easyBoss ? `next boss costs ${(boss.deaths ?? 0).toFixed(1)} hero deaths a fight` : 'the hunt to the next boss isn\'t safe';
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
-    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || bal(best) > bal(now) * (1 + CFG.travelMinGain) || now.wipes > best.wipes || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
+    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || bal(best) > bal(now) * (1 + CFG.travelMinGain) || (bal(best) >= bal(now) * (1 - CFG.travelMinGain) && best.chestH > now.chestH * 1.15) || now.wipes > best.wipes || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
       action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `XP × hero chests 50/50: ${best.chestH.toFixed(1)} chests/h vs ${best.chestBase.toFixed(1)}/h on the best-XP spot, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (${noPush})` : `best safe XP/h (the frontier hunt wipes)` };
     }
     // the codex only steers the choice: the XP/h shown stays the real one
