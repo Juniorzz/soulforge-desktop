@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.48
+// @version      3.101.49
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.48'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.49'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5763,14 +5763,15 @@
       const seen = new Set(), top = benefitOrder(items.map((x, i) => ({ ...x, ...res[i] })).filter((x) => x.g > 0 && fits(x)), (x) => x.g, (x) => isDps(x.hero))
         .filter((x) => !seen.has(x.d.id) && seen.add(x.d.id)).slice(0, 6);
       // expected gain over 24 fixed sample rolls; a roll nobody wears is sold, so it counts as 0
-      let best = null;
+      const cands = [];
       for (const x of top) {
         const rolls = rollsOf(x.d.id, 24, 7919 * (x.d.id.length + 31));
         const rr = await itemGains(sv, rolls.map((aff, i) => ({ uid: -800000 - i, defId: x.d.id, rarity: 1, refine: 0, affixes: aff })));
         const ev = rr.reduce((p, q) => p + (q.hero && fits({ ...x, hero: q.hero }) ? Math.max(0, Math.exp(q.g) - 1) : 0), 0) / rr.length;
-        if (ev > 0 && (!best || up(x) > up(best) || (up(x) === up(best) && ev > best.ev))) best = { ...x, ev, g: Math.log(1 + ev) };
+        if (ev > 0) cands.push({ ...x, ev, g: Math.log(1 + ev) });
       }
-      return best;
+      // the biggest expected gain wins, a tie (within 5%) going to the DPS
+      return benefitOrder(cands, (x) => x.ev, (x) => isDps(x.hero))[0] || null;
     };    const made = [];
     for (let k = 0; k < 8; k++) {
       s = liveSave();
