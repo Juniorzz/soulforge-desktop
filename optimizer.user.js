@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.54
+// @version      3.101.55
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.54'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.55'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1949,8 +1949,10 @@
     //    current tier). Wearers: the party plus the reserve heroes still useful on the next maps;
     //  - a refine-transfer source: a refined/★ piece whose refine can still move to a rarer piece of the same slot
     //    and class that has less refine.
-    const useful = usesKeep();
-    const wearers = [...save.heroes, ...(save.roster || []).filter((h) => useful.has(h.uid))];
+    // Wearers: the party, the reserve heroes still useful on the next maps, and every hero who has ever played in the
+    // party (their best piece per slot stays, so they come back geared: that piece or a better one)
+    const useful = usesKeep(), ever = everParty();
+    const wearers = [...save.heroes, ...(save.roster || []).filter((h) => useful.has(h.uid) || ever.has(h.uid))];
     const slotOf = (x) => (B[x.defId] || {}).slot, clsOf = (x) => (B[x.defId] || {}).classId;
     const worn = [...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean)), ...items.filter((x) => keep.has(x.uid))];
     // a reserve hero (bare slots) needs only the single best piece per slot of their class: rarest, then newest tier,
@@ -6168,7 +6170,7 @@
   };
   // heroes who played in the party lately are never used up (fusion fodder or XP donor): they're leveled, geared and
   // were good enough to play, so they may well be needed again (a swap is undone easily, a sacrifice never)
-  const SEEN_KEY = 'sfo.partySeen';
+  const SEEN_KEY = 'sfo.partySeen', EVER_KEY = 'sfo.partyEver';
   let SEEN_AT = 0, SEEN_SIG = '';
   function partySeenTick(s) {
     const sig = s.heroes.map((h) => h.uid).sort().join(',');
@@ -6178,7 +6180,16 @@
     for (const k of Object.keys(m)) if (m[k] < cut) delete m[k];
     for (const h of s.heroes) m[h.uid] = Date.now();
     lsSet(SEEN_KEY, m);
+    // every hero who has ever played in the party (never expires; heroes no longer owned drop out): the cleanup keeps
+    // their best gear ready for when they come back (your call, Dec 14)
+    const own = new Set([...s.heroes, ...(s.roster || [])].map((h) => h.uid));
+    const ever = new Set(lsGet(EVER_KEY, []).filter((u) => own.has(u)));
+    for (const k of Object.keys(m)) if (own.has(+k)) ever.add(+k);
+    for (const k of (lsGet('sfOtim.undo', null) || {}).party || []) if (own.has(k)) ever.add(k); // the lineup a swap replaced
+    for (const h of s.heroes) ever.add(h.uid);
+    lsSet(EVER_KEY, [...ever]);
   }
+  const everParty = () => new Set(lsGet(EVER_KEY, []));
   const recentParty = () => {
     const m = lsGet(SEEN_KEY, {}), cut = Date.now() - CFG.recentPartyH * 3600 * 1000, s = liveSave(), out = new Set();
     for (const [k, t] of Object.entries(m)) if (t >= cut) out.add(+k);
