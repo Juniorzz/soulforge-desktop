@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.50
+// @version      3.101.51
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.50'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.51'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -7386,7 +7386,12 @@
     if (q && !q.done) return;
     const here = { map: s.lastHuntMap || s.mapId, stage: s.stage || 1 };
     if (here.map !== on.map || here.stage !== on.stage) { advSet('quest', null); return; } // moved on already (you, or travel)
-    const back = on.from;
+    // where the party belongs now: the leveling spot or travel's pick when either was planned this game day in the last
+    // 90 min (the cycle keeps the detour and drops travel's move meanwhile, and a daily reset can change the pick, e.g.
+    // to the day's fragment xx-5), else where the detour started
+    const fresh = (t) => !!t && t >= dayStart() && Date.now() - t < 90 * 60000;
+    const pick = LEVEL_SPOT && LEVEL_SPOT.map && fresh(LEVEL_SPOT.at) ? LEVEL_SPOT : TRAVEL && TRAVEL.best && fresh(TRAVEL.at) ? TRAVEL.best : null;
+    const back = pick ? { map: pick.map, stage: pick.stage } : on.from;
     if ((back.map === here.map && back.stage === here.stage) || !(s.unlockedMaps || []).includes(back.map) || realWiped(s, back.map, back.stage)) { advSet('quest', null); advSet('questFrom', null); return; }
     QUEST_BACKING = true;
     try {
@@ -7395,7 +7400,8 @@
       if (!r.error) {
         advSet('quest', null); advSet('questFrom', null);
         advSet('travel', { t: Date.now(), map: back.map, stage: back.stage });
-        forgeLogAdd(`Daily quest done (${on.title}): back to ${mapName(back.map)} ${back.stage}`);
+        const why = pick && (pick.map !== on.from.map || pick.stage !== on.from.stage) ? (pick.fragPick ? " (today's class-fragment spot)" : pick === LEVEL_SPOT ? ' (the leveling spot)' : " (travel's newest pick)") : '';
+        forgeLogAdd(`Daily quest done (${on.title}): ${pick ? 'to' : 'back to'} ${mapName(back.map)} ${back.stage}${why}`);
       }
     } catch (e) { log('quest watch', e); } finally { QUEST_BACKING = false; }
   }
