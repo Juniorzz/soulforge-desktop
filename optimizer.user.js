@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.52
+// @version      3.101.53
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.52'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.53'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -176,7 +176,9 @@
     // the 200 daily class-fragment rolls (your call, Dec 12, late): farmed on a stage 5 (xx-5: 0.4% a boss roll, x2 past
     // 35 stages beaten, and only boss rolls count toward the 500 pity) until they're used up; a leveler steps out for
     // them and comes back after, the Depths wait for them. Off: the party stays on the best XP/chests/h spot.
-    fragHunt: true,
+    // Off (your call, Dec 14): fragments only drop on stages above (stages beaten + 1) - 10, so only the newest, slowest
+    // xx-5 qualifies (~4 bosses/h on Dragon Caldera 5, ~0.2%/h for a given subclass) for ~75% less XP and ~90% fewer chests
+    fragHunt: false,
     potLow: 500,            // potions: below 500 health or mana potions, a restock trip…
     potFill: 3000,          // …tops both up to 3,000 (12 and 15 gold each), after the current fight/boss
     investBigGain: 0.50,    // your rule: the bigger gain levels first: a stored hero whose lineup wins by 50%+ XP/h at their level takes the leveling slot from a tank/healer catch-up
