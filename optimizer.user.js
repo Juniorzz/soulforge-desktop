@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.49
+// @version      3.101.50
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.49'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.50'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2649,6 +2649,12 @@
       + 'html.sfo-norender #sfo-rbtn{color:var(--sf-text,#e9e2f5);opacity:.8}'
       + 'html.sfo-norender canvas{filter:brightness(.3) saturate(.4)}'
       // the chat's endless CSS animations (name glows, orbiting souls…) repaint every frame: frozen too, they resume where they stopped
+      // the game's CSS transitions (HP/MP bars slide to every new value, many times a second in a fight) keep a visible window
+      // laying out and repainting at the monitor's refresh rate: off while the view is paused, so a bar jumps to its value
+      // (the game waits on no transition). Measured on a visible window: 232 → 7 layouts/s, renderer + GPU ~122% → ~35% of a
+      // core. The optimizer's own panel (#sfo…) keeps its transitions.
+      + 'html.sfo-norender body *:not([id^="sfo"]):not([id^="sfo"] *),html.sfo-norender body *:not([id^="sfo"]):not([id^="sfo"] *)::before,'
+      + 'html.sfo-norender body *:not([id^="sfo"]):not([id^="sfo"] *)::after{transition:none!important}'
       ;
     document.head.appendChild(st);
   }
