@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.58
+// @version      3.101.59
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.58'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.59'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2043,7 +2043,10 @@
     // Mara takes only a few at a time (5 slots, 10 with VIP; without VIP she's in town, seen only on a visit): with her
     // slots full or the bag nearly full, holding Rare junk for her only fills the bag until loot is lost, so it goes now
     const holdNow = () => bmOn && !marketDone && bmFree() > 0 && !bagLow();
-    const hold = new Set(plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).map((j) => j.uid));
+    // Only as many as she can take: the best pieces for twice her free slots (a choice for the pricing). The rest goes
+    // now (Dec 15: 143 junk pieces sat held in main's bag for 2 free slots, a few listings every 3 h)
+    const hold = new Set(plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).sort((a, b) => b.r - a.r || b.dust - a.dust)
+      .slice(0, Math.max(0, bmFree()) * 2).map((j) => j.uid));
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
       const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2 && !(holdNow() && hold.has(j.uid))).map((j) => j.uid);
