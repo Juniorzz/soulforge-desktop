@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.73
+// @version      3.101.76
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.73'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.76'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -610,6 +610,10 @@
       const pl = { heroes: [{ uid: -2, classId: 'x', baseLevel: 60 }, { uid: -3, classId: 'y', baseLevel: 20 }], roster: [{ uid: -1, classId: 'knight', baseLevel: 33, rarity: 2 }] };
       const sl = supportNeed(pl, {}, {});
       if (!sl || !sl.catchUp || sl.target !== 50) return 'a Lv 20 DPS leveling in the party stops the tank catch-up';
+      // your rule (Dec 15): owning a healer, the healer is the survivor: no tank catch-up
+      const ph = { heroes: [{ uid: -2, classId: 'x', baseLevel: 60 }, { uid: -3, classId: 'y', baseLevel: 60 }], roster: [{ uid: -1, classId: 'knight', baseLevel: 30, rarity: 2 }, { uid: -5, classId: 'healer', baseLevel: 58, rarity: 2 }] };
+      if (survivorRole(ph, {}) !== 'heal' || survivorRole(pt(30), {}) !== 'tank') return 'the survivor role is read wrong';
+      if (supportNeed(ph, {}, {})) return 'a tank catches up though you own a healer';
       return null;
     });
     // your rule (Dec 13): the biggest party gain wins; a tie (within CFG.dpsTie) goes to the DPS
@@ -3788,7 +3792,9 @@
   // your rule (Dec 14): XP and hero chests count 50/50 (more chests = more heroes = more power; levels come anyway).
   // A weighted geometric mean: with w = 0.5, 10% less XP is paid back by 10% more chests. The game's drop bonus scales
   // every spot's chests alike, so it can't change the ranking and is left out.
-  const balScore = (xph, chestH) => Math.max(0, xph || 0) ** (1 - CFG.chestWeight) * Math.max(1e-6, chestH || 0) ** CFG.chestWeight;  /** One check at a time: they all load their party into the same simulators. */
+  // the panel's 'Hero chests in hunting' switch (on: your 50/50 rule; off at the official launch: XP only, the fastest way to new maps and their gear)
+  const chestW = () => (advCfg('chestFarm', true) ? CFG.chestWeight : 0);
+  const balScore = (xph, chestH) => { const w = chestW(); return Math.max(0, xph || 0) ** (1 - w) * Math.max(1e-6, chestH || 0) ** w; };  /** One check at a time: they all load their party into the same simulators. */
   function bossSkills(...a) { return simTurn(() => bossSkillsNow(...a)); }
   async function bossSkillsNow(status) {
     await loadGame(status);
@@ -3949,7 +3955,7 @@
     if (opts.only) cands = cands.filter((h) => isParty.has(h.uid) || guard.has(h.uid) || opts.only.has(h.uid));
     const roleKey = (hs) => hs.map((h) => roleOf(h, roles)).filter((r) => r === 'tank' || r === 'heal').sort().join(',');
     const want = roleKey(party), noHeal = want.split(',').filter((r) => r && r !== 'heal').join(','), noTank = want.split(',').filter((r) => r && r !== 'tank').join(',');
-    const lineups = [], tpl = partyTemplate(), need = tpl ? tplNeed(tpl, size) : {};
+    const lineups = [], tpl = partyTemplate(), need = tpl ? tplNeed(tpl, size) : {}, sr = size >= 2 ? survivorRole(save, roles) : null;
     const pick = (start, acc) => {
       if (acc.length === size) {
         if (new Set(acc.map((h) => h.subclassId)).size !== size) return; // game rule: one hero per subclass
@@ -3957,6 +3963,8 @@
         if (!acc.every((h) => isParty.has(h.uid))) {
           // your party roles (Party tab) come first: only lineups with every role you asked for
           if (tpl && !fitsTemplate(acc, roles, tpl)) return;
+          // your rule: the party always carries its survivor (a healer, or a tank when you own no healer)
+          if (sr && !acc.some((h) => roleOf(h, roles) === sr)) return;
           // every sensible mix: 3 DPS, 2 DPS + tank, 2 DPS + healer, DPS + tank + healer (never two tanks or two healers,
           // unless your party roles ask for them); the best of each mix gets the real combat check, which judges
           // healing and tanking properly
@@ -7153,6 +7161,14 @@
       parts.push(`${L.name} no longer held in the party to level: not rarer than the ${roleOf(heroBy(L.uid) || {}, loadRoles()) === 'tank' ? 'tank' : 'healer'} you already have`);
       L = null;
     }
+    {
+      const sr = survivorRole(live, loadRoles()), lr = L && roleOf(heroBy(L.uid) || {}, loadRoles());
+      if (L && L.why !== 'roles' && sr && (lr === 'tank' || lr === 'heal') && lr !== sr) {
+        advSet('leveling', null);
+        parts.push(`${L.name} stops leveling in the party: it carries a ${sr === 'heal' ? 'healer' : 'tank'} instead, and the strongest lineup comes back`);
+        L = null;
+      }
+    }
     const isSupport = (x) => x.why === 'support' || (!x.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === x.uid) || {}, loadRoles())));
     if (L && fragPhase && L.why !== 'roles') {
       advSet('leveling', null);
@@ -7206,6 +7222,20 @@
         .sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (b.hunt.xph - a.hunt.xph))[0];
       const fit = checked || (P.ranked || []).filter((r) => !r.cur && r.uids && ok(r) && fitsTemplate(r.uids.map(heroOf).filter(Boolean), roles, tpl)).sort((a, b) => b.t - a.t)[0];
       if (fit) return join(fit, `your party roles: ${tpl.slice(0, live.heroes.length).map((r) => TPL_NAME[r]).join(' · ')}`, 'roles');
+    }
+    {
+      const sr = survivorRole(live, roles), has = (hs) => hs.some((h) => roleOf(h, roles) === sr);
+      if (sr && !has(live.heroes)) {
+        const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
+        const fit = P.finals.slice(1).filter((f) => f.inc.length && fresh(f) && keepsLeveler(f) && !f.sims.length && !(f.invest && f.invest.length) && f.hunt && has(f.vs.heroes))
+          .sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (rate(b) - rate(a)) || (b.hunt.xph - a.hunt.xph))[0];
+        if (fit) {
+          say(`Swapping in ${swapText(fit)}…`);
+          await swapLineup(fit, say);
+          parts.push(`New lineup: ${swapText(fit)} (the strongest with a ${sr === 'heal' ? 'healer' : 'tank'} to keep it alive)`);
+          return null;
+        }
+      }
     }
     const cands = P.finals.slice(1).filter((f) => f.inc.length && fresh(f) && better(f) && keepsLeveler(f) && !(f.invest && f.invest.length));
     const now = cands.find((f) => !f.sims.length);
@@ -7284,12 +7314,13 @@
     // (supportGap). One that fell behind joins in place of the hero
     // whose absence costs the least, levels up, then the fastest farming lineup is free to come back.
     const sup = supportNeed(live, roles, block);
-    const needS = sup && sup.behind && supportNeeded(P, sup.role, roles);
+    // your rule (Dec 15): a party without its survivor (healer, or tank when you own no healer) always levels one in
+    const needS = sup && sup.behind && (supportNeeded(P, sup.role, roles) || !live.heroes.some((h) => roleOf(h, roles) === sup.role));
     if (sup && (needS || sup.catchUp)) {
       const f = (P.ranked || []).filter((r) => !r.cur && r.inc && r.inc.length === 1 && r.inc[0].uid === sup.h.uid && fresh(r) && keepsLeveler(r)
         && !['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === r.out[0].uid) || {}, roles))).sort((a, b) => b.t - a.t)[0];
       const rn = sup.role === 'tank' ? 'tank' : 'healer';
-      if (f) return needS ? join(f, `${sup.h.name} is your best ${rn} and was ${sup.gap} levels behind: the real checks show the party needs one`, 'support')
+      if (f) return needS ? join(f, `${sup.h.name} is your best ${rn} and was ${sup.gap} levels behind: ${live.heroes.some((h) => roleOf(h, roles) === sup.role) ? 'the real checks show the party needs one' : `the party always carries a ${rn} to survive dungeons, the World Boss and the Depths`}`, 'support')
         : join(f, `${sup.h.name} is your best ${rn}: it levels to ${CFG.supportBehind} below your lowest DPS (Lv ${sup.low}), then the faster lineup comes back`, 'support', sup.target);
     }
     // 3. bringing in a low-level hero costs the party strength for the whole time they level (Lv 26→39 is ~10M XP,
@@ -7345,6 +7376,12 @@
    *  The one furthest behind first. */
   // the party's DPS within CFG.levelGap of its highest hero (the ones actually farming; not a hero far behind)
   const farmDps = (heroes, roles) => { const top = Math.max(0, ...heroes.map((h) => h.baseLevel || 0)); return heroes.filter((h) => roleOf(h, roles) === 'dps' && (h.baseLevel || 0) >= top - CFG.levelGap); };
+  /** Your rule (Dec 15): the strongest party always, carrying one hero who keeps it alive for dungeons, the World Boss
+   *  and the Depths: a healer when you own one, a tank only when you own no healer. Null: you own neither. */
+  function survivorRole(save, roles = loadRoles()) {
+    const all = [...(save.heroes || []), ...(save.roster || [])].filter((h) => !GAME || GAME.F[h.classId]);
+    return all.some((h) => roleOf(h, roles) === 'heal') ? 'heal' : all.some((h) => roleOf(h, roles) === 'tank') ? 'tank' : null;
+  }
   function supportNeed(live, roles, block) {
     const party = live.heroes;
     if (party.length < 2) return null;
@@ -7354,7 +7391,9 @@
     const low = dps.length ? Math.min(...dps) : lv[0];
     const all = [...party, ...(live.roster || [])].filter((h) => GAME.F[h.classId]);
     const out = [];
+    const sr = survivorRole(live, roles);
     for (const role of ['tank', 'heal']) {
+      if (role !== sr) continue; // only the survivor role catches up (no tank while you own a healer)
       if (party.some((h) => roleOf(h, roles) === role)) continue; // one is playing: they level with the party
       const best = all.filter((h) => roleOf(h, roles) === role).sort((a, b) => (b.rarity || 0) - (a.rarity || 0) || b.baseLevel - a.baseLevel)[0];
       if (!best || block[best.uid] > Date.now()) continue;
@@ -7845,6 +7884,7 @@
   // ------------------------------------------------------------ panel views for the Advisor
   const ADV_SW = {
     travel: ['Auto-travel', "Goes to the next boss once it's beatable; until then, farms the spot with the best XP × hero chests (50/50)"],
+    chestFarm: ['Hero chests in hunting', 'On: hunting spots score XP × hero chests 50/50 (more heroes, more power). Off for the official launch: XP only, to reach new maps and their gear sooner. Sure-win bosses are always pushed'],
     dungeons: ['Daily dungeons', `Fights every run at the richest difficulty (Normal 1×, Hard 2.5×, Inferno 6×) it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims`],
     fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
     traits: ['Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one'],
@@ -7861,11 +7901,11 @@
   }
   function renderTravel() {
     const out = box.querySelector('.advres'); if (!out) return;
-    if (!TRAVEL) { out.innerHTML = advHead('travel') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
+    if (!TRAVEL) { out.innerHTML = advHead('travel') + advHead('chestFarm') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
     const T = TRAVEL, pg = pager('travel', T.rows.length, Math.max(3, PER - 2), renderTravel);
     const beat = T.boss.wins / Math.max(1, T.boss.runs) >= CFG.travelBossWin;
     const here = (r) => r.map === T.cur.map && r.stage === T.cur.stage;
-    out.innerHTML = advHead('travel') + `<div class="card"><div class="ch"><b>Next boss: ${esc(mapName(T.frontier))} ${T.fStage}</b><span class="${beat ? 'up' : 'down'}">${T.boss.wins}/${T.boss.runs} wins</span></div>`
+    out.innerHTML = advHead('travel') + advHead('chestFarm') + `<div class="card"><div class="ch"><b>Next boss: ${esc(mapName(T.frontier))} ${T.fStage}</b><span class="${beat ? 'up' : 'down'}">${T.boss.wins}/${T.boss.runs} wins</span></div>`
       + '<div class="rows">' + T.rows.slice(pg.from, pg.to).map((r) => `<div class="r${here(r) ? ' cur' : ''}"><div class="m"><div>${esc(mapName(r.map))} ${r.stage}${here(r) ? ' · now' : ''}</div>`
         + `<div class="s">${Math.round(r.killsH)} monsters/h${r.wipes ? ` · <span class="down">wiped ${r.wipes}/${r.runs}</span>` : ''}</div></div><b title="XP/h per hero">${fmt(r.xph)}</b></div>`).join('')
       + `</div>${pg.html}</div>` + (T.action ? `<div class="verdict">${ic('sparkles')}<span>Go to ${esc(mapName(T.action.map))} ${T.action.stage}: ${esc(T.action.why)}.</span></div><div class="acts"><button class="b pri" data-go>${ic('play')}Go there</button></div>`
