@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.59
+// @version      3.101.61
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.59'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.61'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -113,7 +113,8 @@
     simWorkers: 4,          // boss simulator: fights in parallel (each uses 1 core; the game and OBS stay free)
     simFastRuns: 8,         // fights per option in the screening round
     bmEverySec: 600,        // Black Market: looks for upgrades every 10 min
-    fragBuyShare: 0.5,      // Black Market: a party hero's missing class fragment is bought (gold only) for up to half the spare gold
+    fragBuyShare: 0.5,      // Black Market: a played hero's missing class fragment is bought for up to half the spare gold…
+    fragSoulsMax: 500,      // …or up to 500 Souls (your rule, Dec 15), whichever is cheaper
     bmBuyShare: 0.1,        // Black Market: buys a gold upgrade on its own when it costs at most 10% of your gold
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
     bmBuyMinGain: 0.10,     // …and buys on its own any piece with 5%+ more power, all buys of a round together costing at
@@ -2042,14 +2043,30 @@
     const unsold = bmUnsold();
     // Mara takes only a few at a time (5 slots, 10 with VIP; without VIP she's in town, seen only on a visit): with her
     // slots full or the bag nearly full, holding Rare junk for her only fills the bag until loot is lost, so it goes now
-    const holdNow = () => bmOn && !marketDone && bmFree() > 0 && !bagLow();
-    // Only as many as she can take: the best pieces for twice her free slots (a choice for the pricing). The rest goes
-    // now (Dec 15: 143 junk pieces sat held in main's bag for 2 free slots, a few listings every 3 h)
-    const hold = new Set(plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).sort((a, b) => b.r - a.r || b.dust - a.dust)
-      .slice(0, Math.max(0, bmFree()) * 2).map((j) => j.uid));
+    // What each piece would fetch at Mara (her last-seen listings for comparison, no trip), and the cheapest listing of ours
+    const val = new Map(); let cheapV = Infinity;
+    if (bmOn && !marketDone) {
+      try {
+        const cand = plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).map((j) => j.uid);
+        if (cand.length) { const sp = await sellPlan(() => {}, cand, true); for (const r of sp.rows) if (r.price > 0) val.set(r.uid, bmVal(r.price, r.cur)); }
+        const ours = new Set(lsGet('sfo.bmOurs', []));
+        for (const l of ((liveSave().blackMarket || {}).listings || [])) if (l.item && ours.has(l.item.uid)) cheapV = Math.min(cheapV, bmVal(l.price, l.currency));
+      } catch (e) { log('clean: market prices', e); }
+    }
+    const vOf = (j) => val.get(j.uid) || 0;
+    const pool = plan.junk.filter((j) => j.r >= 1 && !unsold.has(j.uid)).sort((a, b) => vOf(b) - vOf(a) || b.r - a.r || b.dust - a.dust);
+    // Your rule (Dec 15): a piece worth more than a listing of ours (by the margin Mara's swap uses) is never destroyed:
+    // it waits for her next check, which takes that cheaper listing down and lists it instead. At most a window's worth
+    // (5, or 10 with VIP), the most valuable, so it always fits, even with the bag nearly full
+    const beats = new Set(cheapV < Infinity ? pool.filter((j) => vOf(j) >= CFG.bmSwapX * cheapV).slice(0, liveSave().vip ? 10 : 5).map((j) => j.uid) : []);
+    // Free slots: only as many as she can take, the most valuable for twice her free slots (a choice for the pricing).
+    // The rest goes now (Dec 15: 143 junk pieces sat held in main's bag for 2 free slots, a few listings every 3 h).
+    // With the bag nearly full, holding more only fills it until loot is lost
+    const hold = new Set(pool.slice(0, Math.max(0, bmFree()) * 2).map((j) => j.uid));
+    const holdNow = (uid) => bmOn && !marketDone && (beats.has(uid) || (bmFree() > 0 && !bagLow() && hold.has(uid)));
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
-      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2 && !(holdNow() && hold.has(j.uid))).map((j) => j.uid);
+      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2 && !holdNow(j.uid)).map((j) => j.uid);
       if (sellIds.length && !there() && !fieldOnly && sellIds.length >= CFG.cleanSellTrip) {
         await waitBossClear(status);
         status(`Going to sell ${sellIds.length} unused item(s)…`);
@@ -2071,7 +2088,7 @@
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
       if (wantSell && j.r < 2) continue; // meant to be sold: never dismantled instead
       if (j.r >= 2 && !there()) continue; // Epic+: transmute only (stones), next time the party is in town or at the Camp
-      if (holdNow() && hold.has(j.uid)) continue; // Mara first, on her next check
+      if (holdNow(j.uid)) continue; // Mara first, on her next check
       status(`Dismantling ${res.done + 1}/${Math.min(max, plan.junk.length)}: ${j.name}…`);
       await pause();
       // a spare copy (another of the same piece exists) is transmuted: twice the Dust, plus Ascension Stones from Epic up
@@ -4509,35 +4526,59 @@
   }
   /**
    * Class fragments on the market: evolution (Lv 35 + the hero's own subclass fragment) is a big power jump and the
-   * drop is a 1-in-16 random subclass, so a party hero's missing fragment is bought the moment a gold listing shows up,
-   * cheapest first, for at most CFG.fragBuyShare of the spare gold. Never Souls. The next Advisor pass runs the Trial.
+   * drop is a 1-in-16 random subclass, so a missing fragment is bought the moment a listing shows up, for the heroes you
+   * play: the party, the strongest lineup (dungeons, the Depths) and anyone who played in the last CFG.recentPartyH h.
+   * One per subclass, only while the hero has none. Gold: at most CFG.fragBuyShare of the spare gold. Souls (your rule,
+   * Dec 15): at most CFG.fragSoulsMax for the listing, and always within the day's Souls budget (the slider). The cheaper of the two (Souls valued at CFG.soulGold gold).
+   * The next Advisor pass runs the Trial.
    */
   let FRAG_BUYING = false;
   const fragOffers = () => (bmOffers() || []).filter((o) => o.material && /^fragmento_/.test(o.material.id) && o.material.id !== 'fragmento_de_brasa');
+  function fragBuyers(s) {
+    const all = [...s.heroes, ...(s.roster || [])], uids = new Set(s.heroes.map((h) => h.uid));
+    try { const sp = strongestReady(); if (sp.f) for (const h of sp.f.vs.heroes) uids.add(h.uid); } catch (_) { /* the party alone */ }
+    try { for (const u of recentParty()) uids.add(u); } catch (_) { /* the party alone */ }
+    const seen = new Set();
+    return all.filter((h) => uids.has(h.uid) && !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0))
+      .sort((a, b) => (uids.has(b.uid) && s.heroes.includes(b)) - (uids.has(a.uid) && s.heroes.includes(a)) || isDps(b) - isDps(a)) // party first, then DPS
+      .filter((h) => !seen.has(h.subclassId) && seen.add(h.subclassId));
+  }
   async function fragBuy() {
     if (FRAG_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
     const s = liveSave();
     if (!s) return;
-    const want = s.heroes.filter((h) => !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0)).sort((a, b) => isDps(b) - isDps(a)); // unmeasured, so a tie: DPS first
-    if (!want.length) return;
+    const want = fragBuyers(s);
+    if (!want.length || !fragOffers().length) return;
     FRAG_BUYING = true;
     try {
       const seen = advCfg('fragSeen', {});
       for (const h of want) {
-        const id = 'fragmento_' + h.subclassId;
-        const o = fragOffers().filter((x) => x.material.id === id && x.currency === 'gold' && x.marketId && !x.mine)
-          .sort((a, b) => a.price / (a.material.n || 1) - b.price / (b.material.n || 1))[0];
-        if (!o) continue;
+        const id = 'fragmento_' + h.subclassId, fname = (GAME.F[id] && tr(GAME.F[id].name)) || id;
+        if (((liveSave().materials || {})[id] || 0) > 0) continue; // bought for another hero of this subclass already
         const spare = Math.max(0, (liveSave().gold || 0) - CFG.forgeReserve);
-        const fname = (GAME.F[id] && tr(GAME.F[id].name)) || id;
-        if (o.price > spare * CFG.fragBuyShare) {
-          if (!seen[o.marketId]) { seen[o.marketId] = Date.now(); advSet('fragSeen', seen); forgeLogAdd(`Market: ${h.name}'s fragment (${fname}) is listed for ${o.price.toLocaleString('en-US')} gold, more than half your spare gold; waiting`); }
+        // Souls: within what's left of the day's budget (the panel's slider, shared with the upgrade buys) and the Souls you have
+        const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {});
+        const cash = Math.min(liveSave().cash || 0, Math.max(0, soulsBudget() - (sd.day === day ? sd.n || 0 : 0))); // save.cash = Souls
+        const soulsOk = Date.now() >= lsGet('sfo.soulsHeldUntil', 0);
+        const offers = fragOffers().filter((x) => x.material.id === id && x.marketId && !x.mine);
+        const ok = offers.filter((x) => (x.currency === 'gold' && x.price <= spare * CFG.fragBuyShare)
+          || (x.currency === 'souls' && soulsOk && x.price <= CFG.fragSoulsMax && x.price <= cash))
+          .sort((a, b) => bmVal(a.price, a.currency) - bmVal(b.price, b.currency));
+        const o = ok[0];
+        if (!o) {
+          const dear = offers.filter((x) => !seen[x.marketId]);
+          if (dear.length) { for (const x of dear) seen[x.marketId] = Date.now(); advSet('fragSeen', Object.fromEntries(Object.entries(seen).slice(-50)));
+            forgeLogAdd(`Market: ${h.name}'s fragment (${fname}) is listed for ${dear.map((x) => `${x.price.toLocaleString('en-US')} ${x.currency === 'souls' ? 'Souls' : 'gold'}`).join(', ')}: over the limit (${CFG.fragSoulsMax} Souls within the day's Souls budget, or half your spare gold); waiting`); }
           continue;
         }
-        const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: 'gold', marketId: o.marketId } });
+        const souls = o.currency === 'souls';
+        const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
+        if (souls && r && r.error && /presas|held/i.test(r.error)) lsSet('sfo.soulsHeldUntil', Date.now() + 24 * 3600 * 1000);
+        if (souls && !(r && r.error)) { const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); } // counts toward "Spent today"
+        const cost = `${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'}`;
         const msg = r && r.error ? `Market: couldn't buy ${h.name}'s fragment (${gameMsg(r.error)})`
-          : `Market: bought ${h.name}'s class fragment (${fname}) for ${o.price.toLocaleString('en-US')} gold: evolution Trial on the next pass`;
+          : `Market: bought ${h.name}'s class fragment (${fname}) for ${cost}: evolution Trial on the next pass`;
         forgeLogAdd(msg); doing(msg); if (!(r && r.error)) notify(msg);
       }
     } finally { FRAG_BUYING = false; }
@@ -7701,7 +7742,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
