@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.61
+// @version      3.101.66
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.61'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.66'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -114,7 +114,7 @@
     simFastRuns: 8,         // fights per option in the screening round
     bmEverySec: 600,        // Black Market: looks for upgrades every 10 min
     fragBuyShare: 0.5,      // Black Market: a played hero's missing class fragment is bought for up to half the spare gold…
-    fragSoulsMax: 500,      // …or up to 500 Souls (your rule, Dec 15), whichever is cheaper
+    fragSoulsMax: 0,        // …or up to this many Souls (the panel's slider, 0–1,000; 0 = never Souls), whichever is cheaper
     bmBuyShare: 0.1,        // Black Market: buys a gold upgrade on its own when it costs at most 10% of your gold
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
     bmBuyMinGain: 0.10,     // …and buys on its own any piece with 5%+ more power, all buys of a round together costing at
@@ -2478,6 +2478,7 @@
     crown: '<path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/><path d="M5 21h14"/>',
     trend: '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>',
     cart: '<circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/>',
+    chevronDown: '<path d="m6 9 6 6 6-6"/>',
     coins: '<circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/><path d="m16.71 13.88.7.71-2.82 2.82"/>',
     alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
     lock: '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
@@ -2557,6 +2558,15 @@
   #sfo .b.pri:hover{filter:brightness(1.08)}
   #sfo .b.sm{padding:6px 9px;font-size:12px}
   #sfo .b:disabled{opacity:.4;filter:grayscale(.6) brightness(.7);cursor:default}
+  #sfo .soulsbar>summary{list-style:none;display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 12px;
+    background:var(--sf-panel2);border:1px solid var(--sf-line);color:var(--sf-text);font-weight:800;font-size:13px;cursor:pointer;user-select:none;text-align:center}
+  #sfo .soulsbar>summary::-webkit-details-marker{display:none}
+  #sfo .soulsbar>summary .t{display:inline-flex;align-items:center;gap:6px}#sfo .soulsbar>summary .row{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
+  #sfo .soulsbar>summary:hover,#sfo .soulsbar[open]>summary{border-color:color-mix(in srgb,var(--sf-accent) 60%,var(--sf-line));background:color-mix(in srgb,var(--sf-accent) 7%,var(--sf-panel2))}
+  #sfo .soulsbar>summary:active{transform:translateY(1px)}
+  #sfo .soulsbar>summary:focus-visible{outline:2px solid var(--sf-accent);outline-offset:1px}
+  #sfo .soulsbar .chev{color:var(--sf-accent);display:inline-flex;transition:transform .15s}#sfo .soulsbar[open] .chev{transform:rotate(180deg)}
+  #sfo .soulsbar .body{background:var(--sf-panel2);border:1px solid var(--sf-line);border-top:0;padding:10px 12px}
   #sfo .b:focus-visible,#sfo .tabs button:focus-visible,#sfo select:focus-visible,#sfo input:focus-visible,#sfo .x:focus-visible{outline:2px solid var(--sf-accent);outline-offset:1px}
   /* switch rows: like the game's settings; the switch takes effect immediately */
   #sfo .sw{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;cursor:pointer}
@@ -2985,17 +2995,29 @@
       + `<span class="pill${autos.length ? ' on' : ''}" title="Automatic: ${autos.length ? autos.join(', ') : 'nothing'}">${autos.length ? 'Auto · ' + autos.join(' · ') : 'Auto off'}</span>`
       + `<button class="x" data-act="x" title="Close" aria-label="Close">${ICON_X}</button></div>`
       + (GAME_RISK ? `<div class="card warn"><div class="ch"><b>${ic('alert')} The game changed</b></div><div class="muted">${esc(GAME_RISK)}. The automatic forge is stopped; update the script before using the forge.</div></div>` : '')
-      + (() => { // Souls: how many the market may spend a day on upgrades (0 = never). Right on top, always visible.
-        const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0;
-        return `<div class="card souls"><div class="ch"><b>${ic('coins')} Souls for market upgrades</b><span data-soulsv>${v ? `${v.toLocaleString('en-US')} a day` : 'never spent'}</span></div>`
+      + (() => { // Souls and market buys: one summary line on top, always visible; click it for the sliders (remembered)
+        const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0, f0 = fragSoulsMax();
+        const sum = `${v ? `${v.toLocaleString('en-US')} a day` : 'never'} · fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'} · min gain ${Math.round(bmMinGain(false) * 100)}% / ${Math.round(bmMinGain(true) * 100)}%`;
+        return `<details class="soulsbar" data-soulsbox${lsGet('sfo.soulsOpen', false) ? ' open' : ''}>`
+          + `<summary title="Show or hide the Souls and market settings" aria-label="Souls and market settings: ${esc(sum)}">`
+          + `<span class="t">${ic('coins')} Souls &amp; market <span class="chev">${ic('chevronDown')}</span></span><span class="row">`
+          + `<span class="pill">${v ? `${v.toLocaleString('en-US')} a day` : 'no Souls'}</span>`
+          + `<span class="pill">fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'}</span>`
+          + `<span class="pill">gain ${Math.round(bmMinGain(false) * 100)}% · ${Math.round(bmMinGain(true) * 100)}%</span>`
+          + `</span></summary><div class="body">`
+          + `<div class="ch"><b>Souls for market upgrades</b><span data-soulsv>${v ? `${v.toLocaleString('en-US')} a day` : 'never spent'}</span></div>`
           + `<input type="range" min="0" max="3000" step="10" value="${v}" data-souls aria-label="Souls the market may spend per day" style="width:100%;accent-color:${v ? '#4fd67a' : '#ff6b6b'}">`
           + `<div class="muted" style="font-size:12px">Spent today: ${spent.toLocaleString('en-US')} · set to 0 to never spend Souls.</div>`
+          + (() => { const f = fragSoulsMax(); // class fragments: the most Souls paid for one (within the day's Souls above)
+            return `<div class="ch" style="margin-top:8px"><b>Max Souls per class fragment</b><span data-fragv>${f ? `${f.toLocaleString('en-US')} Souls` : 'gold only'}</span></div>`
+              + `<input type="range" min="0" max="1000" step="10" value="${f}" data-fragsouls aria-label="Most Souls paid for one class fragment" style="width:100%;accent-color:${f ? '#4fd67a' : '#ff6b6b'}">`
+              + `<div class="muted" style="font-size:12px">Missing evolution fragments for the heroes you play are bought with gold, or with Souls up to this price. 0 = gold only.</div>`; })()
           + [['gold', 'Minimum gain to buy with gold', false], ['souls', 'Minimum gain to buy with Souls', true]].map(([k, label, so]) =>
             `<div class="ch" style="margin-top:8px;align-items:center"><b>${label}</b><span style="display:flex;gap:4px;align-items:center">`
             + `<button class="b" data-gstep="${k}" data-d="-5" title="5% less" aria-label="${label}: 5% less" style="padding:2px 8px">−5%</button>`
             + `<input type="number" min="1" max="100" step="1" value="${Math.round(bmMinGain(so) * 100)}" data-gain="${k}" aria-label="${label} (%)" style="width:52px;text-align:right">%`
             + `<button class="b" data-gstep="${k}" data-d="5" title="5% more" aria-label="${label}: 5% more" style="padding:2px 8px">+5%</button></span></div>`).join('')
-          + `<div class="muted" style="font-size:12px">The market buys only pieces that make the party at least this much stronger, weapons first.</div></div>`;
+          + `<div class="muted" style="font-size:12px">The market buys only pieces that make the party at least this much stronger, weapons first.</div></div></details>`;
       })()
       + `<div class="tabs" role="tablist">${T('eq', 'shield', 'Gear')}${T('gr', 'sparkles', 'Grow')}${T('pt', 'users', 'Party')}${T('bs', 'crown', 'Boss')}${T('fm', 'trend', 'Farm')}${T('bm', 'cart', 'Market')}${T('sl', 'coins', 'Sell')}</div>`;
 
@@ -3066,7 +3088,7 @@
 
     // ---- Market
     html += `<div ${P('bm')}>
-      <p class="lead">Checks Mara's Black Market for items that make the team ${Math.round(CFG.bmMinGain * 100)}% stronger or more. It never buys.</p>
+      <p class="lead">Checks Mara's Black Market for items that make the team stronger. It buys them on its own within the Souls settings on top (minimum gain, Souls a day).</p>
       <div class="card">${sw('bmauto', `Scan every ${CFG.bmEverySec / 60} min`, 'Shows a small popup when it finds an upgrade', lsGet('sfOtim.bmAuto', true))}
         <div class="acts" style="margin-top:8px"><button class="b pri" data-act="bm">${ic('refresh')}Scan now</button></div></div>
       <div class="bmres"></div></div>`;
@@ -3094,6 +3116,13 @@
     if (sl) {
       sl.addEventListener('input', () => { const v = +sl.value; slv.textContent = v ? `${v.toLocaleString('en-US')} a day` : 'never spent'; sl.style.accentColor = v ? '#4fd67a' : '#ff6b6b'; });
       sl.addEventListener('change', () => lsSet('sfo.soulsDay', +sl.value));
+    }
+    const sbx = box.querySelector('[data-soulsbox]');
+    if (sbx) sbx.addEventListener('toggle', () => { if (!!lsGet('sfo.soulsOpen', false) !== sbx.open) { lsSet('sfo.soulsOpen', sbx.open); render(); fitPanel(); } });
+    const fsl = box.querySelector('[data-fragsouls]'), fslv = box.querySelector('[data-fragv]');
+    if (fsl) {
+      fsl.addEventListener('input', () => { const v = +fsl.value; fslv.textContent = v ? `${v.toLocaleString('en-US')} Souls` : 'gold only'; fsl.style.accentColor = v ? '#4fd67a' : '#ff6b6b'; });
+      fsl.addEventListener('change', () => lsSet('sfo.fragSouls', +fsl.value));
     }
     // minimum gain: type any whole % from 1 to 100, or step by 5 with the buttons
     const gainSave = (gl, v) => { v = Math.max(1, Math.min(100, Math.round(+v) || 1)); gl.value = v; lsSet(gl.dataset.gain === 'souls' ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', v); };
@@ -4529,7 +4558,7 @@
    * drop is a 1-in-16 random subclass, so a missing fragment is bought the moment a listing shows up, for the heroes you
    * play: the party, the strongest lineup (dungeons, the Depths) and anyone who played in the last CFG.recentPartyH h.
    * One per subclass, only while the hero has none. Gold: at most CFG.fragBuyShare of the spare gold. Souls (your rule,
-   * Dec 15): at most CFG.fragSoulsMax for the listing, and always within the day's Souls budget (the slider). The cheaper of the two (Souls valued at CFG.soulGold gold).
+   * Dec 15): at most the panel's fragment slider (fragSoulsMax) for the listing, and always within the day's Souls budget (the slider). The cheaper of the two (Souls valued at CFG.soulGold gold).
    * The next Advisor pass runs the Trial.
    */
   let FRAG_BUYING = false;
@@ -4562,13 +4591,13 @@
         const soulsOk = Date.now() >= lsGet('sfo.soulsHeldUntil', 0);
         const offers = fragOffers().filter((x) => x.material.id === id && x.marketId && !x.mine);
         const ok = offers.filter((x) => (x.currency === 'gold' && x.price <= spare * CFG.fragBuyShare)
-          || (x.currency === 'souls' && soulsOk && x.price <= CFG.fragSoulsMax && x.price <= cash))
+          || (x.currency === 'souls' && soulsOk && x.price <= fragSoulsMax() && x.price <= cash))
           .sort((a, b) => bmVal(a.price, a.currency) - bmVal(b.price, b.currency));
         const o = ok[0];
         if (!o) {
           const dear = offers.filter((x) => !seen[x.marketId]);
           if (dear.length) { for (const x of dear) seen[x.marketId] = Date.now(); advSet('fragSeen', Object.fromEntries(Object.entries(seen).slice(-50)));
-            forgeLogAdd(`Market: ${h.name}'s fragment (${fname}) is listed for ${dear.map((x) => `${x.price.toLocaleString('en-US')} ${x.currency === 'souls' ? 'Souls' : 'gold'}`).join(', ')}: over the limit (${CFG.fragSoulsMax} Souls within the day's Souls budget, or half your spare gold); waiting`); }
+            forgeLogAdd(`Market: ${h.name}'s fragment (${fname}) is listed for ${dear.map((x) => `${x.price.toLocaleString('en-US')} ${x.currency === 'souls' ? 'Souls' : 'gold'}`).join(', ')}: over the limit (${fragSoulsMax() ? `${fragSoulsMax()} Souls within the day's Souls budget, or ` : ''}half your spare gold); waiting`); }
           continue;
         }
         const souls = o.currency === 'souls';
@@ -4585,6 +4614,7 @@
   }
   /** Minimum power gain for a market buy, one field each for gold and Souls listings (top of the panel, 1–100%, ±5% buttons). */
   function bmMinGain(souls) { const d = +lsGet('sfo.bmMinGain', CFG.bmBuyMinGain * 100) || 10; return Math.max(1, Math.min(100, +lsGet(souls ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', d) || d)) / 100; }
+  function fragSoulsMax() { return Math.max(0, Math.min(1000, +lsGet('sfo.fragSouls', CFG.fragSoulsMax) || 0)); } // hoisted: the panel reads it early
   function soulsBudget() { return Math.max(0, Math.min(3000, +lsGet('sfo.soulsDay', CFG.bmSoulsDay) || 0)); } // hoisted: the panel reads it early
   /** Buys listings with at least the slider's gain (bmMinGain): gold ones for at most CFG.bmBuyShare of your gold, Souls ones only when priced at
    *  within the Souls a day the slider allows (soulsBudget). */
