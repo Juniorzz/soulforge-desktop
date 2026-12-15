@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.81
+// @version      3.101.82
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.81'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.82'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -4637,7 +4637,11 @@
     try { const sp = strongestReady(); if (sp.f) for (const h of sp.f.vs.heroes) uids.add(h.uid); } catch (_) { /* the party alone */ }
     try { for (const u of recentParty()) uids.add(u); } catch (_) { /* the party alone */ }
     const seen = new Set();
-    return all.filter((h) => uids.has(h.uid) && !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0))
+    // your survivor rule (Dec 15): with a healer owned the tank is out of the party for good, so a tank who only played
+    // lately (recentParty) isn't bought for; one in the party or the strongest lineup still is
+    const roles = loadRoles(), tankOut = survivorRole(s, roles) === 'heal';
+    let strong = new Set(); try { const sp = strongestReady(); if (sp.f) strong = new Set(sp.f.vs.heroes.map((h) => h.uid)); } catch (_) { /* the party alone */ }
+    return all.filter((h) => uids.has(h.uid) && !(tankOut && roleOf(h, roles) === 'tank' && !s.heroes.includes(h) && !strong.has(h.uid)) && !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0))
       .sort((a, b) => (uids.has(b.uid) && s.heroes.includes(b)) - (uids.has(a.uid) && s.heroes.includes(a)) || isDps(b) - isDps(a)) // party first, then DPS
       .filter((h) => !seen.has(h.subclassId) && seen.add(h.subclassId));
   }
@@ -7896,7 +7900,9 @@
     // 90 min (the cycle keeps the detour and drops travel's move meanwhile, and a daily reset can change the pick, e.g.
     // to the day's fragment xx-5), else where the detour started
     const fresh = (t) => !!t && t >= dayStart() && Date.now() - t < 90 * 60000;
-    const pick = LEVEL_SPOT && LEVEL_SPOT.map && fresh(LEVEL_SPOT.at) ? LEVEL_SPOT : TRAVEL && TRAVEL.best && fresh(TRAVEL.at) ? TRAVEL.best : null;
+    // Bond Runes still due today: the rune xx-5 first (the leveling spot waits until they've dropped)
+    const runeSpot = runeDue(s) && TRAVEL && TRAVEL.best && TRAVEL.best.runePick && fresh(TRAVEL.at) ? TRAVEL.best : null;
+    const pick = runeSpot || (LEVEL_SPOT && LEVEL_SPOT.map && fresh(LEVEL_SPOT.at) ? LEVEL_SPOT : TRAVEL && TRAVEL.best && fresh(TRAVEL.at) ? TRAVEL.best : null);
     const back = pick ? { map: pick.map, stage: pick.stage } : on.from;
     if ((back.map === here.map && back.stage === here.stage) || !(s.unlockedMaps || []).includes(back.map) || realWiped(s, back.map, back.stage)) { advSet('quest', null); advSet('questFrom', null); return; }
     QUEST_BACKING = true;
@@ -7906,7 +7912,7 @@
       if (!r.error) {
         advSet('quest', null); advSet('questFrom', null);
         advSet('travel', { t: Date.now(), map: back.map, stage: back.stage });
-        const why = pick && (pick.map !== on.from.map || pick.stage !== on.from.stage) ? (pick.fragPick ? " (today's class-fragment spot)" : pick === LEVEL_SPOT ? ' (the leveling spot)' : " (travel's newest pick)") : '';
+        const why = pick && (pick.map !== on.from.map || pick.stage !== on.from.stage) ? (pick.runePick ? " (today's Bond Rune spot)" : pick.fragPick ? " (today's class-fragment spot)" : pick === LEVEL_SPOT ? ' (the leveling spot)' : " (travel's newest pick)") : '';
         forgeLogAdd(`Daily quest done (${on.title}): ${pick ? 'to' : 'back to'} ${mapName(back.map)} ${back.stage}${why}`);
       }
     } catch (e) { log('quest watch', e); } finally { QUEST_BACKING = false; }
