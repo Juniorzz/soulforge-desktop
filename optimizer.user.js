@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.66
+// @version      3.101.70
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.66'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.70'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -114,6 +114,8 @@
     simFastRuns: 8,         // fights per option in the screening round
     bmEverySec: 600,        // Black Market: looks for upgrades every 10 min
     fragBuyShare: 0.5,      // Black Market: a played hero's missing class fragment is bought for up to half the spare gold…
+    wbSeeds: 2,             // World Boss: fights per lineup and way to fight in the game's own engine (60 s each; the fight came out the same on every seed)
+    wbLineups: 5,           // …for the current party and this many other role mixes
     fragSoulsMax: 0,        // …or up to this many Souls (the panel's slider, 0–1,000; 0 = never Souls), whichever is cheaper
     bmBuyShare: 0.1,        // Black Market: buys a gold upgrade on its own when it costs at most 10% of your gold
     bmMinGain: 0.02,        // Black Market: only reports items that improve the team by 2%+
@@ -438,13 +440,14 @@
     ['refine chances', /\[1,1,1,1,1,\.85,\.75,\.65,\.55,\.45,\.35,\.3,\.25,\.2,\.16,\.13,\.11,\.09,\.07,\.05\]/],
     ['refine only loses a level from +7', /\.refine>=7&&\([\w$]+\.refine=Math\.max\(0,[\w$]+\.refine-1\)\)/],
     ['refine cost', /Math\.max\(5,Math\.round\(10\*\(e\.refine\+1\)\*[\w$]+\(e\.refine\)\*[\w$]+\(t\.reqLevel\)\)\)/],
-    ['refine cost (curve)', /=e=>1\+\.04\*Math\.max\(0,e-3\)\*\*2/],
+    ['refine cost (curve)', /=e=>1\+(?:\.04|[\w$]+)\*Math\.max\(0,e-3\)(?:\*\*2|\*Math\.max\(0,e-3\))/], // since 12/15 written a*a with .04 in its own constant
     ['ascension cost', /Math\.round\(400\*n\*n\*[\w$]+\(t\.reqLevel\)\)/],
     ['ore price', /let r=60\*t;return n\.gold<r/],
     // since 12/14 the ★ part is divided for every rarity step up (XFER_DIV), ascension effects stay where they are (refine unchanged)
     ['transfer rule', /=\[1,2\.5,2\.5,4,2\.5,3,3\];function [\w$]+\(e,t\)\{let n=1;for\(let r=e\.rarity\+1;r<=t\.rarity;r\+\+\)n\/=[\w$]+\[r\]\?\?3;return n\}[\s\S]{0,300}?\{let r=n\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\);return\{\.\.\.t,stars:i,refine:a,effects:\[\.\.\.t\.effects\?\?\[\]\]\}/],
     // …and only from an item of the same map as the new one or later (itemMap), never a Unique one (xferOk)
-    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/;function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}[\s\S]{0,4000}?Peça Única não transfere refino nem ★[\s\S]{0,600}?if\(i<a\)return`A peça de origem é do mapa/],
+    // since 12/15 the checks return codes (same order: unique, class, rarity, then the source map must be >= the target's)
+    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/;function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}[\s\S]{0,4000}?if\([\w$]+\[e\.defId\]\?\.unique\|\|[\w$]+\[t\.defId\]\?\.unique\)return\{code:`unique`\}[\s\S]{0,300}?if\(t\.rarity<=e\.rarity\)return\{code:`rarity`\};let i=[\w$]+\(e\.defId\),a=[\w$]+\(t\.defId\);if\(i<a\)return\{code:`map`/],
     ['reforge cost', /dust:Math\.round\(6\*\(1\+t\.reqLevel\/6\)\*\(1\+e\.rarity\)\),gold:Math\.round\(40\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\)\)/],
     ['boss simulation', /function [\w$]+\(e,t,n\)\{let r=new [\w$]+\(e,t,n,!0\);for\(;;\)\{let e=r\.step\(\);if\(e\)return e\}\}/],
     ['protected refine Dust cost', /return Math\.round\(4\*n\*n\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\*\.5\)\)\}const [\w$]+=e=>\([\w$]+\[e\.refine\]\?\?0\)<1/],
@@ -454,7 +457,7 @@
   const GAME_CMDS = ['setting', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
     'equip', 'unequip', 'applySkillPlan', 'resetSkillPoints', 'setTactics', 'refineSafe',
     'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial',
-    'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths'];
+    'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths', 'wbStart'];
   let GAME_RISK = null; // what changed in the game (text) when the check fails
   /**
    * The game's Update Board ships inside its code. New posts (balance changes) are logged with their summary; the
@@ -555,6 +558,14 @@
         if (a !== b) return `lineup ${i + 1} of ${lus.length} differs (page ${page[i] && page[i].t} vs workers ${work[i] && work[i].t})`;
       }
       return null;
+    });
+    await t('World Boss simulator', async () => {
+      const sim = await loadSim(), boss = await wbBoss();
+      if (!boss) return "this week's boss wasn't found in the game's code";
+      if (!sim.wb) return "the game's World Boss start wasn't found";
+      if (s.heroes.length < 3) return null;
+      const r = (await sim.wb(boss, [101], null, s))[0];
+      return r && !r.err && r.dmg > 0 ? null : (r && r.err) || 'no damage';
     });
     await t('daily dungeons', async () => {
       const sim = await loadSim();
@@ -3667,6 +3678,18 @@
         const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
         for(let k=0;k<maxGain;k++){const b=g.save.depthsFloor||0;if(b-f0>=maxGain)break;const err=self.__SfoDS(g);if(err)return{err:String(err)};let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
         out.push({gain:(g.save.depthsFloor||0)-f0,sec:g.save.playSeconds-t0});}return out};` : '';
+    // the World Boss (since 12/15): the game's own start (its 60 s fight, the boss's skills, parts and the Breach), run
+    // to the end with the fight left on Automatic (no hold, no part focus), like a real ticket. Damage and deaths per seed.
+    const wbF = opt1(/function ([\w$]+)\(e,t\)\{let n=e\.save,r=[\w$]+\[t\];if\(!r\)return`World Boss desconhecido`/g);
+    const wbCode = wbF ? `
+      self.__SfoWB=${wbF[1]};self.__sfoWB=(boss,seeds,order,sv)=>{const out=[];for(const sd of seeds){const s=structuredClone(sv||self.__sfoSave);delete s.dungeon;s.worldBoss=undefined;
+        const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=self.__SfoWB(g,boss);if(err)return[{err:String(err)}];const wb=g.save.dungeon.wb;
+        const pick=()=>{const k=(order||[]).find(k=>wb.parts[k]>0);wb.focus=k||'';};
+        let n=0,deaths=0;const dead=new Set();while(g.save.dungeon&&n<200000){if(order&&n%16===0)pick();g.step();n++;g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});}
+        const a=(g.save.worldBoss&&g.save.worldBoss.attempts||[]).slice(-1)[0];out.push(a?{dmg:a.dmg,parts:a.parts,deaths}:{err:'the fight did not end'});}return out};
+      self.__sfoWBPlan=(boss,sv,orders,seeds)=>orders.map(o=>self.__sfoWB(boss,seeds,o,sv));
+      self.__sfoWBParts=(boss,sv)=>{const s=structuredClone(sv||self.__sfoSave);delete s.dungeon;s.worldBoss=undefined;const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},1,true);
+        const g=p.game;const e=self.__SfoWB(g,boss);return e?[]:Object.keys(g.save.dungeon.wb.parts)};` : '';
     // the game's functions are kept under private names first: a minified name (c0, g, p…) can match a local variable below
     const init = `self.__SfoSimC=${cm[1]};self.__SfoEg=${eg};self.__sfoSim=(map,pts,seeds,stage)=>{const s=structuredClone(self.__sfoSave);for(const [u,p] of Object.entries(pts)){const h=s.heroes.find(h=>h.uid===+u);if(h)h.skillPts=p;}
       const b={mapId:map,stage:stage||5,useMine:true,potions:s.potions,maxSeconds:600};let cost=0,wins=0,sec=0,deaths=0;
@@ -3681,7 +3704,7 @@
           const dead=new Set();while(p.seconds<secs&&!g.wipes&&!g.isTown){g.step();g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});
             const t=tm();if(t>lt)boss+=t-lt;else if(t<lt)boss+=1;lt=t;}
           for(const h of g.save.heroes){let v=h.baseXp||0;for(let l=L0[h.uid]??h.baseLevel;l<h.baseLevel;l++)v+=Math.floor(2*(30*l**2.4*1.035**l+30));xpBy[h.uid]=(xpBy[h.uid]||0)+v;xp+=v;}gold+=(g.save.gold||0)-g0;chests+=Math.max(0,(g.save.chests||0)-c0);drops+=(g.save.bag||[]).filter(i=>!u0.has(i.uid)&&i.rarity>=1).length;kills+=(g.save.totalKills||0)-k0;wipes+=g.wipes?1:0;sec+=secs;}
-        return{xp,xpBy,sec,kills,deaths,wipes,boss,gold,drops,chests,runs:seeds.length}};${dungeonCode}${depthsCode}'ok'`;
+        return{xp,xpBy,sec,kills,deaths,wipes,boss,gold,drops,chests,runs:seeds.length}};${dungeonCode}${depthsCode}${wbCode}'ok'`;
     const calls = [];
     for (let i = 0; i < nW; i++) { const c = mkCall(new Worker(blobUrl, { type: 'module' })); await c(init, 30000); calls.push(c); }
     const setSave = (save) => Promise.all(calls.map((c) => c(`self.__sfoSave=${JSON.stringify(save)};1`, 30000)));
@@ -3719,7 +3742,12 @@
     const dgDefs = dungeonCode ? () => calls[0]('self.__sfoDgDefs()') : null;
     // the Depths: one seed per simulator call, all simulators at once; returns [{gain, sec}] per seed
     const depths = depthsCode ? async (seeds, maxGain = 30) => (await Promise.all(seeds.map((sd, i) => calls[i % calls.length](`self.__sfoDepths([${sd}],${maxGain})`, 900000)))).flat() : null;
-    SIM = { call: calls[0], calls, run, setSave, farmMany, daily, dgDefs, depths, n: calls.length, scoreGame, scoreReady: null };
+    const wb = wbCode ? async (boss, seeds, order, sv) => (await Promise.all(seeds.map((sd, i) => calls[i % calls.length](`self.__sfoWB(${JSON.stringify(boss)},[${sd}],${JSON.stringify(order || null)},${sv ? JSON.stringify(sv) : 'null'})`, 300000)))).flat() : null;
+    const wbParts = wbCode ? (boss, sv) => calls[0](`self.__sfoWBParts(${JSON.stringify(boss)},${JSON.stringify(sv)})`, 60000) : null;
+    // one lineup in one call, its save carried along: no other plan's setSave can swap it mid-run (lineups run in parallel)
+    let wbK = 0;
+    const wbPlan = wbCode ? (boss, sv, orders, seeds) => calls[wbK++ % calls.length](`self.__sfoWBPlan(${JSON.stringify(boss)},${JSON.stringify(sv)},${JSON.stringify(orders)},${JSON.stringify(seeds)})`, 600000) : null;
+    SIM = { call: calls[0], calls, run, setSave, farmMany, daily, dgDefs, depths, wb, wbParts, wbPlan, n: calls.length, scoreGame, scoreReady: null };
     return SIM;
   }
   // distributions of T points among the skills (step s; the last one takes the rest), plus the current one
@@ -3948,7 +3976,7 @@
     if (!sim.scoreReady) sim.scoreReady = (async () => {
       const src = sfoMain.toString(), a = src.indexOf('  // <score-core>'), b = src.indexOf('  // </score-core>');
       if (a < 0 || b < a) return false;
-      const code = `self.__sfoSc=(()=>{'use strict';let CFG=null,MOVE_E=null,STG={};const GAME=${sim.scoreGame};`
+      const code = `self.__sfoG=${sim.scoreGame};self.__sfoSc=(()=>{'use strict';let CFG=null,MOVE_E=null,STG={};const GAME=self.__sfoG;`
         + `const SLOTS=${JSON.stringify(SLOTS)},LS={roles:''};const log=()=>{},lsGet=(k,d)=>d,store=()=>({getState:()=>({stage:STG})}),yieldNow=()=>Promise.resolve();`
         + `const isMelee=${isMelee.toString()};const moveE=${moveE.toString()};\n${src.slice(a, b)}\n`
         + `const C=new Map();return{`
@@ -5575,6 +5603,113 @@
       rows.push({ id: d.id, name: tr(d.name), blurb: tr(d.blurb), entries, pick, trials, open });
     }
     return { at: Date.now(), rows };
+  }
+  // ---- World Boss (since 12/15): 60 s fights against the server's weekly boss, 3 heroes, 2 tickets a day (banks up to
+  // 6). Points are the damage, summed over the week. Your rule: every ticket goes, with the strongest ready party.
+  // Tickets as the game counts them (the game day starts 03:00 UTC); the weekly boss id comes from the game's code.
+  let WB_BOSS = null;
+  const wbDay = (t = Date.now()) => new Date(t - 3 * 3600e3).toISOString().slice(0, 10);
+  function wbTickets(s) {
+    const w = s.worldBoss, d = wbDay(); let n = w && w.tickets != null ? w.tickets : 2;
+    if (w && w.ticketDay && w.ticketDay < d) n += Math.round((Date.parse(d) - Date.parse(w.ticketDay)) / 864e5) * 2;
+    return Math.min(6, n);
+  }
+  async function wbBoss() {
+    if (WB_BOSS) return WB_BOSS;
+    const main = document.querySelector('script[type="module"][src*="/assets/index-"]');
+    const raw = main ? await (await fetch(main.src)).text() : '';
+    const m = raw.match(/[\w$]+=`([a-z_]+)`,[\w$]+=\[\{id:`\1`,name:`[^`]+`,element:`/);
+    return (WB_BOSS = m ? m[1] : null);
+  }
+  // Which lineup goes: the current party and the planner's best ready lineup of each role mix (tank + healer + DPS,
+  // 3 DPS…, gear re-fitted, nobody leveling), each fought CFG.wbSeeds times in the game's own World Boss fight. The most
+  // damage in the worse half of the fights wins (the boss hits hard: a lineup that loses heroes deals less); the
+  // current party wins ties (no swap).
+  let WBP = null;
+  function planWorldBoss(...a) { return simTurn(() => planWorldBossNow(...a)); }
+  async function planWorldBossNow(say) {
+    const sim = await loadSim(), boss = await wbBoss();
+    if (!sim.wb || !boss) throw new Error("this game version's World Boss isn't supported yet");
+    const save = liveSave();
+    const lv = save.heroes.map((h) => h.baseLevel).sort((a, b) => b - a), top2 = lv[1] != null ? lv[1] : lv[0];
+    const low = (hs) => hs.some((h) => h.baseLevel < top2 - CFG.levelGap);
+    const cands = low(save.heroes) ? [] : [{ names: save.heroes.map((h) => h.name), vs: save, cur: true }];
+    const P = PARTY, same = P && P.cur && P.cur.vs && P.cur.vs.heroes.map((h) => h.uid).join() === save.heroes.map((h) => h.uid).join();
+    if (!same) return { wait: cands.length ? null : "a hero in the party is leveling and the strongest lineup isn't planned yet", pick: cands[0] || null, cands };
+    const roles = loadRoles(), mix = (f) => f.vs.heroes.map((h) => roleOf(h, roles)).sort().join('+');
+    const all = [...save.heroes, ...(save.roster || [])], seen = new Set();
+    for (const f of [P.cur, ...P.finals]) {
+      if (!f || !f.vs || (f.sims && f.sims.length) || (f.invest && f.invest.length) || low(f.vs.heroes) || f.vs.heroes.length < 3) continue;
+      if (!f.vs.heroes.every((h) => all.some((x) => x.uid === h.uid))) continue;
+      const k = f.vs.heroes.map((h) => h.uid).sort().join(); if (seen.has(k) || (f === P.cur && cands.length)) { seen.add(k); continue; }
+      if (seen.has(mix(f))) continue;
+      seen.add(k); seen.add(mix(f));
+      cands.push({ names: f.names || f.vs.heroes.map((h) => h.name), vs: f.vs, f });
+    }
+    if (!cands.length) return { wait: 'no ready lineup without a hero who is leveling', pick: null, cands };
+    const seeds = Array.from({ length: CFG.wbSeeds }, (_, i) => 9100 + i * 7919);
+    // the boss's breakable parts (Fin, Jaw, Tail): focusing one makes the party hit it until it breaks, which weakens
+    // one of her attacks. Every break order is fought too (and none: the game's Automatic), the best one is kept
+    const pl = (await sim.wbParts(boss, save)) || [];
+    const perms = (a) => (a.length <= 1 ? [a] : a.flatMap((x, i) => perms([...a.slice(0, i), ...a.slice(i + 1)]).map((r) => [x, ...r])));
+    const orders = [null, ...(pl.length <= 4 ? perms(pl) : [pl])];
+    const run = cands.slice(0, 1 + CFG.wbLineups);
+    say(`World Boss sims: ${run.length} lineup${run.length > 1 ? 's' : ''} × ${orders.length} ways to fight…`);
+    const res = await Promise.all(run.map((c) => sim.wbPlan(boss, c.vs, orders, seeds).catch((e) => [[{ err: e.message }]])));
+    for (let ci = 0; ci < run.length; ci++) {
+      const c = run[ci];
+      let r = null, best = -1;
+      for (let oi = 0; oi < res[ci].length; oi++) {
+        const x = res[ci][oi], e = x.find((y) => y && y.err);
+        if (e) { c.err = e.err; break; }
+        const m = x.reduce((a, y) => a + y.dmg, 0) / x.length;
+        if (m > best * 1.001) { best = m; r = x; c.order = orders[oi]; } // a break order only for a real gain over none
+      }
+      if (c.err || !r) continue;
+      const d = r.map((x) => x.dmg).sort((a, b) => a - b);
+      c.dmg = d.reduce((a, b) => a + b, 0) / d.length; c.low = d[Math.floor((d.length - 1) / 2)];
+      c.deaths = r.reduce((a, x) => a + x.deaths, 0) / r.length; c.parts = r.reduce((a, x) => a + (x.parts || 0), 0) / r.length;
+      c.healer = c.vs.heroes.some((h) => roleOf(h, roles) === 'heal');
+    }
+    const ok = cands.filter((c) => c.dmg != null).sort((a, b) => b.low - a.low || (b.cur ? 1 : 0) - (a.cur ? 1 : 0));
+    WBP = { at: Date.now(), boss, cands, pick: ok[0] || null };
+    return WBP;
+  }
+  async function runWorldBoss(parts, say, order) {
+    const s0 = liveSave(), boss = await wbBoss();
+    if (!boss) { parts.push("World Boss skipped: this game version's boss wasn't found"); advSet('wbNext', Date.now() + 6 * 3600e3); return; }
+    const back = { map: s0.lastHuntMap, stage: s0.stage };
+    const dmg = [], errs = [];
+    for (let k = 0; k < 6 && wbTickets(liveSave()) > 0; k++) {
+      if (liveSave().dungeon) { errs.push('already in a fight'); break; }
+      await waitBossClear(say);
+      say(`World Boss: fighting ${boss} (${wbTickets(liveSave())} ticket${wbTickets(liveSave()) > 1 ? 's' : ''})…`);
+      const t0 = wbTickets(liveSave());
+      const r = await sendCmd({ type: 'wbStart', boss });
+      if (r && r.error) { errs.push(gameMsg(r.error)); break; }
+      await waitUntil(() => !!liveSave().dungeon || wbTickets(liveSave()) < t0, 15);
+      // the break order the sims found best: focus the next part; the game answers "already broken" once it breaks
+      let oi = 0, lastF = null;
+      for (let k = 0; k < 1200 && liveSave().dungeon; k++) {
+        if (order && oi < order.length && lastF !== order[oi]) {
+          const c = await sendCmd({ type: 'wbControl', focus: order[oi] }).catch((e) => ({ error: e.message }));
+          if (c && c.error) { if (/quebrou|broken/i.test(c.error)) oi++; else if (/não está|not in/i.test(c.error)) { /* intro or the end */ } else oi = order.length; }
+          else lastF = order[oi];
+        } else if (order && oi < order.length && k % 5 === 0) {
+          const c = await sendCmd({ type: 'wbControl', focus: order[oi] }).catch((e) => ({ error: e.message }));
+          if (c && c.error && /quebrou|broken/i.test(c.error)) { oi++; lastF = null; }
+        }
+        await sleep(200);
+      }
+      const w = liveSave().worldBoss, at = w && w.attempts && w.attempts[w.attempts.length - 1];
+      if (at && at.dmg != null) dmg.push(at.dmg);
+      if (wbTickets(liveSave()) >= t0) { errs.push('the ticket was not used'); break; }
+    }
+    if (!liveSave().dungeon && back.map && (liveSave().lastHuntMap !== back.map || liveSave().stage !== back.stage || inTown())) { try { await backToHunt(back); } catch (_) { /* the travel step fixes it */ } }
+    const fmt = (x) => Math.round(x).toLocaleString('en-US');
+    if (dmg.length) parts.push(`World Boss: ${dmg.length} fight${dmg.length > 1 ? 's' : ''}, ${dmg.map(fmt).join(' + ')} damage`);
+    if (errs.length) parts.push('World Boss skipped: ' + [...new Set(errs)].join(' · '));
+    advSet('wbNext', errs.length ? Date.now() + 2 * 3600e3 : 0);
   }
   async function runDungeons(plan, status) {
     const done = [], errs = [];
@@ -7280,6 +7415,26 @@
         }
       };
       await dungeonStep();
+      // 1a) the World Boss: every ticket, with the strongest ready party (same rule as the dungeons), then the farming party back
+      let wbPlanWait = false;
+      const worldBossStep = async () => {
+        const s1 = liveSave();
+        if (!advCfg('worldBoss', true) || s1.dungeon || s1.heroes.length < 3 || wbTickets(s1) < 1 || (!manual && Date.now() < advCfg('wbNext', 0))) return;
+        let swapped = false;
+        try {
+          const u0 = lsGet(DEPTHS_SNAP, null);
+          if (u0 && !advCfg('depthsRun', null)) { await restoreSnap(u0, say); localStorage.removeItem(DEPTHS_SNAP); }
+          const W = await planWorldBoss(say);
+          if (W.wait) { if (/planned yet/.test(W.wait)) wbPlanWait = true; else parts.push('World Boss waits: ' + W.wait); advSet('wbNext', Date.now() + 15 * 60 * 1000); return; }
+          const pk = W.pick; if (!pk) { parts.push('World Boss skipped: no lineup could be simulated'); advSet('wbNext', Date.now() + 2 * 3600e3); return; }
+          if (!pk.cur) { snapParty('the World Boss'); say(`World Boss party: ${pk.names.join(', ')}…`); await applyParty(pk.f, say); await apply({ changes: gearChanges(pk.vs) }, say); swapped = true; }
+          const n0 = parts.length;
+          await runWorldBoss(parts, say, pk.order);
+          if (parts.length > n0) parts[n0] += ` (${pk.names.join(', ')}; sims ${Math.round(pk.dmg).toLocaleString('en-US')} a fight, ${pk.deaths.toFixed(1)} deaths${pk.order ? ', breaks ' + pk.order.join(' → ') : ''})`;
+        } catch (e) { parts.push('World Boss skipped: ' + gameMsg(e.message)); advSet('wbNext', Date.now() + 2 * 3600e3); }
+        if (swapped && !liveSave().dungeon) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); } catch (_) { /* the next cycle puts it back */ } } }
+      };
+      await worldBossStep();
       // 1b) the Depths, before the long checks (they can take 15 min): a party left swapped by an interrupted run goes back first; then the climb is simulated
       // (each cycle while floors are being won, after a loss once the party got stronger or 6 h passed)
       if (advCfg('depths', true) && !liveSave().dungeon) {
@@ -7327,6 +7482,7 @@
         usesDue = true;
         // today's dungeons waited for this plan (after a reload or a roster change): they go now, not 15-30 min later
         if (dgPlanWait && PARTY) { dgPlanWait = false; advSet('dgNext', 0); await dungeonStep(); }
+        if (wbPlanWait && PARTY) { wbPlanWait = false; advSet('wbNext', 0); await worldBossStep(); }
         const c = PARTY.cur, now = PARTY.finals.slice(1).find((f) => f.hunt && c.hunt && f.hunt.xph > c.hunt.xph * 1.03 && f.hunt.wipes <= c.hunt.wipes && !f.sims.length && !(f.invest && f.invest.length));
         const key = now ? now.inc.map((h) => h.uid).join(',') : '';
         if (now && key !== advCfg('lineupSeen', '') && !advCfg('swap', true)) { advSet('lineupSeen', key); parts.push(`Stronger lineup ready: ${now.inc.map((h, i) => `${now.out[i].name} → ${h.name}`).join(', ')} (Party tab)`); }
@@ -7665,7 +7821,8 @@
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
     // today's dungeons not done and their retry time has come (e.g. they waited for the party plan after a reload)
     const dgDue = advCfg('dungeons', true) && advCfg('dgDay', '') !== (s.daily || {}).day && advCfg('dgNext', 0) > 0 && now > advCfg('dgNext', 0);
-    if ((changed || due || dgDue) && now - ADV_LAST_RUN > CFG.advMinGapSec * 1000) advisorCycle(false);
+    const wbDue = advCfg('worldBoss', true) && !s.dungeon && (s.heroes || []).length >= 3 && wbTickets(s) > 0 && now > advCfg('wbNext', 0);
+    if ((changed || due || dgDue || wbDue) && now - ADV_LAST_RUN > CFG.advMinGapSec * 1000) advisorCycle(false);
   }
   // every start (a crash restart included) comes back with automatic play on and no travel hold
   advSet('on', true);
@@ -7679,6 +7836,7 @@
     dungeons: ['Daily dungeons', `Fights every run at the richest difficulty (Normal 1×, Hard 2.5×, Inferno 6×) it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims`],
     fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
     traits: ['Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one'],
+    worldBoss: ['World Boss', 'Uses every ticket (2 a day, up to 6 banked) with the strongest ready party, then the farming party goes back'],
     chores: ['Daily chores', 'Free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Souls only for cheap market upgrades'],
   };
   const advHead = (k) => (k && ADV_SW[k] ? `<div class="card">${sw('adv:' + k, ADV_SW[k][0], ADV_SW[k][1], advCfg(k, true), !advCfg('on', true))}</div>` : '');
@@ -7707,8 +7865,8 @@
   }
   function renderDungeons() {
     const out = box.querySelector('.advres'); if (!out) return;
-    if (!DGN) { out.innerHTML = advHead('dungeons') + advHead('chores') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
-    out.innerHTML = advHead('dungeons') + advHead('chores') + '<div class="card"><div class="rows">' + DGN.rows.map((r) => {
+    if (!DGN) { out.innerHTML = advHead('dungeons') + advHead('worldBoss') + advHead('chores') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
+    out.innerHTML = advHead('dungeons') + advHead('worldBoss') + advHead('chores') + '<div class="card"><div class="rows">' + DGN.rows.map((r) => {
       const state = !r.entries ? 'no runs left today' : r.pick ? `<span class="up">runs ${diffName(r.pick)}</span>` : 'no difficulty safe yet';
       const next = (r.trials || []).map(({ d, t }) => `${diffName(d)} ${t ? (t.err ? esc(t.err) : `${t.wins}/${t.runs}`) : '?'}`).join(' · ');
       return `<div class="r"><div class="m"><div title="${esc(r.blurb)}"><b>${esc(r.name)}</b> <span class="muted">· ${r.entries} left</span></div><div class="s">${[state, next].filter(Boolean).join(' · ')}</div></div></div>`;
@@ -7772,7 +7930,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
