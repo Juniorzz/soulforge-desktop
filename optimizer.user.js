@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.76
+// @version      3.101.78
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.76'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.78'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -529,6 +529,14 @@
     });
     await t('forge plan', () => { const fp = planForge(s, roles, focus); return Number.isFinite(fp.gain) ? null : 'gain is not a number'; });
     await t('bag cleanup plan', () => { planClean(s, roles); return null; });
+    // hero/pet fusion and level transfer: optional hooks, but a miss quietly turns those features off (Dec 15: the cost
+    // formula became 2e3*kt(5,e) and fusions stopped for days without a word)
+    await t('fusion and transfer rules', () => {
+      const miss = ['fuseHero', 'fusePet', 'fuseCost', 'heroPartners', 'petPartners', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'inheritMax', 'TRAITS', 'tr'].filter((k) => typeof GAME[k] === 'undefined');
+      if (miss.length) return 'not found: ' + miss.join(', ');
+      const c = GAME.fuseCost(2);
+      return typeof GAME.fuseCost === 'function' && Number.isFinite(c) && c > 0 ? null : 'cost unreadable';
+    });
     await t('gear target', () => { const g = gearTarget(s); return g && g.pieces ? null : 'no pieces found'; });
     await t('item prices (selling, market)', async () => {
       const it = [...s.bag, ...worn].find((x) => GAME.B[x.defId] && SLOTS.includes(GAME.B[x.defId].slot) && !/^traje/.test(x.defId)); if (!it) return null; // costumes have no value
@@ -771,12 +779,13 @@
     catch (e) { try { names.normTac = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=e\.tactics,r=[\w$]+\(e\);if\(!n\)return\{\.\.\.t,skillOrder:/g, 'tactics')[1]; } catch (e2) { console.warn('[Optimizer]', e2.message); } }
     // optional (growth features): translator, fusion odds/costs, level transfer, trait inheritance, partner lists
     const opt = (re, what, f) => { try { f(pick(re, what)); } catch (e) { console.warn('[Optimizer]', e.message); } };
-    opt(/function ([\w$]+)\(e,t\)\{if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\]/g, 'translator', (m) => { names.tr = m[1]; });
+    // (Dec 15 shapes first; the older ones stay as fallbacks)
+    opt(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(\);if\(n===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(n,e\);|if\([\w$]+\(\)===`pt`\)return [\w$]+\(e,t\);if\(!t\)return [\w$]+\(e\);let n=[\w$]+\[e\])/g, 'translator', (m) => { names.tr = m[1]; });
     // hero odds, the Dec 2026 pity (each failure from Legendary up adds a little to the next try at that tier), pet odds, cost
-    opt(/([\w$]+)=(\[[\d.,]+\]),(?:([\w$]+)=(\[[\d.e,-]+\]);function [\w$]+\(e,t=0\)\{[^}]*\}(?:const |var |let ))?[\w$]+=`runa_de_vinculo`,[\w$]+=e=>e\+1,(?:[\w$]+=\[[\d.e,]+\],)*([\w$]+)=(\[[\d.,]+\]);function ([\w$]+)\(e\)\{return ([\de]+)\*(\d+)\*\*e\}/g, 'fusion odds', (m) => { names.fuseHero = m[2]; names.fusePity = m[4] || '[]'; names.fusePet = m[6]; names.fuseCost = m[7]; });
-    opt(/([\w$]+)=([\w$]+)&&([\w$]+)\?([\w$]+)\(\2,\3\):null,([\w$]+)=\2&&\3\?([\w$]+)\(e,\2,\3\):null,([\w$]+)=\2\?([\w$]+)\(\2\):0;return/g, 'level transfer', (m) => { names.xferResult = m[4]; names.xferCheck = m[6]; names.xferCost = m[8]; });
-    opt(/function ([\w$]+)\(e,t,n,r\)\{if\(!r\.length\)return null;let i=([\w$]+)\(e,t\);if\(r\.length>([\w$]+)\(t\)\)return/g, 'trait inheritance', (m) => { names.inherit = m[1]; names.traitsOf = m[2]; names.inheritMax = m[3]; });
-    opt(/let n=([\w$]+)\[a\[e\]\.id\];if\(!n\|\|!([\w$]+)\(n,t,/g, 'traits', (m) => { names.TRAITS = m[1]; });
+    opt(/([\w$]+)=(\[[\d.,]+\]),(?:([\w$]+)=(\[[\d.e,-]+\]);function [\w$]+\(e,t=0\)\{[^}]*\}(?:const |var |let ))?[\w$]+=`runa_de_vinculo`,[\w$]+=e=>e\+1,(?:[\w$]+=\[[\d.e,]+\],)*([\w$]+)=(\[[\d.,]+\]);function ([\w$]+)\(e\)\{return ([\de]+)\*(?:(\d+)\*\*e|[\w$]+\((\d+),e\))\}/g, 'fusion odds', (m) => { names.fuseHero = m[2]; names.fusePity = m[4] || '[]'; names.fusePet = m[6]; names.fuseCost = m[7]; });
+    opt(/([\w$]+)=([\w$]+)&&([\w$]+)\?([\w$]+)\(\2,\3\):null,([\w$]+)=\2&&\3\?([\w$]+)\(e,\2,\3\):null,([\w$]+)=\2\?([\w$]+)\(\2\):0[;,]/g, 'level transfer', (m) => { names.xferResult = m[4]; names.xferCheck = m[6]; names.xferCost = m[8]; });
+    opt(/function ([\w$]+)\(e,t,n,r\)\{if\(!r\.length\)return null;(?:let i=([\w$]+)\(e,t\);if\(|if\(([\w$]+)\(e,t\),)r\.length>([\w$]+)\(t\)\)return/g, 'trait inheritance', (m) => { names.inherit = m[1]; names.traitsOf = m[2] || m[3]; names.inheritMax = m[4]; });
+    opt(/(?:let n=([\w$]+)\[a\[e\]\.id\];if\(!n\|\|!([\w$]+)\(n,t,|([\w$]+)=Object\.fromEntries\(([\w$]+)\.map\(e=>\[e\.id,e\]\)\),[\w$]+=\4,[\w$]+=\{comum:\{name:`Comum`)/g, 'traits', (m) => { names.TRAITS = m[1] || m[3]; });
     opt(/function ([\w$]+)\(e,t\)\{return e\.roster\.filter\(e=>e\.uid!==t\.uid&&e\.rarity===t\.rarity\)\.sort/g, 'fusion partners', (m) => { names.heroPartners = m[1]; });
     opt(/function ([\w$]+)\(e,t\)\{return e\.pets\.filter\(n=>n\.uid!==t\.uid&&n\.rarity===t\.rarity&&!/g, 'pet partners', (m) => { names.petPartners = m[1]; });
     opt(/label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g, 'pet species', (m) => { names.SPECIES = m[1]; });
@@ -4761,7 +4770,8 @@
     const out = [];
     const teamCls = new Set([...save.heroes, ...(save.roster || [])].map((h) => h.classId)); // team + reserve
     for (const it of [...items].sort((a, b) => b.rarity - a.rarity || (b.refine || 0) - (a.refine || 0))) {
-      if (it.rarity < 1 || keep.has(it.uid) || it.costume || it.ascendOffer) continue;
+      // bound (a first win's drop since 12/15): the market refuses it
+      if (it.rarity < 1 || keep.has(it.uid) || it.costume || it.ascendOffer || it.locked || it.bound) continue;
       const d = B[it.defId];
       if (!d.classId || teamCls.has(d.classId)) continue; // only sells what none of our characters can equip (classless items everyone can use)
       const k = it.defId + '|' + it.rarity;
@@ -4789,7 +4799,7 @@
     const cands = sellCandidates(save, roles);
     // the cleanup's junk too (Rare+), unless it already sat at Mara unsold once
     const unsold = bmUnsold(), xIds = new Set(extra);
-    for (const it of save.bag) if (xIds.has(it.uid) && it.rarity >= 1 && !it.costume && !it.locked && !unsold.has(it.uid) && !cands.some((c) => c.uid === it.uid)) cands.push(it);
+    for (const it of save.bag) if (xIds.has(it.uid) && it.rarity >= 1 && !it.costume && !it.locked && !it.bound && !unsold.has(it.uid) && !cands.some((c) => c.uid === it.uid)) cands.push(it);
     const lim = save.vip ? 10 : 5;
     const free = Math.max(0, lim - (((save.blackMarket || {}).listings || []).length));
     if (!cands.length) return { rows: [], free, lim };
