@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.79
+// @version      3.101.81
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.79'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.81'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -540,6 +540,7 @@
     await t('fusion and transfer rules', () => {
       const miss = ['fuseHero', 'fusePet', 'fuseCost', 'heroPartners', 'petPartners', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'inheritMax', 'TRAITS', 'tr'].filter((k) => typeof GAME[k] === 'undefined');
       if (miss.length) return 'not found: ' + miss.join(', ');
+      if (!(Array.isArray(GAME.Ne) && GAME.Ne.length >= 7 && GAME.Ne.every((x) => typeof x === 'string'))) return 'rarity names unreadable';
       const c = GAME.fuseCost(2);
       return typeof GAME.fuseCost === 'function' && Number.isFinite(c) && c > 0 ? null : 'cost unreadable';
     });
@@ -829,9 +830,10 @@
     for (let i = 0; i < 50 && !w.__sfEval; i++) await sleep(100);
     const ev = w.__sfEval;
     if (!ev) throw new Error("The game copy didn't expose its functions.");
+    // rarity names: found by their contents (the list was renamed Ne → Ir by 12/15, and Ne became a number list)
     let Ne = null;
-    try { Ne = ev('Ne'); } catch (_) { /* name may change; only used for labels */ }
-    if (!Array.isArray(Ne)) Ne = ['Common', 'Rare', 'Epic', 'Legendary', 'Immortal', 'Arcane', 'Divine'];
+    try { const mNe = raw.match(/([\w$]+)=\[`Comum`,`Raro`,`[^`]+`,`Lend[^`]*`,`Imortal`/); if (mNe) Ne = ev(mNe[1]); } catch (_) { /* labels only */ }
+    if (!Array.isArray(Ne) || !Ne.every((x) => typeof x === 'string')) Ne = ['Common', 'Rare', 'Epic', 'Legendary', 'Immortal', 'Arcane', 'Divine'];
     GAME = {
       X5: ev(names.X5), req: ev(names.req), B: ev(names.B), F: ev(names.F), SK: ev(names.SK), SUM: ev(names.SUM), Ne,
       MAPS: ev(names.MAPS), MAPEL: ev(names.MAPEL), MON: ev(names.MON), BEATS: ev(names.BEATS),
@@ -5473,6 +5475,16 @@
     if (roll.day === today && (roll.today || 0) >= 200) return [];
     return s.heroes.filter((h) => !h.evolved && h.baseLevel >= 35 && h.subclassId && !(((s.materials || {})['fragmento_' + h.subclassId] || 0) > 0));
   }
+  // Bond Runes (your rule, Dec 15: runes first each day). A stage boss kill (xx-5) rolls a random rune at
+  // min(10%, 2.5% × 1.18^map index), at most 2 a day (the game's daily.used counter); a first win gives 2 more (bound).
+  // Until today's 2 have dropped, the party farms the safe xx-5 with the most runes an hour; among spots within 10% of
+  // that, one that also drops a class fragment someone needs, then the best XP × hero chests. It never stays for the 200
+  // daily fragment rolls (too slow, your call): once the 2nd rune drops it goes straight back to the farm (runeWatch).
+  const RUNE_ID = 'runa_de_vinculo';
+  const runeChance = (m) => { const i = MAP_ORDER().indexOf(m); return i < 0 ? 0 : Math.min(0.1, 0.025 * 1.18 ** i); };
+  const runesToday = (s) => { const d = (s && s.daily) || {}; return d.day === dayKey() ? ((d.used || {})[RUNE_ID] || 0) : 0; };
+  // due: the switch is on, today's 2 haven't dropped, and today's plan didn't find that no safe xx-5 exists
+  const runeDue = (s) => advCfg('runes', true) && runesToday(s) < 2 && advCfg('runeNone', '') !== dayKey();
   function planTravel(...a) { return simTurn(() => planTravelNow(...a)); }
   // what: a save to plan for instead of the live one (the push plans ahead with its boss counted as beaten)
   async function planTravelNow(status, what) {
@@ -5507,6 +5519,9 @@
     if (needFrag.length) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => x.o.stage === 5 && !x.r.wipes && fragOk(save, x.o.map, 5)).sort((a, b) => ((b.r.bossH || 0) - (a.r.bossH || 0)) || (b.r.xph - a.r.xph)).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === 5)) opts.push(x.o);
     // …and the 2 with the most stage-boss kills (a boss rolls 0.4%, an alpha 0.1%, both use one of the 200 daily rolls)
     if (needFrag.length) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => !x.r.wipes && fragOk(save, x.o.map, x.o.stage) && (x.r.bossH || 0) > 0).sort((a, b) => (b.r.bossH - a.r.bossH) || (b.r.xph - a.r.xph)).slice(0, 2)) if (!opts.some((o) => o.map === x.o.map && o.stage === x.o.stage)) opts.push(x.o);
+    // Bond Runes due today: the 3 safe xx-5 spots with the most runes an hour get the full check
+    const runeOn = !what && advCfg('runes', true) && runesToday(save) < 2;
+    if (runeOn) for (const x of all.map((o, i) => ({ o, r: fast[i] })).filter((x) => x.o.stage === 5 && !x.r.wipes && runeChance(x.o.map) > 0).sort((a, b) => (b.r.bossH || 0) * runeChance(b.o.map) - (a.r.bossH || 0) * runeChance(a.o.map)).slice(0, 3)) if (!opts.some((o) => o.map === x.o.map && o.stage === 5)) opts.push(x.o);
     const seeds = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
     const rs = await eta(status, `Checking the best ${opts.length} stages…`, 'farm', opts.length * seeds.length, () => sim.farmMany(opts, seeds, CFG.farmSeconds));
     const n = Math.max(1, save.heroes.length);
@@ -5562,6 +5577,22 @@
       const bestOk = fragOk(save, best.map, best.stage) && (!f5 || best.stage === 5);
       if (fr && (!bestOk || fr.bossH > (best.bossH || 0))) best = { ...fr, fragPick: true, xpLoss: 1 - fr.xph / top, who: needFrag.map((h) => h.name) };
     }
+    // Bond Runes first (your rule, Dec 15): until today's 2 random runes have dropped, the safe xx-5 with the most runes an
+    // hour; within 10% of it, one where a needed class fragment drops, then the best XP × chests. The farm spot is kept
+    // (farm) so the party goes straight back to it once the 2nd rune drops
+    if (best && runeOn) {
+      const rh = (r) => (r.bossH || 0) * runeChance(r.map);
+      const r5 = pool.filter((r) => r.stage === 5 && !r.wipes && r.deathsH <= CFG.pushMaxHuntDeathsH && rh(r) > 0);
+      const topR = r5.reduce((m, r) => Math.max(m, rh(r)), 0);
+      if (topR > 0) {
+        // fragment pairing: whoever needs one now (fragNeeds, not the fragment-days switch you turned off)
+        const near = r5.filter((r) => rh(r) >= topR * 0.9), fragNear = fragNeeds(save).length ? near.filter((r) => fragOk(save, r.map, 5)) : [];
+        const pk = (fragNear.length ? fragNear : near).sort((a, b) => bal(b) - bal(a))[0], left = 2 - runesToday(save);
+        best = { ...pk, runePick: true, runeH: rh(pk), left, runeMin: Math.round(left / rh(pk) * 60), xpLoss: pool[0] ? Math.max(0, 1 - pk.xph / pool[0].xph) : 0,
+          fragToo: fragNear.includes(pk), farm: { map: best.map, stage: best.stage } };
+        advSet('runeNone', '');
+      } else advSet('runeNone', dayKey()); // no safe xx-5 today: the farm as usual (checked again tomorrow)
+    }
     const now = rows.find((r) => r.map === cur.map && r.stage === cur.stage) || null;
     const winRate = boss.runs ? boss.wins / boss.runs : 0;
     let action = null;
@@ -5578,8 +5609,8 @@
       : !easyBoss ? `next boss costs ${(boss.deaths ?? 0).toFixed(1)} hero deaths a fight` : 'the hunt to the next boss isn\'t safe';
     if (winRate >= CFG.travelBossWin && easyBoss && !allBeaten && easyHunt) {
       if (cur.map !== frontier || cur.stage !== fStage) action = { map: frontier, stage: fStage, push: true, why: `next boss is an easy win (${boss.wins}/${boss.runs} in sims, ${(boss.deaths ?? 0).toFixed(1)} deaths a fight)` };
-    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || bal(best) > bal(now) * (1 + CFG.travelMinGain) || (bal(best) >= bal(now) * (1 - CFG.travelMinGain) && best.chestH > now.chestH * 1.15) || now.wipes > best.wipes || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map))) {
-      action = { map: best.map, stage: best.stage, why: best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `XP × hero chests 50/50: ${best.chestH.toFixed(1)} chests/h vs ${best.chestBase.toFixed(1)}/h on the best-XP spot, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (${noPush})` : `best safe XP/h (the frontier hunt wipes)` };
+    } else if (best && (best.map !== cur.map || best.stage !== cur.stage) && (!now || bal(best) > bal(now) * (1 + CFG.travelMinGain) || (bal(best) >= bal(now) * (1 - CFG.travelMinGain) && best.chestH > now.chestH * 1.15) || now.wipes > best.wipes || (best.fragPick && (!fragOk(save, now.map, now.stage) || (best.stage === 5 && now.stage !== 5) || (now.bossH || 0) < best.bossH)) || (best.matPick && !best.fragPick && now.map !== best.map) || best.runePick)) {
+      action = { map: best.map, stage: best.stage, rune: !!best.runePick, why: best.runePick ? `Bond Runes first: ${best.left} of today's 2 still to drop, ~${best.runeH.toFixed(1)} an hour here (${best.bossH.toFixed(0)} boss kills/h × ${Math.round(runeChance(best.map) * 100)}%), about ${best.runeMin} min${best.fragToo ? ', class fragments drop here too' : ''}${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP meanwhile` : ''}; then back to the farm` : best.fragPick ? `class fragments for ${best.who.join(', ')} drop here (stage Lv ${stageLv(best.map, best.stage)} > ${fragLine(save)}), ${Math.round(best.xpLoss * 100)}% less XP` : best.matPick ? `gear target: ${best.short.toLocaleString('en-US')} more ${mapName(best.map)} materials to bring the gear to its tier${best.xpLoss > 0.005 ? `, ${Math.round(best.xpLoss * 100)}% less XP` : ''}` : best.chestPick ? `XP × hero chests 50/50: ${best.chestH.toFixed(1)} chests/h vs ${best.chestBase.toFixed(1)}/h on the best-XP spot, ${Math.round(best.xpLoss * 100)}% less XP` : huntOk ? `best XP/h${best.codexH >= 0.25 ? ` with codex pages (~${(best.codexH * CFG.codexWindowH).toFixed(0)} in ${CFG.codexWindowH} h, +0.4% ATK each)` : ''} (${noPush})` : `best safe XP/h (the frontier hunt wipes)` };
     }
     // the codex only steers the choice: the XP/h shown stays the real one
     for (const r of [...rows, best, now].filter(Boolean)) if (r.xphRaw != null && r.xph !== r.xphRaw) { r.xphEff = r.xph; r.xph = r.xphRaw; }
@@ -7593,7 +7624,9 @@
       let levelHold = false;
       if (advCfg('travel', true) && (manual || !travelHeldByUser(liveSave()))) {
         try {
-          const L = await levelSpot(say);
+          // Bond Runes first: while today's are due the travel step takes the party to the rune xx-5 (the leveler levels
+          // there too), so no trip to the leveling spot that travel would undo minutes later
+          const L = runeDue(liveSave()) ? null : await levelSpot(say);
           if (L) {
             levelHold = true;
             // a quest detour under way keeps the party there (it's short): moving to the leveling spot now would only
@@ -7629,8 +7662,11 @@
         TRAVEL = await planTravel(say);
         const beat = TRAVEL.boss.wins / Math.max(1, TRAVEL.boss.runs) >= CFG.travelBossWin;
         if (beat && !prevBeat) notify(`The next boss looks beatable now (${TRAVEL.boss.wins}/${TRAVEL.boss.runs} simulated wins).`);
-        if (TRAVEL.action && levelHold && !TRAVEL.action.push) TRAVEL.action = null; // the leveling spot stands
+        if (TRAVEL.action && levelHold && !TRAVEL.action.push && !TRAVEL.action.rune) TRAVEL.action = null; // the leveling spot stands (runes and pushes come first)
         if (TRAVEL.action && questHold) TRAVEL.action = null; // the quest detour is short: travel resumes once it's done
+        // the rune spot and the farm to go back to, for runeWatch (it moves the party the moment the 2nd rune drops)
+        const B0 = TRAVEL.best;
+        advSet('rune', B0 && B0.runePick ? { day: dayKey(), map: B0.map, stage: B0.stage, farm: B0.farm } : null);
         if (TRAVEL.action) {
           const err = await applyTravel(TRAVEL.action, say);
           parts.push(err ? `Travel skipped: ${err}` : `Travel: ${mapName(TRAVEL.action.map)} ${TRAVEL.action.stage} · ${TRAVEL.action.why}`);
@@ -7876,6 +7912,34 @@
     } catch (e) { log('quest watch', e); } finally { QUEST_BACKING = false; }
   }
   setInterval(() => { questWatch().catch((e) => log('quest watch', e)); }, 30000);
+  // Bond Runes: the moment today's 2nd rune drops, the party leaves the rune xx-5 for the farm (the leveling spot when one
+  // was planned lately, else the farm spot travel kept), instead of waiting up to 30 min for the next Advisor pass.
+  // Reads the save only; acts only while the party is out hunting, Auto is on and nothing is in a dungeon.
+  let RUNE_BACKING = false;
+  async function runeWatch() {
+    const on = advCfg('rune', null);
+    if (!on || RUNE_BACKING) return;
+    const s = liveSave();
+    if (!s || s.dungeon || autoPaused() || pausedWhy() || TAC_BUSY || BUSY || ADV_RUNNING || inTown() || store().getState().atCamp) return;
+    if (on.day !== dayKey()) { advSet('rune', null); return; } // a new day: the next Advisor pass plans today's runes
+    if (runesToday(s) < 2) return;
+    const here = { map: s.lastHuntMap || s.mapId, stage: s.stage || 1 };
+    if (here.map !== on.map || here.stage !== on.stage) { advSet('rune', null); return; } // moved on already (you, or travel)
+    const fresh = (t) => !!t && t >= dayStart() && Date.now() - t < 90 * 60000;
+    const back = LEVEL_SPOT && LEVEL_SPOT.map && fresh(LEVEL_SPOT.at) ? { map: LEVEL_SPOT.map, stage: LEVEL_SPOT.stage, lv: true } : on.farm;
+    if (!back || (back.map === here.map && back.stage === here.stage) || !(s.unlockedMaps || []).includes(back.map) || realWiped(s, back.map, back.stage)) { advSet('rune', null); return; }
+    RUNE_BACKING = true;
+    try {
+      TRAVEL_AT = Date.now(); // a move resets the game's wipe counter: not a wipe
+      const r = await sendCmd({ type: 'setStage', mapId: back.map, stage: back.stage });
+      if (!r.error) {
+        advSet('rune', null);
+        advSet('travel', { t: Date.now(), map: back.map, stage: back.stage });
+        forgeLogAdd(`Bond Runes: today's 2 dropped. Back to ${back.lv ? 'the leveling spot' : 'the farm'}: ${mapName(back.map)} ${back.stage}`);
+      }
+    } catch (e) { log('rune watch', e); } finally { RUNE_BACKING = false; }
+  }
+  setInterval(() => { runeWatch().catch((e) => log('rune watch', e)); }, 30000);
   setInterval(() => { try { wipeWatch(); } catch (_) { /* carry on */ } }, 5000); // two numbers compared: no cost
   // Potions: the game's own trip back only fires when health potions run out (never mana), and its town restock
   // stops at your target (20). Below CFG.potLow of either, the optimizer finishes what the party is doing (the
@@ -8034,6 +8098,7 @@
   // ------------------------------------------------------------ panel views for the Advisor
   const ADV_SW = {
     travel: ['Auto-travel', "Goes to the next boss once it's beatable; until then, farms the spot with the best XP × hero chests (50/50)"],
+    runes: ['Bond Runes first', "Each day, until the day's 2 random Bond Runes drop, farms the safe stage 5 (xx-5) with the most boss kills (10% a kill from Mist on), preferring one where a needed class fragment drops; then straight back to the farm"],
     chestFarm: ['Hero chests in hunting', 'On: hunting spots score XP × hero chests 50/50 (more heroes, more power). Off for the official launch: XP only, to reach new maps and their gear sooner. Sure-win bosses are always pushed'],
     dungeons: ['Daily dungeons', `Fights every run at the richest difficulty (Normal 1×, Hard 2.5×, Inferno 6×) it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims`],
     fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
@@ -8051,11 +8116,11 @@
   }
   function renderTravel() {
     const out = box.querySelector('.advres'); if (!out) return;
-    if (!TRAVEL) { out.innerHTML = advHead('travel') + advHead('chestFarm') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
+    if (!TRAVEL) { out.innerHTML = advHead('travel') + advHead('runes') + advHead('chestFarm') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
     const T = TRAVEL, pg = pager('travel', T.rows.length, Math.max(3, PER - 2), renderTravel);
     const beat = T.boss.wins / Math.max(1, T.boss.runs) >= CFG.travelBossWin;
     const here = (r) => r.map === T.cur.map && r.stage === T.cur.stage;
-    out.innerHTML = advHead('travel') + advHead('chestFarm') + `<div class="card"><div class="ch"><b>Next boss: ${esc(mapName(T.frontier))} ${T.fStage}</b><span class="${beat ? 'up' : 'down'}">${T.boss.wins}/${T.boss.runs} wins</span></div>`
+    out.innerHTML = advHead('travel') + advHead('runes') + advHead('chestFarm') + `<div class="card"><div class="ch"><b>Next boss: ${esc(mapName(T.frontier))} ${T.fStage}</b><span class="${beat ? 'up' : 'down'}">${T.boss.wins}/${T.boss.runs} wins</span></div>`
       + '<div class="rows">' + T.rows.slice(pg.from, pg.to).map((r) => `<div class="r${here(r) ? ' cur' : ''}"><div class="m"><div>${esc(mapName(r.map))} ${r.stage}${here(r) ? ' · now' : ''}</div>`
         + `<div class="s">${Math.round(r.killsH)} monsters/h${r.wipes ? ` · <span class="down">wiped ${r.wipes}/${r.runs}</span>` : ''}</div></div><b title="XP/h per hero">${fmt(r.xph)}</b></div>`).join('')
       + `</div>${pg.html}</div>` + (T.action ? `<div class="verdict">${ic('sparkles')}<span>Go to ${esc(mapName(T.action.map))} ${T.action.stage}: ${esc(T.action.why)}.</span></div><div class="acts"><button class="b pri" data-go>${ic('play')}Go there</button></div>`
