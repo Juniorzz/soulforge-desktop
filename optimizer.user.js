@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.84
+// @version      3.101.85
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.84'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.85'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2123,7 +2123,10 @@
     // runes a day); selling at the shop gives none. So with Dust banked, Rare+ junk is salvaged (works in the field:
     // altar points + its map's materials) instead of sold, while the altar has room (50 chests: you open them).
     // Commons (1 point) are still sold for gold, and Mara's listings still come first.
-    if (wantSell && altarRoom()) {
+    // Salvaging works only in town or at the Camp (like selling): out in the field the Rare junk is dismantled below
+    // instead (the same altar points, Dust instead of materials), never a trip just for this
+    const salvNow = async () => {
+      if (!wantSell || !altarRoom() || !there()) return;
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
       const salv = plan.junk.filter((j) => { const it = bagNow.get(j.uid); return it && it.rarity >= 1 && it.rarity < 2 && !holdNow(j.uid) && salvageOk(it); }).map((j) => j.uid).slice(0, 500);
       if (salv.length) {
@@ -2134,7 +2137,8 @@
         if (r && r.error) res.errs.push('salvage: ' + gameMsg(r.error));
         else { res.done += salv.length; res.salv = (res.salv || 0) + salv.length; res.altar = (res.altar || 0) + Math.max(0, altarPts() - a0); }
       }
-    }
+    };
+    await salvNow();
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
       const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < (altarRoom() ? 1 : 2) && !holdNow(j.uid)).map((j) => j.uid);
@@ -2155,6 +2159,7 @@
         else { res.done += sellIds.length; res.sold = (res.sold || 0) + sellIds.length; res.gold = (res.gold || 0) + Math.max(0, (liveSave().gold || 0) - g0); }
       }
     }
+    await salvNow(); // the selling trip may have brought the party to town or the Camp
     for (const j of plan.junk.slice(0, max)) {
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
       if (wantSell && j.r < (altarRoom() ? 1 : 2)) continue; // meant to be sold: never dismantled instead (Rare that couldn't be salvaged: dismantled, altar points too)
@@ -4681,6 +4686,17 @@
       .sort((a, b) => (uids.has(b.uid) && s.heroes.includes(b)) - (uids.has(a.uid) && s.heroes.includes(a)) || isDps(b) - isDps(a)) // party first, then DPS
       .filter((h) => !seen.has(h.subclassId) && seen.add(h.subclassId));
   }
+  // Since the 12/15 game update a market buy (bmBuy) only works in town or at the Camp: the buyers go there first (the
+  // Camp with VIP, else town; never out of a dungeon; waitBossClear inside ensureCamp) and leave again afterwards
+  async function bmPlace(pl) {
+    if (pl.ok) return true;
+    if (store().getState().atCamp || inTown()) return (pl.ok = true);
+    if ((liveSave() || {}).dungeon) return false;
+    let ok = false; try { ok = await toTownOrCamp(); } catch (_) { /* not reachable now */ }
+    if (ok && CAMP_BY_US) pl.opened = true;
+    return (pl.ok = ok);
+  }
+  async function bmPlaceDone(pl) { if (pl.opened && CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* townWatch brings it back */ } CAMP_BY_US = false; } }
   async function fragBuy() {
     if (FRAG_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
     const s = liveSave();
@@ -4688,6 +4704,7 @@
     const want = fragBuyers(s);
     if (!want.length || !fragOffers().length) return;
     FRAG_BUYING = true;
+    const pl = {};
     try {
       const seen = advCfg('fragSeen', {});
       for (const h of want) {
@@ -4710,6 +4727,7 @@
           continue;
         }
         const souls = o.currency === 'souls';
+        if (!(await bmPlace(pl))) break; // in a dungeon (or the Camp/town out of reach): the next scan tries again
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
         if (souls && !(r && r.error)) { const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); } // counts toward "Spent today"
@@ -4718,7 +4736,7 @@
           : `Market: bought ${h.name}'s class fragment (${fname}) for ${cost}: evolution Trial on the next pass`;
         forgeLogAdd(msg); doing(msg); if (!(r && r.error)) notify(msg);
       }
-    } finally { FRAG_BUYING = false; }
+    } finally { await bmPlaceDone(pl); FRAG_BUYING = false; }
   }
   /** Minimum power gain for a market buy, one field each for gold and Souls listings (top of the panel, 1–100%, ±5% buttons). */
   function bmMinGain(souls) { const d = +lsGet('sfo.bmMinGain', CFG.bmBuyMinGain * 100) || 10; return Math.max(1, Math.min(100, +lsGet(souls ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', d) || d)) / 100; }
@@ -4734,6 +4752,7 @@
   async function bmAutoBuy() {
     if (BM_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
     BM_BUYING = true;
+    const pl = {};
     try {
       // one budget per round (bmBuyShare of the gold now); weapons first when it can't cover everything
       let budget = (liveSave().gold || 0) * CFG.bmBuyShare;
@@ -4749,6 +4768,7 @@
         if (souls && (o.price > soulsLeft || o.price > upSoulsMax())) continue; // Souls: within what's left of the day's budget, the Souls the game lets you spend, and the per-upgrade cap
         const need = (souls ? 0 : o.price) + (x.forge ? x.forge.gold || 0 : 0); // gold this buy takes (price and its forge)
         if (need > budget || x.gain < bmMinGain(souls) || slotsTaken.has(x.hero + '|' + x.slot)) continue; // cheap, a real gain, one per slot
+        if (!(await bmPlace(pl))) break; // in a dungeon (or the Camp/town out of reach): the next scan tries again
         budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
@@ -4759,7 +4779,7 @@
         forgeLogAdd(msg); setStatus(msg);
         if (!(r && r.error)) { PLAN = null; LAST_SIG = ''; } // the gear optimizer equips it on its next pass
       }
-    } finally { BM_BUYING = false; }
+    } finally { await bmPlaceDone(pl); BM_BUYING = false; }
   }
   function bmPopup() {
     if (!BM || !BM.list.length) return;
