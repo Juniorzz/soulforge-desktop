@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.70
+// @version      3.101.73
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.70'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.73'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -114,6 +114,7 @@
     simFastRuns: 8,         // fights per option in the screening round
     bmEverySec: 600,        // Black Market: looks for upgrades every 10 min
     fragBuyShare: 0.5,      // Black Market: a played hero's missing class fragment is bought for up to half the spare gold…
+    bmSoulsEach: 1000,      // the most Souls one market upgrade may cost (the panel's slider, 10–3,000), so one buy can't take the whole day
     wbSeeds: 2,             // World Boss: fights per lineup and way to fight in the game's own engine (60 s each; the fight came out the same on every seed)
     wbLineups: 5,           // …for the current party and this many other role mixes
     fragSoulsMax: 0,        // …or up to this many Souls (the panel's slider, 0–1,000; 0 = never Souls), whichever is cheaper
@@ -3008,17 +3009,21 @@
       + (GAME_RISK ? `<div class="card warn"><div class="ch"><b>${ic('alert')} The game changed</b></div><div class="muted">${esc(GAME_RISK)}. The automatic forge is stopped; update the script before using the forge.</div></div>` : '')
       + (() => { // Souls and market buys: one summary line on top, always visible; click it for the sliders (remembered)
         const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0, f0 = fragSoulsMax();
-        const sum = `${v ? `${v.toLocaleString('en-US')} a day` : 'never'} · fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'} · min gain ${Math.round(bmMinGain(false) * 100)}% / ${Math.round(bmMinGain(true) * 100)}%`;
+        const sum = `${v ? `${v.toLocaleString('en-US')} a day, up to ${Math.min(v, upSoulsMax()).toLocaleString('en-US')} each` : 'never'} · fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'} · min gain ${Math.round(bmMinGain(false) * 100)}% / ${Math.round(bmMinGain(true) * 100)}%`;
         return `<details class="soulsbar" data-soulsbox${lsGet('sfo.soulsOpen', false) ? ' open' : ''}>`
           + `<summary title="Show or hide the Souls and market settings" aria-label="Souls and market settings: ${esc(sum)}">`
           + `<span class="t">${ic('coins')} Souls &amp; market <span class="chev">${ic('chevronDown')}</span></span><span class="row">`
-          + `<span class="pill">${v ? `${v.toLocaleString('en-US')} a day` : 'no Souls'}</span>`
+          + `<span class="pill">${v ? `${v.toLocaleString('en-US')} a day · ≤ ${Math.min(v, upSoulsMax()).toLocaleString('en-US')} each` : 'no Souls'}</span>`
           + `<span class="pill">fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'}</span>`
           + `<span class="pill">gain ${Math.round(bmMinGain(false) * 100)}% · ${Math.round(bmMinGain(true) * 100)}%</span>`
           + `</span></summary><div class="body">`
           + `<div class="ch"><b>Souls for market upgrades</b><span data-soulsv>${v ? `${v.toLocaleString('en-US')} a day` : 'never spent'}</span></div>`
           + `<input type="range" min="0" max="3000" step="10" value="${v}" data-souls aria-label="Souls the market may spend per day" style="width:100%;accent-color:${v ? '#4fd67a' : '#ff6b6b'}">`
-          + `<div class="muted" style="font-size:12px">Spent today: ${spent.toLocaleString('en-US')} · set to 0 to never spend Souls.</div>`
+          + `<div class="muted" style="font-size:12px">Spent today: ${spent.toLocaleString('en-US')}${(() => { const s = liveSave(), held = s ? (s.cash || 0) - soulsFree(s) : 0; if (held <= 0) return ''; const u = Math.min(...(s.cashHold || []).map((x) => x.until).filter((x) => x > Date.now())); return ` · <span class="down">${held.toLocaleString('en-US')} held by the game until ${new Date(u).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</span>`; })()} · set to 0 to never spend Souls.</div>`
+          + (() => { const u = upSoulsMax(); // one upgrade: the most Souls it may cost (within the day's Souls above)
+            return `<div class="ch" style="margin-top:8px"><b>Max Souls per upgrade</b><span data-upv>${u.toLocaleString('en-US')} Souls</span></div>`
+              + `<input type="range" min="10" max="3000" step="10" value="${u}" data-upsouls aria-label="Most Souls paid for one market upgrade" style="width:100%;accent-color:#4fd67a">`
+              + `<div class="muted" style="font-size:12px">No single gear upgrade costs more than this, so one buy can't use up the day.</div>`; })()
           + (() => { const f = fragSoulsMax(); // class fragments: the most Souls paid for one (within the day's Souls above)
             return `<div class="ch" style="margin-top:8px"><b>Max Souls per class fragment</b><span data-fragv>${f ? `${f.toLocaleString('en-US')} Souls` : 'gold only'}</span></div>`
               + `<input type="range" min="0" max="1000" step="10" value="${f}" data-fragsouls aria-label="Most Souls paid for one class fragment" style="width:100%;accent-color:${f ? '#4fd67a' : '#ff6b6b'}">`
@@ -3130,6 +3135,11 @@
     }
     const sbx = box.querySelector('[data-soulsbox]');
     if (sbx) sbx.addEventListener('toggle', () => { if (!!lsGet('sfo.soulsOpen', false) !== sbx.open) { lsSet('sfo.soulsOpen', sbx.open); render(); fitPanel(); } });
+    const usl = box.querySelector('[data-upsouls]'), uslv = box.querySelector('[data-upv]');
+    if (usl) {
+      usl.addEventListener('input', () => { uslv.textContent = `${(+usl.value).toLocaleString('en-US')} Souls`; });
+      usl.addEventListener('change', () => { lsSet('sfo.upSouls', +usl.value); render(); fitPanel(); });
+    }
     const fsl = box.querySelector('[data-fragsouls]'), fslv = box.querySelector('[data-fragv]');
     if (fsl) {
       fsl.addEventListener('input', () => { const v = +fsl.value; fslv.textContent = v ? `${v.toLocaleString('en-US')} Souls` : 'gold only'; fsl.style.accentColor = v ? '#4fd67a' : '#ff6b6b'; });
@@ -4615,8 +4625,8 @@
         const spare = Math.max(0, (liveSave().gold || 0) - CFG.forgeReserve);
         // Souls: within what's left of the day's budget (the panel's slider, shared with the upgrade buys) and the Souls you have
         const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {});
-        const cash = Math.min(liveSave().cash || 0, Math.max(0, soulsBudget() - (sd.day === day ? sd.n || 0 : 0))); // save.cash = Souls
-        const soulsOk = Date.now() >= lsGet('sfo.soulsHeldUntil', 0);
+        const cash = Math.min(soulsFree(), Math.max(0, soulsBudget() - (sd.day === day ? sd.n || 0 : 0))); // save.cash = Souls, less what the game holds
+        const soulsOk = true;
         const offers = fragOffers().filter((x) => x.material.id === id && x.marketId && !x.mine);
         const ok = offers.filter((x) => (x.currency === 'gold' && x.price <= spare * CFG.fragBuyShare)
           || (x.currency === 'souls' && soulsOk && x.price <= fragSoulsMax() && x.price <= cash))
@@ -4625,13 +4635,12 @@
         if (!o) {
           const dear = offers.filter((x) => !seen[x.marketId]);
           if (dear.length) { for (const x of dear) seen[x.marketId] = Date.now(); advSet('fragSeen', Object.fromEntries(Object.entries(seen).slice(-50)));
-            forgeLogAdd(`Market: ${h.name}'s fragment (${fname}) is listed for ${dear.map((x) => `${x.price.toLocaleString('en-US')} ${x.currency === 'souls' ? 'Souls' : 'gold'}`).join(', ')}: over the limit (${fragSoulsMax() ? `${fragSoulsMax()} Souls within the day's Souls budget, or ` : ''}half your spare gold); waiting`); }
+            forgeLogAdd(`Market: ${h.name}'s fragment (${fname}) is listed for ${dear.map((x) => `${x.price.toLocaleString('en-US')} ${x.currency === 'souls' ? 'Souls' : 'gold'}`).join(', ')}: ${soulsFree() < (liveSave().cash || 0) && dear.some((x) => x.currency === 'souls' && x.price <= fragSoulsMax()) ? `the game holds your card Souls until ${new Date(Math.min(...(liveSave().cashHold || []).map((x) => x.until).filter((u) => u > Date.now()))).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit' })} (${soulsFree().toLocaleString('en-US')} free now)` : 'over the limit'} (${fragSoulsMax() ? `${fragSoulsMax()} Souls within the day's Souls budget, or ` : ''}half your spare gold); waiting`); }
           continue;
         }
         const souls = o.currency === 'souls';
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
-        if (souls && r && r.error && /presas|held/i.test(r.error)) lsSet('sfo.soulsHeldUntil', Date.now() + 24 * 3600 * 1000);
         if (souls && !(r && r.error)) { const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); } // counts toward "Spent today"
         const cost = `${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'}`;
         const msg = r && r.error ? `Market: couldn't buy ${h.name}'s fragment (${gameMsg(r.error)})`
@@ -4642,7 +4651,11 @@
   }
   /** Minimum power gain for a market buy, one field each for gold and Souls listings (top of the panel, 1–100%, ±5% buttons). */
   function bmMinGain(souls) { const d = +lsGet('sfo.bmMinGain', CFG.bmBuyMinGain * 100) || 10; return Math.max(1, Math.min(100, +lsGet(souls ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', d) || d)) / 100; }
+  function upSoulsMax() { return Math.max(10, Math.min(3000, +lsGet('sfo.upSouls', CFG.bmSoulsEach) || CFG.bmSoulsEach)); } // hoisted: the panel reads it early
   function fragSoulsMax() { return Math.max(0, Math.min(1000, +lsGet('sfo.fragSouls', CFG.fragSoulsMax) || 0)); } // hoisted: the panel reads it early
+  // Souls the game lets you spend now: card-bought Souls are held for the account's first 7 days (save.cashHold, each lot
+  // with its own release time; a Pix purchase frees them all), exactly as the game's own check counts them
+  function soulsFree(s = liveSave()) { const now = Date.now(); return Math.max(0, ((s && s.cash) || 0) - ((s && s.cashHold) || []).reduce((a, h) => a + (h.until > now ? h.souls || 0 : 0), 0)); }
   function soulsBudget() { return Math.max(0, Math.min(3000, +lsGet('sfo.soulsDay', CFG.bmSoulsDay) || 0)); } // hoisted: the panel reads it early
   /** Buys listings with at least the slider's gain (bmMinGain): gold ones for at most CFG.bmBuyShare of your gold, Souls ones only when priced at
    *  within the Souls a day the slider allows (soulsBudget). */
@@ -4658,18 +4671,17 @@
       const ranked = [...benefitOrder(BM.list.filter(isW), (x) => x.gain, dpsOf), ...benefitOrder(BM.list.filter((x) => !isW(x)), (x) => x.gain, dpsOf)];
       const slotsTaken = new Set();
       const day = new Date().toDateString(), sd = lsGet('sfo.bmSouls', {}), soulsDay = sd.day === day ? sd.n || 0 : 0;
-      let soulsLeft = Math.min(liveSave().cash || 0, Math.max(0, soulsBudget() - soulsDay)); // save.cash = Souls
+      let soulsLeft = Math.min(soulsFree(), Math.max(0, soulsBudget() - soulsDay)); // save.cash = Souls, less what the game holds
       for (const x of ranked) {
         const o = x.o, souls = o.currency === 'souls';
         if (!o.marketId || o.mine || (o.currency !== 'gold' && !souls)) continue;
-        if (souls && (o.price > soulsLeft || Date.now() < lsGet('sfo.soulsHeldUntil', 0))) continue; // Souls: within what's left of the day's budget, and not while the game holds them
+        if (souls && (o.price > soulsLeft || o.price > upSoulsMax())) continue; // Souls: within what's left of the day's budget, the Souls the game lets you spend, and the per-upgrade cap
         const need = (souls ? 0 : o.price) + (x.forge ? x.forge.gold || 0 : 0); // gold this buy takes (price and its forge)
         if (need > budget || x.gain < bmMinGain(souls) || slotsTaken.has(x.hero + '|' + x.slot)) continue; // cheap, a real gain, one per slot
         budget -= need; slotsTaken.add(x.hero + '|' + x.slot);
         const r = await store().getState().send({ type: 'bmBuy', offer: { price: o.price, currency: o.currency, marketId: o.marketId } });
         await sleep(800);
         // the game holds card-bought Souls during the account's first 7 days: no Souls buys for a day, then try again
-        if (souls && r && r.error && /presas|held/i.test(r.error)) lsSet('sfo.soulsHeldUntil', Date.now() + 24 * 3600 * 1000);
         if (souls && !(r && r.error)) { soulsLeft -= o.price; const c = lsGet('sfo.bmSouls', {}); lsSet('sfo.bmSouls', { day, n: (c.day === day ? c.n || 0 : 0) + o.price }); }
         const msg = r && r.error ? `Market: couldn't buy ${itemName(o.item).replace(/<[^>]+>/g, '')} (${gameMsg(r.error)})`
           : `Market: bought ${itemName(o.item).replace(/<[^>]+>/g, '')} for ${o.price.toLocaleString('en-US')} ${souls ? 'Souls' : 'gold'} → ${x.hero} (+${(x.gain * 100).toFixed(1)}%)`;
@@ -7930,7 +7942,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), bm: () => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
