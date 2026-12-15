@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.83
+// @version      3.101.84
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.83'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.84'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -467,7 +467,7 @@
   // CHECKS-END
   // item swap between your accounts (state; the step is near the Advisor): declared early, the panel reads it
   let SWAP_BOARDS = null, SWAP_REPLY = null, SWAP_INFO = '', SWAP_WANTED = new Set(), SWAP_PARTNERS = [], SWAP_EVAL = new Map(), SWAP_EVAL_SIG = '';
-  const GAME_CMDS = ['setting', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
+  const GAME_CMDS = ['setting', 'salvage', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
     'equip', 'unequip', 'applySkillPlan', 'resetSkillPoints', 'setTactics', 'refineSafe',
     'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial',
     'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths', 'wbStart', 'mailSend', 'mailCollect'];
@@ -2045,6 +2045,15 @@
     return { junk, kept, dust: junk.reduce((a, x) => a + x.dust, 0) };
   }
   // fieldOnly: never travels (in a dungeon, where the Camp or town would forfeit the run)
+  // Forge Altar: room while fewer than 50 Blacksmith Chests wait (past that the game stops adding points); points banked
+  // in all (chests × 200 + points); an item salvages only when its map has map materials (the game's own check)
+  const altarRoom = (s = liveSave()) => !s || !s.altar || (s.altar.chests || 0) < 50;
+  const altarPts = (s = liveSave()) => { const a = (s && s.altar) || {}; return (a.chests || 0) * 200 + (a.pts || 0); };
+  const salvageOk = (it) => {
+    if (!it || it.costume || it.locked || !GAME.B[it.defId]) return false;
+    const order = MAP_ORDER(), m = order[Math.max(0, Math.min(order.length - 1, itemMap(it.defId)))];
+    try { return !!m && mapMats(m).length > 0; } catch (_) { return false; }
+  };
   async function runClean(status, max = Infinity, fieldOnly = false) {
     const S = store();
     const res = { done: 0, dust: 0, errs: [] };
@@ -2109,9 +2118,26 @@
     // With the bag nearly full, holding more only fills it until loot is lost
     const hold = new Set(pool.slice(0, Math.max(0, bmFree()) * 2).map((j) => j.uid));
     const holdNow = (uid) => bmOn && !marketDone && (beats.has(uid) || (bmFree() > 0 && !bagLow() && hold.has(uid)));
+    // Forge Altar (12/15 game update; your call, Dec 15: salvage for runes). Dismantling, transmuting and salvaging all
+    // give altar points (Common 1, Rare 3, Epic 12, Legendary 50…; 200 = a Blacksmith Chest, 50% a Bond Rune, up to 4
+    // runes a day); selling at the shop gives none. So with Dust banked, Rare+ junk is salvaged (works in the field:
+    // altar points + its map's materials) instead of sold, while the altar has room (50 chests: you open them).
+    // Commons (1 point) are still sold for gold, and Mara's listings still come first.
+    if (wantSell && altarRoom()) {
+      const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
+      const salv = plan.junk.filter((j) => { const it = bagNow.get(j.uid); return it && it.rarity >= 1 && it.rarity < 2 && !holdNow(j.uid) && salvageOk(it); }).map((j) => j.uid).slice(0, 500);
+      if (salv.length) {
+        status(`Salvaging ${salv.length} unused item(s) for the Forge Altar…`);
+        await pause();
+        const a0 = altarPts();
+        const r = await S.getState().send({ type: 'salvage', uids: salv });
+        if (r && r.error) res.errs.push('salvage: ' + gameMsg(r.error));
+        else { res.done += salv.length; res.salv = (res.salv || 0) + salv.length; res.altar = (res.altar || 0) + Math.max(0, altarPts() - a0); }
+      }
+    }
     if (wantSell) {
       const bagNow = new Map(liveSave().bag.map((x) => [x.uid, x]));
-      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < 2 && !holdNow(j.uid)).map((j) => j.uid);
+      const sellIds = plan.junk.filter((j) => bagNow.has(j.uid) && bagNow.get(j.uid).rarity < (altarRoom() ? 1 : 2) && !holdNow(j.uid)).map((j) => j.uid);
       if (sellIds.length && !there() && !fieldOnly && sellIds.length >= CFG.cleanSellTrip) {
         await waitBossClear(status);
         status(`Going to sell ${sellIds.length} unused item(s)…`);
@@ -2131,7 +2157,7 @@
     }
     for (const j of plan.junk.slice(0, max)) {
       if (!liveSave().bag.some((x) => x.uid === j.uid)) continue;
-      if (wantSell && j.r < 2) continue; // meant to be sold: never dismantled instead
+      if (wantSell && j.r < (altarRoom() ? 1 : 2)) continue; // meant to be sold: never dismantled instead (Rare that couldn't be salvaged: dismantled, altar points too)
       if (j.r >= 2 && !there()) continue; // Epic+: transmute only (stones), next time the party is in town or at the Camp
       if (holdNow(j.uid)) continue; // Mara first, on her next check
       status(`Dismantling ${res.done + 1}/${Math.min(max, plan.junk.length)}: ${j.name}…`);
@@ -2150,7 +2176,8 @@
     return res;
   }
   const cleanMsg = (r) => {
-    const done = r.done ? [`${plural(r.done, 'item')} cleared${r.sold ? ` (${r.sold} sold for ${(r.gold || 0).toLocaleString('en-US')} gold)` : ''}${r.tx ? ` (${r.tx} transmuted)` : ''}`,
+    const ch = ((liveSave() || {}).altar || {}).chests || 0;
+    const done = r.done ? [`${plural(r.done, 'item')} cleared${r.sold ? ` (${r.sold} sold for ${(r.gold || 0).toLocaleString('en-US')} gold)` : ''}${r.salv ? ` (${r.salv} salvaged: +${r.altar || 0} Forge Altar points${ch ? `, ${plural(ch, 'Blacksmith Chest')} to open` : ''})` : ''}${r.tx ? ` (${r.tx} transmuted)` : ''}`,
       r.dust ? `+${r.dust} Dust` : '', r.stones ? `+${plural(r.stones, 'Ascension Stone')}` : '', r.listed ? `${plural(r.listed, 'item')} put on the market` : ''].filter(Boolean) : (r.listed ? [`${plural(r.listed, 'item')} put on the market`] : []);
     return 'Bag: ' + [...done, ...r.errs].join(' · ');
   };
