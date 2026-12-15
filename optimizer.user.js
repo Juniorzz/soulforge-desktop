@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.55
+// @version      3.101.58
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.55'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.58'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1359,7 +1359,7 @@
     const refOverride = Array(size).fill(ref0.reduce((a, b) => a + b, 0) / size);
 
     // the save as it would be with this lineup: pets follow the slot, outgoing gear goes to the bag
-    const virtual = (lineup) => {
+    const virtual = (lineup, real) => {
       const ids = new Set(lineup.map((h) => h.uid));
       const out = party.filter((h) => !ids.has(h.uid));
       const inc = lineup.filter((h) => !isParty.has(h.uid));
@@ -1374,7 +1374,7 @@
       // what-if: refine/★ don't transfer between classes, so a new hero of another class starts with unrefined
       // weapons. With opts.equalWeapon, their best usable bag weapon gets the outgoing weapon's refine/★.
       const invest = [];
-      if (opts.equalWeapon) inc.forEach((h, k) => {
+      if (opts.equalWeapon && !real) inc.forEach((h, k) => { // real: the gear as it is (no what-if refine)
         const ow = out[k] && out[k].equipment.weapon;
         if (!ow || !(ow.refine || ow.stars)) return;
         const v = heroes.find((x) => x.uid === h.uid);
@@ -1397,9 +1397,9 @@
     };
 
     // gear → skill points (simulated heroes: all of them; others: their free points) → gear again → score
-    const score = (lineup) => scoreGen(lineup, sync);
-    const scoreGen = async (lineup, sync) => {
-      const { vs, out, inc, pets, invest } = virtual(lineup);
+    const score = (lineup, real) => scoreGen(lineup, sync, real);
+    const scoreGen = async (lineup, sync, real) => {
+      const { vs, out, inc, pets, invest } = virtual(lineup, real);
       // each step pauses every few ms (with today's bigger bags one step took 250-650 ms and froze the page)
       const memo = new Map(); // the two gear passes share their hero stats (same save, same items; skill points keyed)
       let r = sync ? optimize(vs, roles, focus, refOverride, memo) : await optimizeAsync(vs, roles, focus, refOverride, memo);
@@ -4041,11 +4041,19 @@
     // the best lineup of each mix that's ready now (no one to level, no refining) gets the combat check too: lineups
     // scored with a stored hero leveled to the party crowd the top, and without a ready one nothing can swap in (Dorn,
     // a tank catching up, stayed in the party all through the fragment hours: Joran/Iara/Ninja was never checked)
+    // Ready = no stored hero leveled in the score, no hero far below the party (one leveling), and the gear as it really
+    // is: a lineup scored with a what-if refine (equalWeapon) is checked again with its real gear. Without this, a tank
+    // catching up left no lineup for the dungeons and the Depths (Dec 15: every Iara lineup carried a what-if mace refine)
+    const plv = party.map((h) => h.baseLevel).sort((a, b) => b - a), ptop2 = plv[1] != null ? plv[1] : plv[0];
+    const lowIn = (r) => (r.lineup || r.vs.heroes).some((h) => (h.__realLevel ?? h.baseLevel) < ptop2 - CFG.levelGap);
     const readyOfMix = new Map();
-    for (const r of others) { const m = mixOf(r); if (!readyOfMix.has(m) && !(r.sims || []).length && !(r.invest || []).length) readyOfMix.set(m, r); }
-    for (const r of readyOfMix.values()) if (!finals.includes(r)) finals.push(r);
+    for (const r of others) { const m = mixOf(r); if (!readyOfMix.has(m) && !(r.sims || []).length && !lowIn(r)) readyOfMix.set(m, r); }
+    for (const r of readyOfMix.values()) {
+      if ((r.invest || []).length) finals.push({ ...r, lineup: r.lineup, real: true }); // its real-gear twin
+      else if (!finals.includes(r)) finals.push(r);
+    }
     // the finalists are scored again now (fresh gear fit and their full virtual save, which the checks below need)
-    for (const f of finals) { try { Object.assign(f, await score(f.lineup)); } catch (e) { log('party planner: finalist rescore', e); } await yieldNow(); }
+    for (const f of finals) { try { Object.assign(f, await score(f.lineup, !!f.real)); } catch (e) { log('party planner: finalist rescore', e); } await yieldNow(); }
     if (!cur.vs) throw new Error("couldn't score the current party");
     for (let k = finals.length - 1; k > 0; k--) if (!finals[k].vs) finals.splice(k, 1);
 
@@ -7171,28 +7179,33 @@
       }
       // 1) daily dungeons (once per day, or when asked): every run is fought at the richest difficulty the party wins
       // CFG.dungeonWinMin+ of the time in sims. While runs are left (none winnable yet) it looks again every 2 h.
-      if (advCfg('dungeons', true) && (manual || (advCfg('dgDay', '') !== (save.daily || {}).day && Date.now() > advCfg('dgNext', 0)))) {
-        let swapped = false;
-        try {
-          // a party left swapped by an interrupted run goes back first (so the snapshot is the real farming party)
-          const u0 = lsGet(DEPTHS_SNAP, null);
-          if (u0 && !advCfg('depthsRun', null)) { await restoreSnap(u0, say); localStorage.removeItem(DEPTHS_SNAP); }
-          // your rule: dungeons only with the strongest party (never a hero who is leveling)
-          const sp = strongestReady();
-          if (sp.wait) { parts.push('Dungeons wait: ' + sp.wait); advSet('dgNext', Date.now() + 15 * 60 * 1000); }
-          else {
-            if (sp.f) { snapParty('the dungeons'); say(`Dungeon party: ${sp.f.names.join(', ')}…`); await applyParty(sp.f, say); await apply({ changes: gearChanges(sp.f.vs) }, say); swapped = true; }
-            DGN = await planDungeons(say);
-            const { done, errs } = await runDungeons(DGN, say);
-            if (done.length) parts.push('Dungeons: ' + done.join(' · ') + (swapped ? ` (with ${sp.f.names.join(', ')})` : ''));
-            if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
-            DGN = await planDungeons(say); // what's left
-            const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
-            if (!left) advSet('dgDay', (liveSave().daily || {}).day); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
-          }
-        } catch (e) { parts.push('Dungeons skipped: ' + gameMsg(e.message)); advSet('dgNext', Date.now() + 2 * 3600 * 1000); }
-        if (swapped && !liveSave().dungeon) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Dungeons: farming party restored'); } catch (_) { /* the next cycle puts it back */ } } }
-      }
+      // (a step of its own: when it waited only for the lineup plan, it runs again right after step 2 plans it)
+      let dgPlanWait = false;
+      const dungeonStep = async () => {
+        if (advCfg('dungeons', true) && (manual || (advCfg('dgDay', '') !== (save.daily || {}).day && Date.now() > advCfg('dgNext', 0)))) {
+          let swapped = false;
+          try {
+            // a party left swapped by an interrupted run goes back first (so the snapshot is the real farming party)
+            const u0 = lsGet(DEPTHS_SNAP, null);
+            if (u0 && !advCfg('depthsRun', null)) { await restoreSnap(u0, say); localStorage.removeItem(DEPTHS_SNAP); }
+            // your rule: dungeons only with the strongest party (never a hero who is leveling)
+            const sp = strongestReady();
+            if (sp.wait) { if (/planned yet/.test(sp.wait)) dgPlanWait = true; else parts.push('Dungeons wait: ' + sp.wait); advSet('dgNext', Date.now() + 15 * 60 * 1000); }
+            else {
+              if (sp.f) { snapParty('the dungeons'); say(`Dungeon party: ${sp.f.names.join(', ')}…`); await applyParty(sp.f, say); await apply({ changes: gearChanges(sp.f.vs) }, say); swapped = true; }
+              DGN = await planDungeons(say);
+              const { done, errs } = await runDungeons(DGN, say);
+              if (done.length) parts.push('Dungeons: ' + done.join(' · ') + (swapped ? ` (with ${sp.f.names.join(', ')})` : ''));
+              if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
+              DGN = await planDungeons(say); // what's left
+              const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
+              if (!left) advSet('dgDay', (liveSave().daily || {}).day); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
+            }
+          } catch (e) { parts.push('Dungeons skipped: ' + gameMsg(e.message)); advSet('dgNext', Date.now() + 2 * 3600 * 1000); }
+          if (swapped && !liveSave().dungeon) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Dungeons: farming party restored'); } catch (_) { /* the next cycle puts it back */ } } }
+        }
+      };
+      await dungeonStep();
       // 1b) the Depths, before the long checks (they can take 15 min): a party left swapped by an interrupted run goes back first; then the climb is simulated
       // (each cycle while floors are being won, after a loss once the party got stronger or 6 h passed)
       if (advCfg('depths', true) && !liveSave().dungeon) {
@@ -7238,6 +7251,8 @@
         PARTY = await planParty(clone(liveSave()), loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: lsGet('sfOtim.partyEqualWeapon', false) }, say);
         ADV_PARTY_SIG = rosterSig;
         usesDue = true;
+        // today's dungeons waited for this plan (after a reload or a roster change): they go now, not 15-30 min later
+        if (dgPlanWait && PARTY) { dgPlanWait = false; advSet('dgNext', 0); await dungeonStep(); }
         const c = PARTY.cur, now = PARTY.finals.slice(1).find((f) => f.hunt && c.hunt && f.hunt.xph > c.hunt.xph * 1.03 && f.hunt.wipes <= c.hunt.wipes && !f.sims.length && !(f.invest && f.invest.length));
         const key = now ? now.inc.map((h) => h.uid).join(',') : '';
         if (now && key !== advCfg('lineupSeen', '') && !advCfg('swap', true)) { advSet('lineupSeen', key); parts.push(`Stronger lineup ready: ${now.inc.map((h, i) => `${now.out[i].name} → ${h.name}`).join(', ')} (Party tab)`); }
@@ -7574,7 +7589,9 @@
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
-    if ((changed || due) && now - ADV_LAST_RUN > CFG.advMinGapSec * 1000) advisorCycle(false);
+    // today's dungeons not done and their retry time has come (e.g. they waited for the party plan after a reload)
+    const dgDue = advCfg('dungeons', true) && advCfg('dgDay', '') !== (s.daily || {}).day && advCfg('dgNext', 0) > 0 && now > advCfg('dgNext', 0);
+    if ((changed || due || dgDue) && now - ADV_LAST_RUN > CFG.advMinGapSec * 1000) advisorCycle(false);
   }
   // every start (a crash restart included) comes back with automatic play on and no travel hold
   advSet('on', true);
