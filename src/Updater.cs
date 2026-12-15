@@ -24,7 +24,7 @@ namespace SoulForgeDesktop
 {
     partial class MainForm
     {
-        public const string AppVersion = "1.1.11";
+        public const string AppVersion = "1.1.12";
         static readonly string[] Allowed = { "SoulForgeDesktop.exe", "optimizer.user.js", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll" };
         System.Windows.Forms.Timer updTimer;
         ToolStripMenuItem miAutoUpdate;

@@ -711,6 +711,9 @@ namespace SoulForgeDesktop
             if (m.TryGetValue("ls", out ls)) { SaveSettingsBackup(json.Serialize(ls)); return; }
             object acct;
             if (m.TryGetValue("account", out acct)) { CheckAccount(Convert.ToString(acct)); return; }
+            object swap;
+            if (m.TryGetValue("swapPut", out swap)) { SwapPut(json.Serialize(swap)); return; }
+            if (m.ContainsKey("swapGet")) { SwapGet(); return; }
             object fatal;
             if (m.TryGetValue("fatal", out fatal))
             {
@@ -765,6 +768,47 @@ namespace SoulForgeDesktop
             }
             if (state == State.Attention && lastError.Length > 0) return; // keep errors visible until you look
             SetState(State.Idle, "Optimizer on" + (lastLog.Length > 0 ? " · last: " + StripTime(lastLog) : ""));
+        }
+
+        // ---------------------------------------------------------------------------------- item swap board
+        // "Swap items between my accounts" (optimizer, off by default): each account on this PC leaves a small note in
+        // a shared folder (its spare items, and which of the other accounts' spare items it wants). The page asks for
+        // the other accounts' notes; the items themselves travel by the game's own mail. Only accounts on this PC,
+        // only while the switch is on (switched off, the page sends an empty note).
+        static string SwapDir { get { return Path.Combine(Program.RootDataDir, "swap"); } }
+        string lastSwap = "";
+
+        void SwapPut(string text)
+        {
+            if (myAccount.Length == 0 || text == lastSwap || text.Length > 1000000) return;
+            lastSwap = text;
+            try
+            {
+                Directory.CreateDirectory(SwapDir);
+                string path = Path.Combine(SwapDir, myAccount + ".json"), tmp = path + ".tmp";
+                File.WriteAllText(tmp, text, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+            }
+            catch { }
+        }
+
+        void SwapGet()
+        {
+            var parts = new List<string>();
+            try
+            {
+                if (Directory.Exists(SwapDir))
+                    foreach (var f in Directory.GetFiles(SwapDir, "*.json"))
+                    {
+                        var fi = new FileInfo(f);
+                        if (Path.GetFileNameWithoutExtension(f) == myAccount || fi.Length > 1000000 || DateTime.UtcNow - fi.LastWriteTimeUtc > TimeSpan.FromDays(2)) continue;
+                        string t = File.ReadAllText(f, Encoding.UTF8);
+                        try { json.DeserializeObject(t); } catch { continue; } // only well-formed notes reach the page
+                        parts.Add(t);
+                    }
+            }
+            catch { }
+            try { if (web != null && web.CoreWebView2 != null) web.CoreWebView2.PostWebMessageAsJson("{\"swapBoards\":[" + string.Join(",", parts) + "]}"); } catch { }
         }
 
         // ---------------------------------------------------------------------------------- settings backup

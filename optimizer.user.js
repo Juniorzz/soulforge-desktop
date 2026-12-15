@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.78
+// @version      3.101.79
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.78'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.79'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -231,6 +231,10 @@
     bookMinRarity: 4, // Skill Books and Technique Tomes only on Immortal+ heroes: they stay on the hero, so only on keepers
     bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
     bmBagLow: 30,
+    swapMinGain: 0.005, // item swap between your accounts: a piece is asked for when it raises the team 0.5%+
+    swapMaxSpare: 80, // spare pieces offered at a time (the rarest first)
+    swapEvalMax: 40, // other accounts' pieces judged per Advisor pass (each is a gear-optimizer run)
+    swapHoldH: 6, // a spare piece waits this long for the other accounts to judge it before the cleanup may take it
     bmRepriceH: 24,   // Mara: what the optimizer listed and didn't sell in 24 h is listed again…
     bmRepriceX: 0.8,  // …20% cheaper…
     bmRepriceMax: 2,  // …twice at most; then it goes back to the bag (shop or Dust) and isn't listed again
@@ -455,10 +459,12 @@
     ['point reset cost', /return`Nenhum ponto gasto`;let i=[\w$]+\(r\.baseLevel\)/],
   ];
   // CHECKS-END
+  // item swap between your accounts (state; the step is near the Advisor): declared early, the panel reads it
+  let SWAP_BOARDS = null, SWAP_REPLY = null, SWAP_INFO = '', SWAP_WANTED = new Set(), SWAP_PARTNERS = [], SWAP_EVAL = new Map(), SWAP_EVAL_SIG = '';
   const GAME_CMDS = ['setting', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
     'equip', 'unequip', 'applySkillPlan', 'resetSkillPoints', 'setTactics', 'refineSafe',
     'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial',
-    'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths', 'wbStart'];
+    'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths', 'wbStart', 'mailSend', 'mailCollect'];
   let GAME_RISK = null; // what changed in the game (text) when the check fails
   /**
    * The game's Update Board ships inside its code. New posts (balance changes) are logged with their summary; the
@@ -2037,6 +2043,9 @@
     // junk goes this round, not CFG.cleanMaxPerRun at a time
     const bagLow = () => { const s = liveSave(); return bagCap(s) - s.bag.length < CFG.bmBagLow; };
     if (bagLow()) max = Infinity;
+    // item swap: pieces another account asked for stay; spare pieces not yet judged by them stay too, unless the bag is nearly full
+    { const sh = swapHold(); if (sh.size) plan.junk = plan.junk.filter((j) => !sh.has(j.uid) || (bagLow() && !SWAP_WANTED.has(j.uid))); }
+    if (!plan.junk.length) return res;
     // dismantling works in the field; transmuting (twice the Dust) only in town or the Camp, so it's used only when
     // the party is already there for something else: no trip just for Dust
     const there = () => !!S.getState().atCamp || inTown();
@@ -3080,6 +3089,8 @@
       <div class="card"><div class="ch"><b>Advisor</b><span>${lastRun ? 'checked ' + ago(lastRun) : 'not checked yet'}</span></div>
         ${sw('advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true))}
         ${sw('advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true))}
+        ${sw('advmailswap', 'Swap items between my accounts', 'Spare gear this account can never use is mailed to your other accounts on this PC whose team it raises; pieces they send are collected and equipped. Turn it on in each account', advCfg('mailSwap', false))}
+        ${advCfg('mailSwap', false) && SWAP_INFO ? `<p class="lead opt" style="margin-top:4px">${esc(SWAP_INFO)}</p>` : ''}
         ${(() => { const ql = questList(save); if (!ql.length) return ''; const on = advCfg('quest', null);
           return `<div class="log opt" style="margin-top:6px"><div><b>Daily quests ${ql.filter((q) => q.done).length}/${ql.length}</b></div>${ql.map((q) =>
             `<div title="${esc(q.how)}">${q.done ? '✓' : '○'} ${esc(q.title)} · ${q.have.toLocaleString('en-US')}/${q.target.toLocaleString('en-US')}${q.done ? '' : on && on.id === q.id ? ` · <span class="up">on it: ${esc(mapName(on.map))} ${on.stage}, ~${on.min} min</span>` : ` · ${esc(q.how)}`}</div>`).join('')}</div>`; })()}
@@ -3175,6 +3186,7 @@
     onSw('bmauto', (v) => { lsSet('sfOtim.bmAuto', v); render(); });
     onSw('advon', (v) => { advSet('on', v); render(); });
     onSw('advquests', (v) => { advSet('quests', v); if (!v) advSet('quest', null); });
+    onSw('advmailswap', (v) => { advSet('mailSwap', v); if (!v) { swapPublishOff(); advSet('swapPut', false); } render(); });
     box.querySelectorAll('[data-gv]').forEach((b) => { b.onclick = () => { lsSet('sfOtim.growView', b.dataset.gv); box.querySelectorAll('[data-gv]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); }); renderAdv(); }; });
     box.querySelector('[data-act="adv"]').onclick = () => advisorCycle(true);
     { const u = box.querySelector('[data-act="undo"]'); if (u) u.onclick = doUndo; }
@@ -4796,10 +4808,11 @@
     priceRecord();
     const offers = (bmOffers() || []).filter((o) => o.item && GAME.B[o.item.defId]);
     const save = liveSave(), roles = loadRoles();
-    const cands = sellCandidates(save, roles);
+    const swapKeep = swapHold(); // pieces held for your other accounts never go to Mara
+    const cands = sellCandidates(save, roles).filter((it) => !swapKeep.has(it.uid));
     // the cleanup's junk too (Rare+), unless it already sat at Mara unsold once
     const unsold = bmUnsold(), xIds = new Set(extra);
-    for (const it of save.bag) if (xIds.has(it.uid) && it.rarity >= 1 && !it.costume && !it.locked && !it.bound && !unsold.has(it.uid) && !cands.some((c) => c.uid === it.uid)) cands.push(it);
+    for (const it of save.bag) if (xIds.has(it.uid) && it.rarity >= 1 && !it.costume && !it.locked && !it.bound && !swapKeep.has(it.uid) && !unsold.has(it.uid) && !cands.some((c) => c.uid === it.uid)) cands.push(it);
     const lim = save.vip ? 10 : 5;
     const free = Math.max(0, lim - (((save.blackMarket || {}).listings || []).length));
     if (!cands.length) return { rows: [], free, lim };
@@ -7442,6 +7455,8 @@
       reportSnap();
       priceRecord();
       try { await syncGameSettings(parts); } catch (e) { log('game settings', e); }
+      // item swap between your accounts (when on): before the chores, so the cleanup knows what to leave for the others
+      try { await mailSwapStep(parts, say); } catch (e) { parts.push('Item swap skipped: ' + gameMsg(e.message)); }
       // 0) chores: pass rewards, Mara's earnings and listings, the Depths
       if (advCfg('chores', true)) {
         try { await chores(parts, say); } catch (e) { parts.push('Chores skipped: ' + gameMsg(e.message)); }
@@ -7655,6 +7670,131 @@
       if (box.style.display !== 'none') render();
     }
   }
+  // ------------------------------------------------------------ item swap between your accounts
+  // Your rule (Dec 15), switch "Swap items between my accounts" (off by default): accounts on this PC hand each other
+  // gear by the game's own mail (sending items is free). A piece that can never help this account (the bag cleanup's
+  // junk) goes to another account whose team it raises CFG.swapMinGain+; that account collects the letter (only these
+  // letters: the rest of the mail stays yours) and its gear optimizer equips the piece. Each account leaves a note
+  // through SoulForge Desktop (a shared folder on this PC): its spare pieces, and which of the others' pieces it wants.
+  // Only accounts with the switch on take part; bound pieces (first-win drops), costumes and locked pieces never go.
+  const SWAP_SUBJ = 'Optimizer swap';
+  const swapOn = () => advCfg('mailSwap', false);
+  const swapKey = (x) => String(x || '').trim().toLowerCase();
+  const hasHost = () => { try { return !!(window.chrome && window.chrome.webview); } catch (_) { return false; } };
+  const swapPost = (o) => { try { window.chrome.webview.postMessage(JSON.stringify(o)); return true; } catch (_) { return false; } };
+  try { window.chrome.webview.addEventListener('message', (e) => { const d = e.data; if (d && Array.isArray(d.swapBoards)) { SWAP_BOARDS = d.swapBoards; if (SWAP_REPLY) { SWAP_REPLY(true); SWAP_REPLY = null; } } }); } catch (_) { /* not in the app */ }
+  /** The other accounts' notes (null: not in SoulForge Desktop, or an app too old to relay them). */
+  async function swapBoards() {
+    if (!hasHost()) return null;
+    const got = new Promise((res) => { SWAP_REPLY = res; setTimeout(() => res(false), 5000); });
+    if (!swapPost({ swapGet: true })) return null;
+    return (await got) ? SWAP_BOARDS : null;
+  }
+  /** Pieces this account can spare: the cleanup's junk that the game lets travel by mail, rarest first. */
+  function swapSpare(save) {
+    let junk; try { junk = new Set(planClean(save, loadRoles()).junk.map((j) => j.uid)); } catch (_) { return []; }
+    return save.bag.filter((it) => junk.has(it.uid) && !it.bound && !it.locked && !it.costume && GAME.B[it.defId])
+      .sort((a, b) => b.rarity - a.rarity || (b.refine || 0) - (a.refine || 0)).slice(0, CFG.swapMaxSpare);
+  }
+  /** What the cleanup and the market leave alone for now: pieces another account asked for, and spare pieces the other
+   *  accounts haven't judged yet (for CFG.swapHoldH hours at most). */
+  function swapHold() {
+    const out = new Set(SWAP_WANTED);
+    if (!swapOn() || !SWAP_PARTNERS.length) return out;
+    const first = lsGet('sfo.swapFirst', {}), now = Date.now();
+    for (const [uid, t] of Object.entries(first)) {
+      if (now - t > CFG.swapHoldH * 3600e3) continue;
+      if (SWAP_PARTNERS.some((p) => (p.seenMine || 0) < t)) out.add(+uid);
+    }
+    return out;
+  }
+  function swapPublishOff() {
+    const s = liveSave(); if (!s || !s.playerName) return;
+    swapPost({ swapPut: { v: 1, name: s.playerName, at: Date.now(), on: false } });
+    SWAP_WANTED = new Set(); SWAP_PARTNERS = []; SWAP_INFO = '';
+  }
+  async function mailSwapStep(parts, say) {
+    if (!swapOn()) { if (advCfg('swapPut', false)) { swapPublishOff(); advSet('swapPut', false); } return; }
+    let s = liveSave(); if (!s || s.dungeon || !s.playerName) return;
+    const me = swapKey(s.playerName);
+    const boards = await swapBoards();
+    if (!boards) { SWAP_INFO = hasHost() ? 'Needs SoulForge Desktop 1.1.12 or newer (it carries the notes between accounts)' : 'Works only in SoulForge Desktop'; return; }
+    const fresh = boards.filter((b) => b && b.v === 1 && b.name && swapKey(b.name) !== me && Date.now() - (b.at || 0) < 24 * 3600e3);
+    const partners = fresh.filter((b) => b.on);
+    SWAP_PARTNERS = partners.map((b) => ({ name: b.name, seenMine: ((b.seen || {})[me]) || 0 }));
+    const free = () => { const x = liveSave(); return bagCap(x) - x.bag.length; };
+    const got = [], sent = [], errs = [];
+    // 1) collect the swap letters from the other accounts (only these: the rest of the mail stays yours)
+    const names = new Set(fresh.map((b) => swapKey(b.name)));
+    for (const l of ((s.mail || {}).letters || [])) {
+      if (l.collected || l.subject !== SWAP_SUBJ || !names.has(swapKey(l.from)) || !(l.attachments || []).length) continue;
+      if (free() < l.attachments.length + 2) { errs.push('bag full for a letter from ' + l.from); break; }
+      say(`Collecting ${l.attachments.length} piece(s) from ${l.from}…`);
+      const r = await sendCmd({ type: 'mailCollect', id: l.id });
+      if (r.error) errs.push(gameMsg(r.error)); else got.push(`${l.attachments.length} from ${l.from}`);
+    }
+    if (got.length) LAST_SIG = ''; // the gear optimizer looks at the new pieces right away
+    // 2) send what the other accounts asked for (still spare here)
+    s = liveSave();
+    const spare = swapSpare(s), spareIds = new Set(spare.map((x) => x.uid));
+    SWAP_WANTED = new Set();
+    for (const b of partners) {
+      const want = (((b.want || {})[me]) || []).filter((u) => spareIds.has(u));
+      want.forEach((u) => SWAP_WANTED.add(u));
+      for (let i = 0; i < want.length; i += 5) {
+        const items = want.slice(i, i + 5);
+        say(`Mailing ${items.length} piece(s) to ${b.name}…`);
+        const key = Array.from(crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, '0')).join('');
+        const r = await sendCmd({ type: 'mailSend', key, to: b.name, subject: SWAP_SUBJ, text: 'Spare gear for your team (sent by the optimizer).', items, materials: [], heroes: [], pets: [], gold: 0, souls: 0 });
+        if (r.error) { errs.push(`to ${b.name}: ${gameMsg(r.error)}`); break; }
+        const bag = new Map(s.bag.map((x) => [x.uid, x]));
+        sent.push(`${items.map((u) => String(itemName(bag.get(u))).replace(/<[^>]+>/g, '').replace(/&amp;/g, '&')).join(', ')} → ${b.name}`);
+        items.forEach((u) => SWAP_WANTED.delete(u));
+      }
+    }
+    // 3) judge the other accounts' spare pieces against this team (the gear optimizer's own score, forge included)
+    s = liveSave();
+    const sig = s.heroes.map((h) => h.uid + ':' + h.baseLevel + ':' + SLOTS.map((k) => (h.equipment[k] ? h.equipment[k].uid + '.' + (h.equipment[k].refine || 0) : '-')).join(',')).join(';');
+    if (sig !== SWAP_EVAL_SIG) { SWAP_EVAL = new Map(); SWAP_EVAL_SIG = sig; }
+    const ek = (b, it) => `${swapKey(b.name)}|${it.uid}|${it.defId}|${it.rarity}|${it.refine || 0}|${it.stars || 0}`;
+    const todo = [];
+    for (const b of partners) for (const it of (b.spare || [])) if (it && GAME.B[it.defId] && !SWAP_EVAL.has(ek(b, it))) todo.push({ b, it });
+    const batch = todo.slice(0, CFG.swapEvalMax);
+    if (batch.length) {
+      say(`Judging ${batch.length} spare piece(s) from your other accounts…`);
+      const res = await itemGains(s, batch.map((x, i) => ({ ...clone(x.it), uid: -700000 - i, locked: false })));
+      batch.forEach((x, i) => SWAP_EVAL.set(ek(x.b, x.it), { g: res[i].g, hero: res[i].hero ? res[i].hero.uid : null }));
+    }
+    const done = todo.length <= CFG.swapEvalMax; // every piece judged: the other side may stop holding them
+    // the best piece per hero and slot, as long as the bag has room (keeps CFG.bmBagLow free for loot)
+    let room = Math.max(0, free() - CFG.bmBagLow);
+    const want = {}, seen = {}, taken = new Set(), asks = [];
+    for (const b of partners) {
+      const k = swapKey(b.name);
+      for (const it of (b.spare || [])) { const e = it && SWAP_EVAL.get(ek(b, it)); if (e && e.hero != null && e.g >= Math.log(1 + CFG.swapMinGain)) asks.push({ k, b, it, e }); }
+      if (done) seen[k] = b.at;
+    }
+    for (const a of asks.sort((x, y) => y.e.g - x.e.g)) {
+      const slot = (GAME.B[a.it.defId] || {}).slot, hs = a.e.hero + '|' + slot;
+      if (taken.has(hs) || room < 1) continue;
+      taken.add(hs); room--;
+      (want[a.k] = want[a.k] || []).push(a.it.uid);
+    }
+    // 4) this account's note: its spare pieces, what it wants from each account, whose notes it has judged
+    const now = Date.now(), first = lsGet('sfo.swapFirst', {}), first2 = {};
+    for (const it of spare) first2[it.uid] = first[it.uid] || now;
+    lsSet('sfo.swapFirst', first2);
+    swapPost({ swapPut: { v: 1, name: s.playerName, at: now, on: true, spare: spare.map((x) => clone(x)), want, seen } });
+    advSet('swapPut', true);
+    const nWant = Object.values(want).reduce((p, q) => p + q.length, 0);
+    SWAP_INFO = partners.length
+      ? `${partners.map((b) => b.name).join(', ')} ${partners.length > 1 ? 'are' : 'is'} on · ${spare.length} spare piece(s) offered · asking for ${nWant} of theirs`
+      : 'No other account on this PC has the switch on yet';
+    if (sent.length) parts.push('Item swap: mailed ' + sent.join(' · '));
+    if (got.length) parts.push('Item swap: collected ' + got.join(' · '));
+    if (errs.length) parts.push('Item swap skipped: ' + [...new Set(errs)].join(' · '));
+  }
+
   // Game settings that work against the optimizer, put right (command `setting`, the same one the game's menu sends):
   //  - Sell materials: the game sells every map's materials but the newest one's; the forge needs the older ones for
   //    elevation (current tier or the one before) and the Workshop trades them. Off.
@@ -7992,7 +8132,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), bm: () => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
