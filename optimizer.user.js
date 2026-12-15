@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.82
+// @version      3.101.83
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.82'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.83'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -444,7 +444,9 @@
   const WORKER_CHECKS = [
     ['refine chances', /\[1,1,1,1,1,\.85,\.75,\.65,\.55,\.45,\.35,\.3,\.25,\.2,\.16,\.13,\.11,\.09,\.07,\.05\]/],
     ['refine only loses a level from +7', /\.refine>=7&&\([\w$]+\.refine=Math\.max\(0,[\w$]+\.refine-1\)\)/],
-    ['refine cost', /Math\.max\(5,Math\.round\(10\*\(e\.refine\+1\)\*[\w$]+\(e\.refine\)\*[\w$]+\(t\.reqLevel\)\)\)/],
+    // since 12/15 18h a 3rd factor: 1 + 0.5 per refine level above +9
+    ['refine cost', /Math\.max\(5,Math\.round\(10\*\(e\.refine\+1\)\*[\w$]+\(e\.refine\)\*[\w$]+\(e\.refine\)\*[\w$]+\(t\.reqLevel\)\)\)/],
+    ['refine cost (above +9)', /=e=>1\+\.5\*Math\.max\(0,e-9\)/],
     ['refine cost (curve)', /=e=>1\+(?:\.04|[\w$]+)\*Math\.max\(0,e-3\)(?:\*\*2|\*Math\.max\(0,e-3\))/], // since 12/15 written a*a with .04 in its own constant
     ['ascension cost', /Math\.round\(400\*n\*n\*[\w$]+\(t\.reqLevel\)\)/],
     ['ore price', /let r=60\*t;return n\.gold<r/],
@@ -452,8 +454,12 @@
     ['transfer rule', /=\[1,2\.5,2\.5,4,2\.5,3,3\];function [\w$]+\(e,t\)\{let n=1;for\(let r=e\.rarity\+1;r<=t\.rarity;r\+\+\)n\/=[\w$]+\[r\]\?\?3;return n\}[\s\S]{0,300}?\{let r=n\*[\w$]+\(e,t\),i=Math\.max\(t\.stars\?\?0,[\w$]+\([\w$]+,r\*[\w$]+\(e\.stars\?\?0\),10\)\),a=Math\.max\(t\.refine,Math\.min\(10\+i,[\w$]+\([\w$]+,n\*[\w$]+\(e\.refine\),20\)\)\);return\{\.\.\.t,stars:i,refine:a,effects:\[\.\.\.t\.effects\?\?\[\]\]\}/],
     // …and only from an item of the same map as the new one or later (itemMap), never a Unique one (xferOk)
     // since 12/15 the checks return codes (same order: unique, class, rarity, then the source map must be >= the target's)
-    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/;function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}[\s\S]{0,4000}?if\([\w$]+\[e\.defId\]\?\.unique\|\|[\w$]+\[t\.defId\]\?\.unique\)return\{code:`unique`\}[\s\S]{0,300}?if\(t\.rarity<=e\.rarity\)return\{code:`rarity`\};let i=[\w$]+\(e\.defId\),a=[\w$]+\(t\.defId\);if\(i<a\)return\{code:`map`/],
-    ['reforge cost', /dust:Math\.round\(6\*\(1\+t\.reqLevel\/6\)\*\(1\+e\.rarity\)\),gold:Math\.round\(40\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\)\)/],
+    ['transfer map rule', /=\/\^mapa\(\\d\+\)_\(\.\+\)\$\/;function [\w$]+\(e\)\{let t=[\w$]+\.exec\(e\);if\(t\)return Number\(t\[1\]\)-1;let n=[\w$]+\[e\];return n\?\.setId\?n\.mapIdx\?\?\(n\.tier\?\?0\)\*5\+1:Math\.max\(0,Math\.floor\(\(\(n\?\.reqLevel\?\?1\)-1\)\/5\)\)\}/],
+    // (the checks moved far from the map function on 12/15 18h: checked on their own)
+    ['transfer check order', /if\([\w$]+\[e\.defId\]\?\.unique\|\|[\w$]+\[t\.defId\]\?\.unique\)return\{code:`unique`\}[\s\S]{0,300}?if\(t\.rarity<=e\.rarity\)return\{code:`rarity`\};let i=[\w$]+\(e\.defId\),a=[\w$]+\(t\.defId\);if\(i<a\)return\{code:`map`/],
+    // the optimizer reads the cost from the game's own function (hook lJ); since 12/15 18h gold has a level term and a
+    // ×3-per-locked-affix factor (no locks used)
+    ['reforge cost', /r=40\*\(1\+n\.reqLevel\/10\)\*\(1\+e\.rarity\),i=250\*\([\w$]+\(n\.reqLevel\)-1\)\*\([\w$]+\[e\.rarity\]\?\?1\);return\{dust:Math\.round\(6\*\(1\+n\.reqLevel\/6\)\*\(1\+e\.rarity\)\),gold:Math\.round\(r\+i\)\*[\w$]+\(t\)\}/],
     ['boss simulation', /function [\w$]+\(e,t,n\)\{let r=new [\w$]+\(e,t,n,!0\);for\(;;\)\{let e=r\.step\(\);if\(e\)return e\}\}/],
     ['protected refine Dust cost', /return Math\.round\(4\*n\*n\*\(1\+t\.reqLevel\/10\)\*\(1\+e\.rarity\*\.5\)\)\}const [\w$]+=e=>\([\w$]+\[e\.refine\]\?\?0\)<1/],
     ['point reset cost', /return`Nenhum ponto gasto`;let i=[\w$]+\(r\.baseLevel\)/],
@@ -756,7 +762,8 @@
       return m[0];
     };
     const names = {
-      X5: pick(/function ([\w$]+)\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}var [\w$]+=\{attack:1,aspd:/g, 'hero stats')[1],
+      // the only function of this shape (since 12/15 18h it's no longer followed by the {attack:1,aspd:…} weights)
+      X5: pick(/function ([\w$]+)\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}/g, 'hero stats')[1],
       F: pick(/([\w$]+)=\{archer:\{id:`archer`/g, 'classes')[1],
       SK: pick(/([\w$]+)=\{golpe_pesado:\{id:`golpe_pesado`/g, 'skills')[1],
       SUM: pick(/([\w$]+)=\{matilha:`stone-wolf`/g, 'summons')[1],
@@ -777,7 +784,8 @@
     names.lt = pick(/function [\w$]+\(e,t\)\{return Math\.max\(0,([\w$]+)\(e\)\)\*5\+t\}/g, 'map index')[1];
     names.jn = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\(e\),n=[\w$]+\(e\)\?\[t\.exclusive,\.\.\.t\.skills\]/g, 'hero skills')[1];
     names.tx = pick(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\(e,t\),r=Math\.max\(1,Math\.round\(n\*/g, 'reforge (line range)')[1];
-    names.lJ = pick(/function ([\w$]+)\(e\)\{let t=[\w$]+\[e\.defId\];return\{dust:Math\.round\(6\*/g, 'reforge (cost)')[1];
+    // since 12/15 18h a 2nd argument: how many affixes are locked (×3 gold each, default 0 = none: what the optimizer does)
+    names.lJ = pick(/function ([\w$]+)\(e(?:,t=0)?\)\{let [\w$]+=[\w$]+\[e\.defId\][^{}]{0,200}?return\{dust:Math\.round\(6\*/g, 'reforge (cost)')[1];
     names.Fn = pick(/function ([\w$]+)\(e\)\{let t=Math\.floor\(e\.baseLevel\/2\)\+2\*e\.rarity;/g, 'skill points')[1];
     // optional: the game's tactics clean-up (drops skills that aren't equipped); tactics fall back without it
     // the game's tactics clean-up (keeps only equipped skills in the order). Since the Dec 2026 update it takes
@@ -1485,7 +1493,8 @@
 
   // --------------------------------------------- forge: refine, ★ and elevate
   const bnF = (lvl) => 1.055 ** Math.max(0, lvl - 1);
-  const refineCost = (it, B) => Math.max(5, Math.round(10 * ((it.refine || 0) + 1) * (1 + 0.04 * Math.max(0, (it.refine || 0) - 3) ** 2) * bnF(B[it.base || it.defId].reqLevel)));
+  // the game's refine gold cost; since 12/15 18h refines from +10 on cost (1 + 0.5 per level above +9) times more
+  const refineCost = (it, B) => Math.max(5, Math.round(10 * ((it.refine || 0) + 1) * (1 + 0.04 * Math.max(0, (it.refine || 0) - 3) ** 2) * (1 + 0.5 * Math.max(0, (it.refine || 0) - 9)) * bnF(B[it.base || it.defId].reqLevel)));
   const ASC_CH = [1, 1, 1, 0.85, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]; // the game's ★ success chances (from ★0)
   const isWeaponItem = (it) => !!it && GAME.B[it.base || it.defId] && GAME.B[it.base || it.defId].slot === 'weapon';
   const starCapOf = (it) => isWeaponItem(it) ? CFG.forgeMaxStarsWeapon : CFG.forgeMaxStars;
@@ -1892,7 +1901,7 @@
     return Math.max(0, Math.floor(((d && d.reqLevel != null ? d.reqLevel : 1) - 1) / 5));
   };
   const xferOk = (a, b) => { const da = GAME.B[a.defId], db = GAME.B[b.defId];
-    return !(da && da.unique) && !(db && db.unique) && itemMap(a.defId) >= itemMap(b.defId); };
+    return !(da && da.unique) && !(db && db.unique) && !a.ascendOffer && !b.ascendOffer && itemMap(a.defId) >= itemMap(b.defId); }; // the game refuses an item with a ★ offer pending
   /** Best transfer, looking ahead (the team after the forge, with and without the transfer). */
   async function planTransfer(save, roles, focus) {
     const d = await runGenAsync((clk) => planTransferDeepGen(clk, save, roles, focus)); // pauses every few ms (one pass took ~300 ms)
@@ -5591,7 +5600,9 @@
       if (topR > 0) {
         // fragment pairing: whoever needs one now (fragNeeds, not the fragment-days switch you turned off)
         const near = r5.filter((r) => rh(r) >= topR * 0.9), fragNear = fragNeeds(save).length ? near.filter((r) => fragOk(save, r.map, 5)) : [];
-        const pk = (fragNear.length ? fragNear : near).sort((a, b) => bal(b) - bal(a))[0], left = 2 - runesToday(save);
+        // already on a rune spot within the 10%: it stays (two spots that close only swap places by sim noise, a trip each round)
+        const stay = (fragNear.length ? fragNear : near).find((r) => r.map === cur.map && r.stage === cur.stage);
+        const pk = stay || (fragNear.length ? fragNear : near).sort((a, b) => bal(b) - bal(a))[0], left = 2 - runesToday(save);
         best = { ...pk, runePick: true, runeH: rh(pk), left, runeMin: Math.round(left / rh(pk) * 60), xpLoss: pool[0] ? Math.max(0, 1 - pk.xph / pool[0].xph) : 0,
           fragToo: fragNear.includes(pk), farm: { map: best.map, stage: best.stage } };
         advSet('runeNone', '');
