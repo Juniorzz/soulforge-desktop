@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.104
+// @version      3.101.105
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.104'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.105'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -7802,7 +7802,8 @@
           if (!pk.cur) { snapParty('the World Boss'); say(`World Boss party: ${pk.names.join(', ')}…`); await applyParty(pk.f, say); await apply({ changes: gearChanges(pk.vs) }, say); swapped = true; }
           const n0 = parts.length;
           await runWorldBoss(parts, say, pk.order);
-          if (parts.length > n0) parts[n0] += ` (${pk.names.join(', ')}; sims ${Math.round(pk.dmg).toLocaleString('en-US')} a fight, ${pk.deaths.toFixed(1)} deaths${pk.order ? ', breaks ' + pk.order.join(' → ') : ''})`;
+          // (a lineup the sims couldn't score has no numbers: just its names; this line must never turn fights won into "skipped")
+          if (parts.length > n0) parts[n0] += ` (${pk.names.join(', ')}${Number.isFinite(pk.dmg) ? `; sims ${Math.round(pk.dmg).toLocaleString('en-US')} a fight` : ''}${Number.isFinite(pk.deaths) ? `, ${pk.deaths.toFixed(1)} deaths` : ''}${pk.order ? ', breaks ' + pk.order.join(' → ') : ''})`;
         } catch (e) { parts.push('World Boss skipped: ' + gameMsg(e.message)); advSet('wbNext', Date.now() + 2 * 3600e3); }
         if (swapped && !liveSave().dungeon) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); } catch (_) { /* the next cycle puts it back */ } } }
       };
