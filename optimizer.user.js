@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.89
+// @version      3.101.92
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.89'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.92'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2699,7 +2699,24 @@
   #sfo .seg button:focus-visible{outline:2px solid var(--sf-accent);outline-offset:-2px}
   #sfo.tight{gap:6px;padding:10px 12px}#sfo.tight .card{padding:7px 10px}#sfo.tight .sw{padding:4px 0}#sfo.tight .hr{padding:3px 0}
   #sfo.tight .b{padding:7px 11px}#sfo.tight .tabs button{min-height:30px}#sfo.tight .ch{margin-bottom:3px}
-  #sfo .st::before{content:"";flex:none;width:8px;height:8px;background:var(--sf-accent)}`;
+  #sfo .st::before{content:"";flex:none;width:8px;height:8px;background:var(--sf-accent)}
+  #sfo .st{cursor:pointer}#sfo .st:not(.full):not(:empty){display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #sfo .st:not(.full)::before{display:inline-block;margin-right:8px;vertical-align:1px}
+  /* folded switch groups: chips with a dot (green = on); the switches open below */
+  #sfo .sets>summary{list-style:none;display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;padding:1px 0}
+  #sfo .sets>summary::-webkit-details-marker{display:none}
+  #sfo .sets>summary:focus-visible{outline:2px solid var(--sf-accent);outline-offset:2px}
+  #sfo .sets .chips{display:flex;flex-wrap:wrap;gap:5px;flex:1;min-width:0}
+  #sfo .sets .chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:800;color:var(--sf-faint);padding:2px 7px;border:1px solid var(--sf-line);white-space:nowrap}
+  #sfo .sets .chip::before{content:"";width:6px;height:6px;background:var(--sf-faint)}
+  #sfo .sets .chip.on{color:var(--sf-text)}#sfo .sets .chip.on::before{background:var(--sf-good)}
+  #sfo .sets>summary:hover .chip{border-color:color-mix(in srgb,var(--sf-accent) 50%,var(--sf-line))}
+  #sfo .sets .chev{color:var(--sf-accent);display:inline-flex;transition:transform .15s}#sfo .sets[open] .chev{transform:rotate(180deg)}
+  #sfo .sets[open]>summary{padding-bottom:4px;border-bottom:1px solid #ffffff0f}
+  /* party slots: three dropdowns in one row */
+  #sfo .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  #sfo .slots label{display:flex;flex-direction:column;gap:3px;font-size:11.5px;font-weight:800;color:var(--sf-muted)}
+  #sfo .slots select{width:100%}`;
   const style = document.createElement('style');
   // hidden until you're signed in and the game has loaded your save (sign-in screen, loading screen: nothing shows)
   style.textContent = css + '\nhtml:not(.sfo-in) #sfo-btn,html:not(.sfo-in) #sfo-rbtn,html:not(.sfo-in) #sfo-tac,html:not(.sfo-in) #sfo,html:not(.sfo-in) #sfo-note{display:none!important}';
@@ -2969,7 +2986,7 @@
   setInterval(paintStat, 15000);
   // while something runs, the line updates every second (the time left, the time spent); idle, every 15 s
   setInterval(() => { if (NOW.text && Date.now() - NOW.at < 10 * 60 * 1000 && (BUSY || (typeof ADV_RUNNING !== 'undefined' && ADV_RUNNING))) paintStat(); }, 1000);  
-  const setStatus = (t, f, d) => { const el = box.querySelector('.st'); if (el) el.textContent = d ? t + ' · ' + d : t; doing(t, f, d); };
+  const setStatus = (t, f, d) => { const el = box.querySelector('.st'); if (el) { el.textContent = d ? t + ' · ' + d : t; el.title = el.textContent + '\nClick: show it all / one line'; } doing(t, f, d); };
   // Notices: one themed card (the panel's frame and colours), fades in, fades out on its own (longer for longer
   // text), stays while the mouse is over it, × or click to close. A newer notice replaces the older one.
   {
@@ -3055,6 +3072,19 @@
   const sw = (key, title, sub, on, disabled) => `<label class="sw${disabled ? ' off' : ''}"><span class="t"><b>${title}</b><span class="opt2">${sub}</span></span>`
     + `<input type="checkbox" class="tg" role="switch" data-sw="${key}"${on ? ' checked' : ''}${disabled ? ' disabled' : ''}></label>`;
 
+  /** A group of switches folded into one row of chips (green dot = on); click it to change them. Open state remembered. */
+  const setsBox = (id, items) => { // items: [key, title, sub, on, disabled, short]
+    const open = !!(lsGet('sfo.setsOpen', {})[id]);
+    const chips = items.map(([, ti, , on, dis, sh]) => `<span class="chip${on && !dis ? ' on' : ''}">${esc(sh || ti)}</span>`).join('');
+    return `<details class="sets" data-sets="${esc(id)}"${open ? ' open' : ''}><summary title="Show or hide these switches" aria-label="${esc(items.map((i) => `${i[5] || i[1]} ${i[3] && !i[4] ? 'on' : 'off'}`).join(', '))}">`
+      + `<span class="chips">${chips}</span><span class="chev">${ic('chevronDown')}</span></summary>${items.map(([k, ti, s, on, dis]) => sw(k, ti, s, on, dis)).join('')}</details>`;
+  };
+  // (one listener each on the panel: open state saved, chips follow their switch at once)
+  box.addEventListener('toggle', (e) => { const d = e.target; if (!d.matches || !d.matches('details[data-sets]')) return; const o = lsGet('sfo.setsOpen', {}); if (!!o[d.dataset.sets] === d.open) return; o[d.dataset.sets] = d.open; lsSet('sfo.setsOpen', o); render(); fitPanel(); }, true); // re-fit: a closed group gives its room back to the lists
+  box.addEventListener('change', (e) => { const d = e.target.closest && e.target.closest('details.sets'); if (!d || !e.target.matches('input[data-sw]')) return; const c = d.querySelectorAll('.chip')[[...d.querySelectorAll('input[data-sw]')].indexOf(e.target)]; if (c) c.classList.toggle('on', e.target.checked && !e.target.disabled); });
+  // the status line: one line (hover for all of it); a click shows it whole
+  box.addEventListener('click', (e) => { const s = e.target.closest && e.target.closest('.st'); if (s) { s.classList.toggle('full'); fitPanel(); } });
+
   function render(refit) {
     const S = store();
     if (!S || !S.getState().save) { box.innerHTML = `<div class="hd"><h3>${ICON_SWORDS}Optimizer</h3></div><p class="lead">Waiting for the game to load…</p>`; return; }
@@ -3072,7 +3102,8 @@
       + `<span class="pill${autos.length ? ' on' : ''}" title="Automatic: ${autos.length ? autos.join(', ') : 'nothing'}">${autos.length ? 'Auto · ' + autos.join(' · ') : 'Auto off'}</span>`
       + `<button class="x" data-act="x" title="Close" aria-label="Close">${ICON_X}</button></div>`
       + (GAME_RISK ? `<div class="card warn"><div class="ch"><b>${ic('alert')} The game changed</b></div><div class="muted">${esc(GAME_RISK)}. The automatic forge is stopped; update the script before using the forge.</div></div>` : '')
-      + (() => { // Souls and market buys: one summary line on top, always visible; click it for the sliders (remembered)
+    // Souls and market buys: the Market tab's settings (a summary line; click it for the sliders, remembered)
+    const soulsHtml = (() => {
         const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0, f0 = fragSoulsMax();
         const sum = `${v ? `${v.toLocaleString('en-US')} a day, up to ${Math.min(v, upSoulsMax()).toLocaleString('en-US')} each` : 'never'} · fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'} · min gain ${Math.round(bmMinGain(false) * 100)}% / ${Math.round(bmMinGain(true) * 100)}%`;
         return `<details class="soulsbar" data-soulsbox${lsGet('sfo.soulsOpen', false) ? ' open' : ''}>`
@@ -3099,8 +3130,8 @@
             + `<input type="number" min="1" max="100" step="1" value="${Math.round(bmMinGain(so) * 100)}" data-gain="${k}" aria-label="${label} (%)" style="width:52px;text-align:right">%`
             + `<button class="b" data-gstep="${k}" data-d="5" title="5% more" aria-label="${label}: 5% more" style="padding:2px 8px">+5%</button></span></div>`).join('')
           + `<div class="muted" style="font-size:12px">The market buys only pieces that make the party at least this much stronger, weapons first.</div></div></details>`;
-      })()
-      + `<div class="tabs" role="tablist">${T('eq', 'shield', 'Gear')}${T('gr', 'sparkles', 'Grow')}${T('pt', 'users', 'Party')}${T('bs', 'crown', 'Boss')}${T('fm', 'trend', 'Farm')}${T('bm', 'cart', 'Market')}${T('sl', 'coins', 'Sell')}</div>`;
+      })();
+    html += `<div class="tabs" role="tablist">${T('eq', 'shield', 'Gear')}${T('gr', 'sparkles', 'Grow')}${T('pt', 'users', 'Party')}${T('bs', 'crown', 'Boss')}${T('fm', 'trend', 'Farm')}${T('bm', 'cart', 'Market')}${T('sl', 'coins', 'Sell')}</div>`;
 
     // ---- Gear
     html += `<div ${P('eq')}>
@@ -3130,16 +3161,17 @@
     const G = (id, label) => `<button data-gv="${id}" class="${gv === id ? 'on' : ''}" aria-pressed="${gv === id}">${label}</button>`;
     html += `<div ${P('gr')}>
       <div class="card"><div class="ch"><b>Advisor</b><span>${lastRun ? 'checked ' + ago(lastRun) : 'not checked yet'}</span></div>
-        ${sw('advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true))}
-        ${sw('advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true))}
-        ${sw('advwheel', 'Free Forge Wheel spin', "Takes the Forge Wheel's free spin once a day (at the Camp or in town). Never the gold or Souls spins; an egg or hero chest it gives waits for you", advCfg('wheelFree', true))}
-        ${sw('advmailswap', 'Swap items between my accounts', 'Spare gear this account can never use is mailed to your other accounts on this PC whose team it raises; pieces they send are collected and equipped. Turn it on in each account', advCfg('mailSwap', false))}
+        ${setsBox('adv', [
+          ['advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true), false, 'Stronger party'],
+          ['advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true), false, 'Daily quests'],
+          ['advwheel', 'Free Forge Wheel spin', "Takes the Forge Wheel's free spin once a day (at the Camp or in town). Never the gold or Souls spins; an egg or hero chest it gives waits for you", advCfg('wheelFree', true), false, 'Free spin'],
+          ['advmailswap', 'Swap items between my accounts', 'Spare gear this account can never use is mailed to your other accounts on this PC whose team it raises; pieces they send are collected and equipped. Turn it on in each account', advCfg('mailSwap', false), false, 'Item swap']])}
         ${advCfg('mailSwap', false) && SWAP_INFO ? `<p class="lead opt" style="margin-top:4px">${esc(SWAP_INFO)}</p>` : ''}
         ${(() => { const ql = questList(save); if (!ql.length) return ''; const on = advCfg('quest', null);
           return `<div class="log opt" style="margin-top:6px"><div><b>Daily quests ${ql.filter((q) => q.done).length}/${ql.length}</b></div>${ql.map((q) =>
             `<div title="${esc(q.how)}">${q.done ? '✓' : '○'} ${esc(q.title)} · ${q.have.toLocaleString('en-US')}/${q.target.toLocaleString('en-US')}${q.done ? '' : on && on.id === q.id ? ` · <span class="up">on it: ${esc(mapName(on.map))} ${on.stage}, ~${on.min} min</span>` : ` · ${esc(q.how)}`}</div>`).join('')}</div>`; })()}
         <div class="acts" style="margin-top:8px"><button class="b pri" data-act="adv">${ic('play')}Check now</button><span class="hint">About 2–8 min</span></div>
-        ${rep ? `<p class="lead opt" style="margin-top:8px">Last ${Math.round(rep.hrs)} h: ${rep.gold >= 0 ? '+' : ''}${rep.gold.toLocaleString('en-US')} gold · ${rep.lv >= 0 ? '+' : ''}${rep.lv} levels${rep.team != null ? ` · team ${rep.team >= 0 ? '+' : ''}${rep.team.toFixed(1)}%` : ''}</p>` : ''}</div>
+        ${rep ? `<p class="lead opt" style="margin-top:8px" title="Team strength: the optimizer's score of the party (damage per second, survival, healing, and the XP and drop bonuses while hunting), each hero in their best gear. +100% = twice as strong.">Last ${Math.round(rep.hrs)} h: ${rep.gold >= 0 ? '+' : ''}${rep.gold.toLocaleString('en-US')} gold · ${rep.lv >= 0 ? '+' : ''}${rep.lv} levels${rep.team != null ? ` · team strength ${rep.team >= 0 ? '+' : ''}${rep.team.toFixed(1)}%` : ''}</p>` : ''}</div>
       <div class="seg">${G('map', 'Map')}${G('dg', 'Dungeons')}${G('fuse', 'Fusion')}${G('level', 'Level')}${G('trait', 'Traits')}</div>
       <div class="advres"></div></div>`;
 
@@ -3148,12 +3180,13 @@
       <p class="lead">Tests every lineup from your party and ${(save.roster || []).length} stored heroes, all at your party's level.
         ${info("Rarity, extra skill points and unlocked skills all count. Gear is re-fitted for each lineup, then the best are checked in simulated hunts and boss fights. With the automatic switch on, the Advisor (Grow tab) swaps lineups for you; the Undo button on the Gear tab puts the last one back.")}</p>
       <div class="card">
-        ${sw('advswap', 'Swap lineups automatically', 'Uses a stronger lineup once it is ready, and brings in heroes worth leveling (spare heroes give them XP first)', advCfg('swap', true))}
-        ${sw('partyroles', 'At most one tank and one healer', 'Never two of either, unless your party roles below ask for them', lsGet('sfOtim.partyKeepRoles', true))}
-        ${sw('partyweapon', 'What-if: refined weapon', "New heroes get a weapon refined like the one they replace (refines can't move between classes)", lsGet('sfOtim.partyEqualWeapon', false))}
+        ${setsBox('party', [
+          ['advswap', 'Swap lineups automatically', 'Uses a stronger lineup once it is ready, and brings in heroes worth leveling (spare heroes give them XP first)', advCfg('swap', true), false, 'Auto swap'],
+          ['partyroles', 'At most one tank and one healer', 'Never two of either, unless your party roles below ask for them', lsGet('sfOtim.partyKeepRoles', true), false, '1 tank, 1 healer'],
+          ['partyweapon', 'What-if: refined weapon', "New heroes get a weapon refined like the one they replace (refines can't move between classes)", lsGet('sfOtim.partyEqualWeapon', false), false, 'Refined weapon']])}
         <div class="acts" style="margin-top:8px"><button class="b pri" data-act="pt">${ic('play')}Plan party</button><span class="hint">About 1–3 min</span></div></div>
       <div class="card"><div class="ch"><b>Party roles</b><span>${partyTemplate() ? 'your rule' : 'all Auto: the trainer decides'} ${info('Pick what each slot must be, for example Tank + Healer + DPS, or Tank + 2 DPS. Auto takes anyone. The trainer only uses lineups with these roles and swaps to one if the party lacks them, bringing in at most one low-level hero at a time. With all Auto, your best tank and healer (when not in the party) level up to ' + CFG.supportBehind + ' levels below your lowest DPS, and closer when content needs them.')}</span></div>
-        ${[0, 1, 2].map((i) => { const tp = lsGet(TPL_KEY, null) || []; const v = tp[i] || 'any'; return `<div class="hr"><div class="n"><b>Slot ${i + 1}</b></div><select data-tpl="${i}" aria-label="Party slot ${i + 1} role">${Object.entries(TPL_NAME).map(([k, nm]) => `<option value="${k}"${k === v ? ' selected' : ''}>${nm}</option>`).join('')}</select></div>`; }).join('')}</div>
+        <div class="slots">${[0, 1, 2].map((i) => { const tp = lsGet(TPL_KEY, null) || []; const v = tp[i] || 'any'; return `<label><span>Slot ${i + 1}</span><select data-tpl="${i}" aria-label="Party slot ${i + 1} role">${Object.entries(TPL_NAME).map(([k, nm]) => `<option value="${k}"${k === v ? ' selected' : ''}>${nm}</option>`).join('')}</select></label>`; }).join('')}</div></div>
       <div class="partyres"></div></div>`;
 
     // ---- Boss
@@ -3172,7 +3205,8 @@
 
     // ---- Market
     html += `<div ${P('bm')}>
-      <p class="lead">Checks Mara's Black Market for items that make the team stronger. It buys them on its own within the Souls settings on top (minimum gain, Souls a day).</p>
+      <p class="lead opt">Checks Mara's Black Market for items that make the team stronger. It buys them on its own within these Souls settings (minimum gain, Souls a day).</p>
+      ${soulsHtml}
       <div class="card">${sw('bmauto', `Scan every ${CFG.bmEverySec / 60} min`, 'Shows a small popup when it finds an upgrade', lsGet('sfOtim.bmAuto', true))}
         <div class="acts" style="margin-top:8px"><button class="b pri" data-act="bm">${ic('refresh')}Scan now</button></div></div>
       <div class="bmres"></div></div>`;
@@ -8197,7 +8231,8 @@
     worldBoss: ['World Boss', 'Uses every ticket (2 a day, up to 6 banked) with the strongest ready party, then the farming party goes back'],
     chores: ['Daily chores', 'Free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Souls only for cheap market upgrades'],
   };
-  const advHead = (k) => (k && ADV_SW[k] ? `<div class="card">${sw('adv:' + k, ADV_SW[k][0], ADV_SW[k][1], advCfg(k, true), !advCfg('on', true))}</div>` : '');
+  const ADV_SHORT = { travel: 'Auto-travel', runes: 'Runes first', chestFarm: 'Hero chests', dungeons: 'Dungeons', fuse: 'Auto fuse', traits: 'Trait Scrolls', worldBoss: 'World Boss', chores: 'Chores' };
+  const advHead = (...ks) => { ks = ks.filter((k) => k && ADV_SW[k]); return ks.length ? `<div class="card">${setsBox('v:' + ks.join('+'), ks.map((k) => ['adv:' + k, ADV_SW[k][0], ADV_SW[k][1], advCfg(k, true), !advCfg('on', true), ADV_SHORT[k]]))}</div>` : ''; };
   const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
   const advEmpty = () => '<p class="lead">Not checked yet: click Check now.</p>';
   const bindAdvSw = (root) => root.querySelectorAll('[data-sw^="adv:"]').forEach((el) => { el.onchange = () => advSet(el.dataset.sw.slice(4), el.checked); });
@@ -8207,11 +8242,11 @@
   }
   function renderTravel() {
     const out = box.querySelector('.advres'); if (!out) return;
-    if (!TRAVEL) { out.innerHTML = advHead('travel') + advHead('runes') + advHead('chestFarm') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
+    if (!TRAVEL) { out.innerHTML = advHead('travel', 'runes', 'chestFarm') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
     const T = TRAVEL, pg = pager('travel', T.rows.length, Math.max(3, PER - 2), renderTravel);
     const beat = T.boss.wins / Math.max(1, T.boss.runs) >= CFG.travelBossWin;
     const here = (r) => r.map === T.cur.map && r.stage === T.cur.stage;
-    out.innerHTML = advHead('travel') + advHead('runes') + advHead('chestFarm') + `<div class="card"><div class="ch"><b>Next boss: ${esc(mapName(T.frontier))} ${T.fStage}</b><span class="${beat ? 'up' : 'down'}">${T.boss.wins}/${T.boss.runs} wins</span></div>`
+    out.innerHTML = advHead('travel', 'runes', 'chestFarm') + `<div class="card"><div class="ch"><b>Next boss: ${esc(mapName(T.frontier))} ${T.fStage}</b><span class="${beat ? 'up' : 'down'}">${T.boss.wins}/${T.boss.runs} wins</span></div>`
       + '<div class="rows">' + T.rows.slice(pg.from, pg.to).map((r) => `<div class="r${here(r) ? ' cur' : ''}"><div class="m"><div>${esc(mapName(r.map))} ${r.stage}${here(r) ? ' · now' : ''}</div>`
         + `<div class="s">${Math.round(r.killsH)} monsters/h${r.wipes ? ` · <span class="down">wiped ${r.wipes}/${r.runs}</span>` : ''}</div></div><b title="XP/h per hero">${fmt(r.xph)}</b></div>`).join('')
       + `</div>${pg.html}</div>` + (T.action ? `<div class="verdict">${ic('sparkles')}<span>Go to ${esc(mapName(T.action.map))} ${T.action.stage}: ${esc(T.action.why)}.</span></div><div class="acts"><button class="b pri" data-go>${ic('play')}Go there</button></div>`
@@ -8223,8 +8258,8 @@
   }
   function renderDungeons() {
     const out = box.querySelector('.advres'); if (!out) return;
-    if (!DGN) { out.innerHTML = advHead('dungeons') + advHead('worldBoss') + advHead('chores') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
-    out.innerHTML = advHead('dungeons') + advHead('worldBoss') + advHead('chores') + '<div class="card"><div class="rows">' + DGN.rows.map((r) => {
+    if (!DGN) { out.innerHTML = advHead('dungeons', 'worldBoss', 'chores') + advEmpty(); bindAdvSw(out); fitPanel(); return; }
+    out.innerHTML = advHead('dungeons', 'worldBoss', 'chores') + '<div class="card"><div class="rows">' + DGN.rows.map((r) => {
       const state = !r.entries ? 'no runs left today' : r.pick ? `<span class="up">runs ${diffName(r.pick)}</span>` : 'no difficulty safe yet';
       const next = (r.trials || []).map(({ d, t }) => `${diffName(d)} ${t ? (t.err ? esc(t.err) : `${t.wins}/${t.runs}`) : '?'}`).join(' · ');
       return `<div class="r"><div class="m"><div title="${esc(r.blurb)}"><b>${esc(r.name)}</b> <span class="muted">· ${r.entries} left</span></div><div class="s">${[state, next].filter(Boolean).join(' · ')}</div></div></div>`;
