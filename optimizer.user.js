@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.108
+// @version      3.101.109
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.108'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.109'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -1179,7 +1179,9 @@
       for (let i = 0; i < H.length; i++) for (const s of SLOTS) if (eq[i][s] && eq[i][s].uid === uid) return i;
       return -1;
     };
-    const locked = (i, slot) => !active[i] || (slot === 'weapon' && eq[i].weapon && (H[i].traits || []).some((t) => t.id === 'apego'));
+    // (Attachment only stops the game's own "Equip best" from changing the weapon; a piece equipped by hand, as the
+    // optimizer does, goes on as usual, so that hero's weapon isn't frozen here: checked in the game's code Dec 16)
+    const locked = (i) => !active[i];
     const canUse = (i, item) => !req(H[i], item);
 
     const before = evalAll(stats);
@@ -1594,7 +1596,7 @@
       const items = allItems.map(vf);
       const holder = (uid) => { for (let i = 0; i < H.length; i++) for (const s of SLOTS) if (veq[i][s] && veq[i][s].uid === uid) return i; return -1; };
       const can = (i, it) => !req(H[i], it) && !req(H[i], realOf(it.uid));
-      const locked = (i, s) => !active[i] || (s === 'weapon' && veq[i].weapon && (H[i].traits || []).some((t) => t.id === 'apego'));
+      const locked = (i) => !active[i]; // Attachment doesn't freeze a weapon equipped by hand (see above)
       let ct = E.score(E.evalAll());
       for (let p = 0; p < CFG.maxPasses; p++) {
         let imp = false;
