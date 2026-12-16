@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.94
+// @version      3.101.95
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.94'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.95'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -243,8 +243,10 @@
     bmRepriceXDear: 0.95,
     bmRepriceMaxDear: 6, // …up to 6 times (about 26% lower in all)
     // your idea (Dec 15): Immortal, Arcane and Divine are rare. With no equal listed (and no earlier price), they start
-    // at this many times the game's reference value, then drop bmRareStep a day unsold, never below the reference value
-    bmRareStart: { 4: 3, 5: 4, 6: 5 },
+    // at this many times the game's reference value, then drop bmRareStep a day unsold, never below the reference value.
+    // Your prices on a Lv 66 weapon: Immortal 1,000, Arcane 3,000, Divine 7,500 Souls. An identical piece listed
+    // cheaper (any market scan) is undercut at once
+    bmRareStart: { 4: 20 / 3, 5: 6, 6: 5 },
     bmRareStep: 0.9,
     bmSwapX: 1.25,    // window full: a candidate worth 1.25x+ the cheapest listing of ours takes its slot
     soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
@@ -4941,8 +4943,9 @@
         const mem = comps.length ? null : priceHistory(it, cur);
         const rare = !comps.length && !mem && CFG.bmRareStart[it.rarity] ? CFG.bmRareStart[it.rarity] : 0; // nothing to go by: start high
         const raw = comps.length ? median(cp) * Math.sqrt(ref / median(comps.map(({ r }) => (cur === 'gold' ? r.gold : r.souls)))) * 0.95 : mem ? mem.median * 0.95 : ref * (rare || 1);
-        const price = Math.max(lo, Math.min(hi, Math.round(raw)));
-        est[cur] = { price, comps: comps.length, mem: mem && mem.n, lo, hi, pmin: Math.min(...cp), pmax: Math.max(...cp), rare, floor: rare ? Math.max(lo, Math.min(hi, Math.round(ref))) : 0 };
+        const top = rare ? Math.max(hi, Math.round(ref * rare)) : hi; // the high start may pass the usual 5x cap
+        const price = Math.max(lo, Math.min(top, Math.round(raw)));
+        est[cur] = { price, comps: comps.length, mem: mem && mem.n, lo, hi: top, pmin: Math.min(...cp), pmax: Math.max(...cp), rare, floor: rare ? Math.max(lo, Math.min(hi, Math.round(ref))) : 0 };
       }
       const cur = est.souls ? 'souls' : 'gold'; // always Souls when the item accepts Souls
       return { uid: it.uid, it, est, cur, price: (est[cur] || {}).price, on: false, val: v.gold, junk: xIds.has(it.uid) };
@@ -4971,7 +4974,7 @@
     let html = `<div class="card"><div class="ch"><b>${nOn} of ${SELL.rows.length} ticked</b><span>${SELL.free} of ${SELL.lim} slots free at Mara</span></div><div class="rows">`;
     SELL.rows.slice(pg.from, pg.to).forEach((r, j) => {
       const i = pg.from + j, e = r.est[r.cur];
-      const ref = e.rare ? `no equal listed: ${e.rare}× the game's reference value (${RARITY(r.it.rarity)}), 10% lower each day unsold` : !e.comps && e.mem ? `usually ${Math.round(r.price / 0.95).toLocaleString('en-US')} (${e.mem} earlier listings)` : e.comps ? `${e.comps} similar at ${e.pmin.toLocaleString('en-US')}–${e.pmax.toLocaleString('en-US')}` : "no similar listings: the game's reference value";
+      const ref = e.rare ? `no equal listed: ${+e.rare.toFixed(1)}× the game's reference value (${RARITY(r.it.rarity)}), 10% lower each day unsold` : !e.comps && e.mem ? `usually ${Math.round(r.price / 0.95).toLocaleString('en-US')} (${e.mem} earlier listings)` : e.comps ? `${e.comps} similar at ${e.pmin.toLocaleString('en-US')}–${e.pmax.toLocaleString('en-US')}` : "no similar listings: the game's reference value";
       html += `<div class="r"><input type="checkbox" class="tg" data-slon="${i}"${r.on ? ' checked' : ''} aria-label="Sell this item">`
         + `<div class="m"><div>${itemName(r.it)}</div><div class="s" title="${esc(ref)} · accepts ${e.lo.toLocaleString('en-US')}–${e.hi.toLocaleString('en-US')}">${esc(ref)}</div></div>`
         + `<input type="number" min="${e.lo}" max="${e.hi}" step="1" value="${r.price}" data-slp="${i}" style="width:84px" aria-label="Price">`
@@ -6496,11 +6499,14 @@
       // 1) stale listings: ours after CFG.bmRepriceH hours (repriced below), anyone's once expired (back to the bag)
       const again = new Map(); // uid -> lower price, same currency
       let back = 0, gone = 0;
-      for (const l of listings().filter((x) => x.item && !x.hero && ((ours.has(x.item.uid) && now - (x.listedAt || now) >= CFG.bmRepriceH * 3600e3) || (x.expiresAt && now >= x.expiresAt)))) {
+      const offs = bmOffers() || [];
+      for (const l of listings().filter((x) => x.item && !x.hero && ((ours.has(x.item.uid) && now - (x.listedAt || now) >= CFG.bmRepriceH * 3600e3) || (x.expiresAt && now >= x.expiresAt) || rareCut(x, offs) != null))) {
+        const cut = rareCut(l, offs);
         const res = await S.getState().send({ type: 'bmCancel', id: l.id });
         await sleep(500);
         if (res && res.error) continue;
         const uid = l.item.uid, n = (rp[uid] && rp[uid].n) || 0;
+        if (cut != null) { again.set(uid, { price: Math.max(1, Math.round(cut * 0.95)), cur: l.currency }); back++; continue; } // just under the identical one
         // Epic+ or expensive: small steps (and more of them), so a valuable piece isn't given away
         const dear = l.item.rarity >= CFG.bmDearRarity || bmVal(l.price, l.currency) >= CFG.bmDearGold;
         // Immortal+ (started high): 10% a day for as long as it takes; the reference value below is the floor
@@ -6868,7 +6874,9 @@
   // your rule (Dec 13): the last of a subclass may still be a partner when it's Legendary+ (so only ever in a fusion
   // Bond Runes protect: a failed roll keeps it, it's used up only when the fusion succeeds), Lv 1 with nothing invested,
   // and the "who has a use" check judged it at this rarity and found no use for it. Never a trait carrier
-  const spareLast = (h) => (h.rarity || 0) >= CFG.runeOnlyRarity && (h.baseLevel || 1) <= 1 && !invested(h)
+  // …and (Dec 15) a Lv 1 Epic too, with no Bond Runes needed: Epics are easy to get or fuse up again if the class turns
+  // out good. Its trait must not help the current lineup (trait carriers stay)
+  const spareLast = (h) => ((h.rarity || 0) >= CFG.runeOnlyRarity || h.rarity === 2) && (h.baseLevel || 1) <= 1 && !invested(h)
     && !!(USES && USES.judged && USES.judged[h.uid] === h.rarity && !USES.set.has(h.uid)) && !carrySet().has(h.uid);
   function consumeGuard(uids, runeProtected = false) {
     const s = liveSave(), roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])];
@@ -6879,7 +6887,7 @@
       if (guard.has(uid)) throw new Error(`kept ${h.name}: your best ${role === 'tank' ? 'tank' : 'healer'}`);
       if (recent.has(uid)) throw new Error(`kept ${h.name}: played in the party in the last ${CFG.recentPartyH} h`);
       if ((role === 'tank' || role === 'heal') && all.filter((x) => roleOf(x, roles) === role && !uids.includes(x.uid)).length === 0) throw new Error(`kept ${h.name}: your last ${role === 'tank' ? 'tank' : 'healer'}`);
-      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h)) && !(runeProtected && spareLast(h))) {
+      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h)) && !((runeProtected || h.rarity < CFG.runeOnlyRarity) && spareLast(h))) {
         const far = all.some((o) => !uids.includes(o.uid) && o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= h.rarity);
         throw new Error(far ? `kept ${h.name} (Lv ${h.baseLevel}): every other ${RARITY(h.rarity)}+ of their class is more than ${CFG.levelGap} levels lower` : `kept ${h.name}: the last ${RARITY(h.rarity)}+ of their class`);
       }
@@ -7093,9 +7101,11 @@
       // DPS and your best tank and healer first (a tie between them goes to the DPS), then from the lowest rarity up
       const pri = (h) => (isDps(h) || guard.has(h.uid) ? 1 : 0);
       for (const m of [...spare].sort((a, b) => pri(b) - pri(a) || isDps(b) - isDps(a) || a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
-        let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && hasTwin(save, p, new Set([m.uid]))); } catch (_) { continue; }
+        // (a last-of-its-subclass Lv 1 Epic with no use counts as spare: spareLast; Legendary+ ones wait for Bond Runes below)
+        const ok = (p, skip) => hasTwin(save, p, skip) || (p.rarity < CFG.runeOnlyRarity && spareLast(p));
+        let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && ok(p, new Set([m.uid]))); } catch (_) { continue; }
         // partners of one subclass can't use each other as the twin that stays
-        { const picked = []; for (const p of pool.sort((a, b) => a.baseLevel - b.baseLevel)) if (hasTwin(save, p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
+        { const picked = []; for (const p of pool.sort((a, b) => spareLast(a) - spareLast(b) || a.baseLevel - b.baseLevel)) if (ok(p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
         if (pool.length < 3) continue;
         const cost = GAME.fuseCost(m.rarity), need = m.rarity + 1;
         if (save.gold - cost < CFG.forgeReserve) break;
@@ -7160,8 +7170,16 @@
       team: from.team != null && last.team != null ? gainPct(last.team - from.team) : null };
   }
   const PRICE_LS = 'sfOtim.prices';
+  // the cheapest identical piece (same item and rarity, same currency) someone else lists below one of our Immortal+ listings
+  function rareCut(l, offers) {
+    if (!l || !l.item || !CFG.bmRareStart[l.item.rarity] || !new Set(lsGet('sfo.bmOurs', [])).has(l.item.uid)) return null;
+    const ps = (offers || []).filter((o) => o.item && o.item.uid !== l.item.uid && o.item.defId === l.item.defId && o.item.rarity === l.item.rarity && o.currency === l.currency && o.price < l.price).map((o) => o.price);
+    return ps.length ? Math.min(...ps) : null;
+  }
   function priceRecord() {
     const offers = bmOffers(); if (!offers || !offers.length) return;
+    // an identical piece undercuts one of ours: the next pass relists ours just below it (no waiting for the day's step)
+    if (((liveSave() || {}).blackMarket || {}).listings && liveSave().blackMarket.listings.some((l) => rareCut(l, offers) != null)) advSet('sellAt', 0);
     const P = lsGet(PRICE_LS, {}); const now = Date.now();
     for (const o of offers) {
       if (!o.item) continue;
