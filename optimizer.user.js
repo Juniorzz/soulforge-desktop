@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.103
+// @version      3.101.104
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.103'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.104'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -8019,16 +8019,20 @@
    *  { have, free (not bound), need, spare, want }. Needs the game's subclass list (the simulators). */
   async function fragState(s) {
     const sim = await loadSim(); if (!sim.subs || !sim.subs.size) return null;
-    const party = new Set(s.heroes.map((h) => h.uid)), uses = usesKeep(), carry = carrySet(), need = {};
+    // need: kept here (a hero not judged yet counts, so nothing is sold by mistake right after a reload); sure: only the
+    // heroes known to need one, which is all this account asks the others to mail (no letters for nothing)
+    const party = new Set(s.heroes.map((h) => h.uid)), uses = usesKeep(), known = new Set(USES ? USES.set : []), carry = carrySet(), need = {}, sure = {};
     for (const h of [...s.heroes, ...(s.roster || [])]) {
       if (h.evolved || !h.subclassId || !sim.subs.has(h.subclassId)) continue;
-      if (party.has(h.uid) || h.baseLevel >= 35 || h.rarity >= 3 || uses.has(h.uid) || carry.has(h.uid)) need['fragmento_' + h.subclassId] = (need['fragmento_' + h.subclassId] || 0) + 1;
+      const id = 'fragmento_' + h.subclassId, core = party.has(h.uid) || h.baseLevel >= 35 || h.rarity >= 3 || carry.has(h.uid);
+      if (core || uses.has(h.uid)) need[id] = (need[id] || 0) + 1;
+      if (core || known.has(h.uid)) sure[id] = (sure[id] || 0) + 1;
     }
     const out = {}, mats = s.materials || {}, bound = s.boundMaterials || {};
     const ids = new Set([...Object.keys(mats).filter((k) => k.startsWith('fragmento_') && sim.subs.has(k.slice(10))), ...Object.keys(need)]);
     for (const id of ids) {
       const have = mats[id] || 0, free = Math.max(0, have - (bound[id] || 0)), n = need[id] || 0;
-      out[id] = { have, free, need: n, spare: Math.min(free, Math.max(0, have - n)), want: Math.max(0, n - have) };
+      out[id] = { have, free, need: n, spare: Math.min(free, Math.max(0, have - n)), want: Math.max(0, (sure[id] || 0) - have) };
     }
     return out;
   }
