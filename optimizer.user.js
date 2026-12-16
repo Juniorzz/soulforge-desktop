@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.109
+// @version      3.101.110
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.109'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.110'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -7514,11 +7514,23 @@
     const heroBy = (u) => live.heroes.find((h) => h.uid === u) || (live.roster || []).find((h) => h.uid === u);
     // a tank or healer levels as the catch-up (your best one, below) or as a real upgrade: rarer than every other one of
     // that role you own (an Epic Lv 3 tank isn't worth restarting from when an Epic Lv 16 one is already leveling)
+    // your rule (Dec 16): never level a hero whose copy (same subclass, at least as rare and evolved alike) is already
+    // far ahead: same kit and stats, so only the traits differ, and a trait can be rerolled; the XP is better spent on
+    // the one already there. (A friend's Lv 1 Stormcaller was leveled to replace their Lv 93 one over a trait.)
+    const aheadCopy = (u) => { const n = heroBy(u); if (!n) return null;
+      return [...live.heroes, ...(live.roster || [])].filter((o) => o.uid !== u && o.subclassId === n.subclassId && (o.rarity || 0) >= (n.rarity || 0)
+        && (o.evolved || !n.evolved) && o.baseLevel > n.baseLevel + CFG.levelGap).sort((a, b) => b.baseLevel - a.baseLevel)[0] || null; };
     const levelWorth = (u) => {
-      const h = heroBy(u), R0 = loadRoles(); if (!h) return false;
+      const h = heroBy(u), R0 = loadRoles(); if (!h || aheadCopy(u)) return false;
       const r = roleOf(h, R0); if (r !== 'tank' && r !== 'heal') return true;
       return [...live.heroes, ...(live.roster || [])].every((x) => x.uid === u || roleOf(x, R0) !== r || (x.rarity || 0) < (h.rarity || 0));
     };
+    if (L && L.why !== 'roles' && L.why !== 'support' && aheadCopy(L.uid)) {
+      const o = aheadCopy(L.uid);
+      advSet('leveling', null);
+      parts.push(`${L.name} stops leveling: ${o.name} (Lv ${o.baseLevel}) is the same class and rarity and already far ahead, so it plays instead`);
+      L = null;
+    }
     if (L && L.why === 'future' && !levelWorth(L.uid)) {
       advSet('leveling', null);
       parts.push(`${L.name} no longer held in the party to level: not rarer than the ${roleOf(heroBy(L.uid) || {}, loadRoles()) === 'tank' ? 'tank' : 'healer'} you already have`);
