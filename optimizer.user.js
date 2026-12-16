@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.102
+// @version      3.101.103
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.102'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.103'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -232,6 +232,10 @@
     bmEveryH: 3,      // Mara: listings checked at most every 3 h (~6-15 s each time), sooner when the bag has under bmBagLow free slots
     bmBagLow: 30,
     swapMinGain: 0.005, // item swap between your accounts: a piece is asked for when it raises the team 0.5%+
+    // class fragments (your rule, Dec 16): spare ones go by mail to your other account when it's missing them, the
+    // rest (neither account will use them) are listed at Mara: start fragStartX x the game's value (200 Souls), 10% lower
+    // a day unsold, never under the game's value; an identical fragment listed cheaper is undercut at once
+    fragRef: 200, fragStartX: 5, fragStep: 0.9,
     swapMaxSpare: 80, // spare pieces offered at a time (the rarest first)
     swapEvalMax: 40, // other accounts' pieces judged per Advisor pass (each is a gear-optimizer run)
     swapHoldH: 6, // a spare piece waits this long for the other accounts to judge it before the cleanup may take it
@@ -3726,6 +3730,7 @@
     } catch (_) { /* carry on */ }
   };
   function simTurn(fn) { const run = async () => { await huntWhileThinking(); return fn(); }; const p = SIM_Q.then(run, run); SIM_Q = p.catch(() => {}); return p; }
+  let SUB_NAMES = null; // subclass id -> the game's name (from the simulators' copy of the combat code)
   async function loadSim() {
     if (SIM) return SIM;
     const main = document.querySelector('script[type="module"][src*="/assets/index-"]');
@@ -3876,7 +3881,10 @@
     // one lineup in one call, its save carried along: no other plan's setSave can swap it mid-run (lineups run in parallel)
     let wbK = 0;
     const wbPlan = wbCode ? (boss, sv, orders, seeds) => calls[wbK++ % calls.length](`self.__sfoWBPlan(${JSON.stringify(boss)},${JSON.stringify(sv)},${JSON.stringify(orders)},${JSON.stringify(seeds)})`, 600000) : null;
-    SIM = { call: calls[0], calls, run, setSave, farmMany, daily, dgDefs, depths, wb, wbParts, wbPlan, n: calls.length, scoreGame, scoreReady: null };
+    // the game's subclasses (a class fragment is fragmento_<subclass>; boss trophies like fragmento_desencaixado aren't)
+    const subs = new Map([...src.matchAll(/([a-z_]+):\{id:`([a-z_]+)`,classId:`[a-z_]+`,name:`([^`]+)`/g)].filter((m) => m[1] === m[2]).map((m) => [m[1], m[3]]));
+    SUB_NAMES = subs;
+    SIM = { call: calls[0], calls, run, setSave, farmMany, daily, dgDefs, depths, wb, wbParts, wbPlan, n: calls.length, scoreGame, scoreReady: null, subs };
     return SIM;
   }
   // distributions of T points among the skills (step s; the last one takes the rest), plus the current one
@@ -4723,6 +4731,7 @@
    * The next Advisor pass runs the Trial.
    */
   let FRAG_BUYING = false;
+  const fragName = (id) => { const sub = String(id).replace(/^fragmento_/, ''), n = SUB_NAMES && SUB_NAMES.get(sub); return (n ? tr(n) : sub) + ' fragment'; };
   const fragOffers = () => (bmOffers() || []).filter((o) => o.material && /^fragmento_/.test(o.material.id) && o.material.id !== 'fragmento_de_brasa');
   function fragBuyers(s) {
     const all = [...s.heroes, ...(s.roster || [])], uids = new Set(s.heroes.map((h) => h.uid));
@@ -6540,6 +6549,47 @@
    * its slot (the cheaper one goes back to the bag). Values compare across currencies at the game's own ratio.
    */
   const bmVal = (price, cur) => price * (cur === 'souls' ? CFG.soulGold : 1);
+  async function fragSell(S, listings, done, now, say) {
+    let fo = lsGet('sfo.bmFragOurs', []);
+    const offs = (bmOffers() || []).filter((o) => o.material && o.currency === 'souls');
+    const unitOf = (x) => x.price / Math.max(1, (x.material && x.material.n) || 1);
+    const cheapest = (id) => { const u = offs.filter((o) => o.material.id === id).map(unitOf); return u.length ? Math.min(...u) : null; };
+    const again = []; // { id, n, unit }
+    for (const l of listings().filter((x) => x.material && fo.some((f) => f.id === x.id))) {
+      const c = cheapest(l.material.id), unit = unitOf(l);
+      const stale = now - (l.listedAt || now) >= CFG.bmRepriceH * 3600e3 || (l.expiresAt && now >= l.expiresAt);
+      if (!(c != null && c < unit) && !stale) continue;
+      const res = await S.getState().send({ type: 'bmCancel', id: l.id });
+      await sleep(500);
+      if (res && res.error) continue;
+      const np = c != null && c < unit ? Math.floor(c * 0.95) : Math.round(unit * CFG.fragStep);
+      again.push({ id: l.material.id, n: l.material.n || 1, unit: Math.max(CFG.fragRef, np) });
+    }
+    // new ones: spare here, and none of your other accounts is missing them (unknown: nothing is listed)
+    let fresh = [];
+    if (FRAG_PARTNERS && FRAG_PARTNERS.every((b) => now - (b.at || 0) < 6 * 3600e3)) {
+      const FS = await fragState(liveSave()) || {};
+      for (const [id, x] of Object.entries(FS)) {
+        const left = x.spare - FRAG_PARTNERS.reduce((a, b) => a + ((b.want || {})[id] || 0), 0) - again.filter((g) => g.id === id).reduce((a, g) => a + g.n, 0);
+        if (left > 0) { const c = cheapest(id); fresh.push({ id, n: left, unit: c != null ? Math.max(CFG.fragRef, Math.floor(c * 0.95)) : CFG.fragRef * CFG.fragStartX }); }
+      }
+    }
+    const lim = liveSave().vip ? 10 : 5;
+    for (const g of [...again, ...fresh]) {
+      for (let k = 0; k < g.n && listings().length < lim; k++) { // one fragment a listing (a single price each)
+        if ((((liveSave().materials || {})[g.id]) || 0) < 1) break;
+        say(`Listing a ${fragName(g.id)} at Mara…`);
+        const res = await S.getState().send({ type: 'bmList', material: g.id, n: 1, price: Math.round(g.unit), currency: 'souls' });
+        await sleep(600);
+        if (res && res.error) { done.push(`${fragName(g.id)} not listed: ${gameMsg(res.error)}`); break; }
+        const mine = listings().filter((l) => l.material && l.material.id === g.id && !fo.some((f) => f.id === l.id)).sort((a, b) => b.id - a.id)[0];
+        if (mine) fo.push({ id: mine.id });
+        done.push(`${fragName(g.id)} for ${Math.round(g.unit).toLocaleString('en-US')} Souls`);
+      }
+    }
+    const live = new Set(listings().map((l) => l.id));
+    lsSet('sfo.bmFragOurs', fo.filter((f) => live.has(f.id)).slice(-30));
+  }
   async function autoSell(say, extra = [], out = {}, stay = false) {
     if (!(await bmOpen())) return '';
     const S = store(), done = [], now = Date.now();
@@ -6575,6 +6625,9 @@
         if (a && r.est[a.cur]) { r.cur = a.cur; r.price = Math.max(r.est[a.cur].floor || 0, Math.min(r.est[a.cur].price, a.price)); }
         r.v = bmVal(r.price, r.cur);
       }
+      // 1b) class fragments (your rule, Dec 16): ours are relisted 10% lower after a day unsold, or just under an identical
+      // fragment listed cheaper as soon as one shows up; never under the game's value
+      try { await fragSell(S, listings, done, now, say); } catch (e) { log('fragment sale', e); }
       // 2) most valuable first; once the window is full, each one must beat the cheapest listing of ours by bmSwapX
       let free = Math.max(0, (liveSave().vip ? 10 : 5) - listings().length), swapped = 0;
       const cheapest = () => listings().filter((l) => l.item && ours.has(l.item.uid)).sort((x, y) => bmVal(x.price, x.currency) - bmVal(y.price, y.currency))[0];
@@ -7961,6 +8014,25 @@
     swapPost({ swapPut: { v: 1, name: s.playerName, at: Date.now(), on: false } });
     SWAP_WANTED = new Set(); SWAP_PARTNERS = []; SWAP_INFO = '';
   }
+  /** Class fragments this account will use: one per unevolved hero of that subclass who counts (in the party, Lv 35+,
+   *  Legendary+, kept for a trait, or with a use or not judged yet). Lv 1 fodder doesn't count. Returns per fragment id
+   *  { have, free (not bound), need, spare, want }. Needs the game's subclass list (the simulators). */
+  async function fragState(s) {
+    const sim = await loadSim(); if (!sim.subs || !sim.subs.size) return null;
+    const party = new Set(s.heroes.map((h) => h.uid)), uses = usesKeep(), carry = carrySet(), need = {};
+    for (const h of [...s.heroes, ...(s.roster || [])]) {
+      if (h.evolved || !h.subclassId || !sim.subs.has(h.subclassId)) continue;
+      if (party.has(h.uid) || h.baseLevel >= 35 || h.rarity >= 3 || uses.has(h.uid) || carry.has(h.uid)) need['fragmento_' + h.subclassId] = (need['fragmento_' + h.subclassId] || 0) + 1;
+    }
+    const out = {}, mats = s.materials || {}, bound = s.boundMaterials || {};
+    const ids = new Set([...Object.keys(mats).filter((k) => k.startsWith('fragmento_') && sim.subs.has(k.slice(10))), ...Object.keys(need)]);
+    for (const id of ids) {
+      const have = mats[id] || 0, free = Math.max(0, have - (bound[id] || 0)), n = need[id] || 0;
+      out[id] = { have, free, need: n, spare: Math.min(free, Math.max(0, have - n)), want: Math.max(0, n - have) };
+    }
+    return out;
+  }
+  let FRAG_PARTNERS = null; // [{ name, at, want }] from the last swap step: what the other accounts are missing
   async function mailSwapStep(parts, say) {
     if (!swapOn()) { if (advCfg('swapPut', false)) { swapPublishOff(); advSet('swapPut', false); } return; }
     let s = liveSave(); if (!s || s.dungeon || !s.playerName) return;
@@ -8000,6 +8072,30 @@
         items.forEach((u) => SWAP_WANTED.delete(u));
       }
     }
+    // 2b) class fragments the other accounts are missing and this one can spare (your rule, Dec 16)
+    let FS = null; try { FS = await fragState(liveSave()); } catch (e) { log('fragments', e); }
+    // known only when every other account with the swap on reports its fragments (an older optimizer there: not known)
+    FRAG_PARTNERS = FS && partners.every((b) => b.frag) ? partners.map((b) => ({ name: b.name, at: b.at, want: b.fragWant || {} })) : null;
+    if (FS) {
+      const fsent = lsGet('sfo.fragSent', {});
+      for (const b of partners.filter((x) => x.frag)) {
+        const mats = [];
+        for (const [id, n] of Object.entries(b.fragWant || {})) {
+          const k = swapKey(b.name) + '|' + id;
+          if (fsent[k] && fsent[k] > (b.at || 0)) continue; // sent after their last note: wait for them to collect it
+          const give = Math.min(n, (FS[id] || {}).spare || 0);
+          if (give > 0) mats.push({ id, n: give });
+        }
+        if (!mats.length) continue;
+        say(`Mailing ${mats.length} class fragment(s) to ${b.name}…`);
+        const key = Array.from(crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, '0')).join('');
+        const r = await sendCmd({ type: 'mailSend', key, to: b.name, subject: SWAP_SUBJ, text: 'Class fragments your heroes need (sent by the optimizer).', items: [], materials: mats, heroes: [], pets: [], gold: 0, souls: 0 });
+        if (r.error) { errs.push(`fragments to ${b.name}: ${gameMsg(r.error)}`); continue; }
+        for (const m of mats) { fsent[swapKey(b.name) + '|' + m.id] = Date.now(); FS[m.id].spare -= m.n; }
+        sent.push(`${mats.map((m) => `${m.n}× ${fragName(m.id)}`).join(', ')} → ${b.name}`);
+      }
+      lsSet('sfo.fragSent', Object.fromEntries(Object.entries(fsent).filter(([, at]) => Date.now() - at < 7 * 864e5)));
+    }
     // 3) judge the other accounts' spare pieces against this team (the gear optimizer's own score, forge included)
     s = liveSave();
     const sig = s.heroes.map((h) => h.uid + ':' + h.baseLevel + ':' + SLOTS.map((k) => (h.equipment[k] ? h.equipment[k].uid + '.' + (h.equipment[k].refine || 0) : '-')).join(',')).join(';');
@@ -8032,7 +8128,8 @@
     const now = Date.now(), first = lsGet('sfo.swapFirst', {}), first2 = {};
     for (const it of spare) first2[it.uid] = first[it.uid] || now;
     lsSet('sfo.swapFirst', first2);
-    swapPost({ swapPut: { v: 1, name: s.playerName, at: now, on: true, spare: spare.map((x) => clone(x)), want, seen } });
+    const fragWant = FS ? Object.fromEntries(Object.entries(FS).filter(([, x]) => x.want > 0).map(([id, x]) => [id, x.want])) : {};
+    swapPost({ swapPut: { v: 1, name: s.playerName, at: now, on: true, spare: spare.map((x) => clone(x)), want, seen, frag: !!FS, fragWant } });
     advSet('swapPut', true);
     const nWant = Object.values(want).reduce((p, q) => p + q.length, 0);
     SWAP_INFO = partners.length
@@ -8412,7 +8509,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, fragState: async () => fragState(liveSave()), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
