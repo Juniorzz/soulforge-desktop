@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.107
+// @version      3.101.108
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.107'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.108'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -812,7 +812,8 @@
     opt(/function ([\w$]+)\(e,t,n,r\)\{if\(!r\.length\)return null;(?:let i=([\w$]+)\(e,t\);if\(|if\(([\w$]+)\(e,t\),)r\.length>([\w$]+)\(t\)\)return/g, 'trait inheritance', (m) => { names.inherit = m[1]; names.traitsOf = m[2] || m[3]; names.inheritMax = m[4]; });
     opt(/(?:let n=([\w$]+)\[a\[e\]\.id\];if\(!n\|\|!([\w$]+)\(n,t,|([\w$]+)=Object\.fromEntries\(([\w$]+)\.map\(e=>\[e\.id,e\]\)\),[\w$]+=\4,[\w$]+=\{comum:\{name:`Comum`)/g, 'traits', (m) => { names.TRAITS = m[1] || m[3]; });
     opt(/function ([\w$]+)\(e,t\)\{return e\.roster\.filter\(e=>e\.uid!==t\.uid&&e\.rarity===t\.rarity\)\.sort/g, 'fusion partners', (m) => { names.heroPartners = m[1]; });
-    opt(/function ([\w$]+)\(e,t\)\{return e\.pets\.filter\(n=>n\.uid!==t\.uid&&n\.rarity===t\.rarity&&!/g, 'pet partners', (m) => { names.petPartners = m[1]; });
+    // (Dec 16 update: the owned-pet set is built once first, `let n=X(e);return e.pets.filter(e=>…&&!n.has(…`)
+    opt(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(e\);)?return e\.pets\.filter\(([\w$])=>\2\.uid!==t\.uid&&\2\.rarity===t\.rarity&&!/g, 'pet partners', (m) => { names.petPartners = m[1]; });
     opt(/label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g, 'pet species', (m) => { names.SPECIES = m[1]; });
     // what a pet gives at a rarity (farm bonuses; combat from Legendary)
     opt(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\[e\],r=\{\};if\(!n\)return r;for\(let\[e,i\]of Object\.entries\(n\.util\)\)/g, 'pet bonuses', (m) => { names.petStats = m[1]; });
