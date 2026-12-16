@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.105
+// @version      3.101.106
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.105'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.106'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6549,6 +6549,46 @@
    * its slot (the cheaper one goes back to the bag). Values compare across currencies at the game's own ratio.
    */
   const bmVal = (price, cur) => price * (cur === 'souls' ? CFG.soulGold : 1);
+  /** Heroes you approved for sale one by one (never chosen by the optimizer): each keeps its listing price until a day
+   *  passes unsold (then 10% lower) or a hero as good (same subclass and rarity, evolved alike, at least its level) is
+   *  listed cheaper (then just under it); never under the floor you approved. Put in the party: the sale stops. */
+  async function heroSell(S, listings, done, now, say) {
+    let ho = lsGet('sfo.bmHeroOurs', []); if (!ho.length) return;
+    const mine = new Set(listings().map((l) => l.id));
+    const offs = (bmOffers() || []).filter((o) => o.hero && o.currency === 'souls' && !mine.has(o.id));
+    const asGood = (o, h) => o.rarity === h.rarity && o.subclassId === h.subclassId && !!o.evolved === !!h.evolved && (o.baseLevel || 1) >= (h.baseLevel || 1);
+    const keep = [];
+    for (const e of ho) {
+      const s = liveSave(), l = listings().find((x) => x.hero && x.hero.uid === e.uid);
+      const inRoster = (s.roster || []).find((h) => h.uid === e.uid);
+      if (!l && !inRoster) { if (!(s.heroes || []).some((h) => h.uid === e.uid)) done.push(`${e.name} sold`); continue; } // sold, or you put it in the party
+      const h = l ? l.hero : inRoster, cheap = offs.filter((o) => asGood(o.hero, h)).map((o) => o.price);
+      const c = cheap.length ? Math.min(...cheap) : null, price = l ? l.price : e.price;
+      const stale = l ? now - (l.listedAt || now) >= CFG.bmRepriceH * 3600e3 || (l.expiresAt && now >= l.expiresAt) : true;
+      let np = c != null && c < price ? Math.floor(c * 0.95) : stale ? Math.round(price * CFG.fragStep) : price;
+      np = Math.max(e.floor, np);
+      if (l && np === price && !(l.expiresAt && now >= l.expiresAt)) { keep.push(e); continue; } // at the floor (or not due): left as it is
+      if (l) { const r = await S.getState().send({ type: 'bmCancel', id: l.id }); await sleep(500); if (r && r.error) { keep.push(e); continue; } }
+      say(`Listing ${e.name} at Mara…`);
+      const r = await S.getState().send({ type: 'bmList', heroUid: e.uid, price: np, currency: 'souls' });
+      await sleep(600);
+      if (r && r.error) { done.push(`${e.name} not listed: ${gameMsg(r.error)}`); keep.push({ ...e, price: np }); continue; }
+      done.push(`${e.name} for ${np.toLocaleString('en-US')} Souls`);
+      keep.push({ ...e, price: np });
+    }
+    lsSet('sfo.bmHeroOurs', keep);
+  }
+  /** Lists one hero you approved (debug/console only): name, start price and floor in Souls. */
+  async function heroListOnce(name, price, floor) {
+    const s = liveSave(), h = (s.roster || []).find((x) => x.name === name);
+    if (!h) return 'not in storage (heroes in the party are never listed)';
+    if (!(await bmOpen())) return 'Mara not open';
+    let r; try { r = await store().getState().send({ type: 'bmList', heroUid: h.uid, price, currency: 'souls' }); await sleep(600); }
+    finally { try { await bmClose(true); } catch (_) { /* carry on */ } }
+    if (r && r.error) return gameMsg(r.error);
+    lsSet('sfo.bmHeroOurs', [...lsGet('sfo.bmHeroOurs', []).filter((e) => e.uid !== h.uid), { uid: h.uid, name, price, floor, at: Date.now() }]);
+    return 'listed';
+  }
   async function fragSell(S, listings, done, now, say) {
     let fo = lsGet('sfo.bmFragOurs', []);
     const offs = (bmOffers() || []).filter((o) => o.material && o.currency === 'souls');
@@ -6628,6 +6668,7 @@
       // 1b) class fragments (your rule, Dec 16): ours are relisted 10% lower after a day unsold, or just under an identical
       // fragment listed cheaper as soon as one shows up; never under the game's value
       try { await fragSell(S, listings, done, now, say); } catch (e) { log('fragment sale', e); }
+      try { await heroSell(S, listings, done, now, say); } catch (e) { log('hero sale', e); }
       // 2) most valuable first; once the window is full, each one must beat the cheapest listing of ours by bmSwapX
       let free = Math.max(0, (liveSave().vip ? 10 : 5) - listings().length), swapped = 0;
       const cheapest = () => listings().filter((l) => l.item && ours.has(l.item.uid)).sort((x, y) => bmVal(x.price, x.currency) - bmVal(y.price, y.currency))[0];
@@ -8514,7 +8555,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, fragState: async () => fragState(liveSave()), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, fragState: async () => fragState(liveSave()), heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
