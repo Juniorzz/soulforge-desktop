@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.100
+// @version      3.101.102
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.100'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.102'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3827,7 +3827,12 @@
         return{xp,xpBy,sec,kills,deaths,wipes,boss,gold,drops,chests,runs:seeds.length}};${dungeonCode}${depthsCode}${wbCode}'ok'`;
     const calls = [];
     for (let i = 0; i < nW; i++) { const c = mkCall(new Worker(blobUrl, { type: 'module' })); await c(init, 30000); calls.push(c); }
-    const setSave = (save) => Promise.all(calls.map((c) => c(`self.__sfoSave=${JSON.stringify(save)};1`, 30000)));
+    // measurement only (Dec 16, your OK): how many hunt simulations are exact repeats (same save sent to the simulators,
+    // same stage, options and seed: the result is then identical) and how much time they take. Changes nothing
+    const fnv = (s) => { let h = 0x811c9dc5, g = 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); if ((i & 7) === 0) g = (g * 31 + h) | 0; } return (h >>> 0).toString(36) + (g >>> 0).toString(36) + s.length.toString(36); };
+    let SAVE_H = '';
+    const SEEN = new Map(), REP = lsGet('sfo.simRepeat', { since: Date.now(), jobs: 0, ms: 0, rep: 0, repMs: 0 });
+    const setSave = (save) => { const js = JSON.stringify(save); SAVE_H = fnv(js); return Promise.all(calls.map((c) => c(`self.__sfoSave=${js};1`, 30000))); };
     // splits the fights among the simulators and combines the averages
     const run = async (map, pts, seeds, stage) => {
       const parts = calls.map((_, i) => seeds.filter((__, k) => k % calls.length === i)).filter((x) => x.length);
@@ -3843,11 +3848,15 @@
       await Promise.all(calls.map(async (c) => {
         while (next < jobs.length) {
           const j = jobs[next++]; const o = opts[j.i];
-          const r = await c(`self.__sfoFarm(${JSON.stringify(o.map)},${o.stage},${JSON.stringify(o.pts)},${JSON.stringify(o.tacs || null)},${secs},[${j.sd}],${JSON.stringify(o.mods || null)})`);
+          const code = `self.__sfoFarm(${JSON.stringify(o.map)},${o.stage},${JSON.stringify(o.pts)},${JSON.stringify(o.tacs || null)},${secs},[${j.sd}],${JSON.stringify(o.mods || null)})`;
+          const t0 = performance.now();
+          const r = await c(code);
+          try { const k = SAVE_H + fnv(code), ms = performance.now() - t0; REP.jobs++; REP.ms += ms; if (SEEN.has(k)) { REP.rep++; REP.repMs += ms; } else { SEEN.set(k, 1); if (SEEN.size > 20000) SEEN.delete(SEEN.keys().next().value); } } catch (_) { /* measurement only */ }
           for (const k of Object.keys(acc[j.i])) if (k !== 'xpBy') acc[j.i][k] += r[k];
           const by = acc[j.i].xpBy = acc[j.i].xpBy || {}; for (const u in (r.xpBy || {})) by[u] = (by[u] || 0) + r.xpBy[u];
         }
       }));
+      lsSet('sfo.simRepeat', REP);
       // boss trophy: 1.5% + 0.2% per attempt without a trophy → on average 1 every ~22.4 kills of the map's boss
       return acc.map((a) => ({ ...a, xph: a.sec ? a.xp / a.sec * 3600 : 0, goldH: a.sec ? a.gold / a.sec * 3600 : 0, dropsH: a.sec ? a.drops / a.sec * 3600 : 0, chestH: a.sec ? (a.chests || 0) / a.sec * 3600 : 0, killsH: a.sec ? a.kills / a.sec * 3600 : 0, bossH: a.sec ? a.boss / a.sec * 3600 : 0, trophyH: a.sec ? a.boss / a.sec * 3600 / 22.4 : 0 }));
     };
