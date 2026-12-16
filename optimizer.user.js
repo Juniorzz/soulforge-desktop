@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.95
+// @version      3.101.99
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.95'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.99'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5176,7 +5176,17 @@
     }
   };  window.addEventListener('resize', () => { try { posStat(); } catch (_) { /* not ready */ } });
   // the game's top-right row (social icons, Pass, Souls): the button's home
-  const hudAnchor = () => { const h = document.querySelector('.hud-top-right'); if (!h) return null; const r = h.getBoundingClientRect(); return r.width > 50 && r.height > 10 ? r : null; };
+  // at the Camp the game hides that row: the button keeps its last spot (same window size) instead of dropping onto the
+  // game's bottom bar
+  let LAST_A = lsGet('sfo.lastAnchor', null); // kept across reloads (a reload at the Camp)
+  const hudAnchor = () => {
+    const h = document.querySelector('.hud-top-right'), r = h && h.getBoundingClientRect(), wk = window.innerWidth + 'x' + window.innerHeight;
+    if (r && r.width > 50 && r.height > 10) {
+      if (!LAST_A || LAST_A.wk !== wk || Math.round(LAST_A.right) !== Math.round(r.right) || Math.round(LAST_A.bottom) !== Math.round(r.bottom)) lsSet('sfo.lastAnchor', (LAST_A = { right: r.right, bottom: r.bottom, wk }));
+      return r;
+    }
+    return LAST_A && LAST_A.wk === wk ? LAST_A : null;
+  };
   if (!localStorage.getItem('sfOtim.btnAnchorV1')) { localStorage.setItem('sfOtim.btnAnchorV1', '1'); localStorage.removeItem(BTN_POS); } // old spots sat on the Souls orb
   let ANCHOR_KEY = '';
   setInterval(() => { // the game's bar can move or appear late: follow it (one layout read every 3 s, only when anchored)
@@ -5831,7 +5841,7 @@
       seen.add(k); seen.add(mix(f));
       cands.push({ names: f.names || f.vs.heroes.map((h) => h.name), vs: f.vs, f });
     }
-    if (!cands.length) return { wait: 'no ready lineup without a hero who is leveling', pick: null, cands };
+    if (!cands.length) cands.push({ names: save.heroes.map((h) => h.name), vs: save, cur: true }); // none ready: the party as it is (your rule)
     const seeds = Array.from({ length: CFG.wbSeeds }, (_, i) => 9100 + i * 7919);
     // the boss's breakable parts (Fin, Jaw, Tail): focusing one makes the party hit it until it breaks, which weakens
     // one of her attacks. Every break order is fought too (and none: the game's Automatic), the best one is kept
@@ -6009,7 +6019,9 @@
     const all = [...save.heroes, ...(save.roster || [])];
     const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
     const ok = P.finals.filter((f) => f.hunt && f.vs && !f.sims.length && !(f.invest && f.invest.length) && !low(f.vs.heroes) && f.inc.every((h) => all.some((x) => x.uid === h.uid)));
-    if (!ok.length) return { wait: 'no ready lineup without a hero who is leveling' };
+    // your rule (Dec 16): no lineup without a leveling hero (e.g. every healer is still leveling): the party as it is is
+    // the strongest there is, so it goes (the dungeon planner still picks a level it wins)
+    if (!ok.length) return { f: null };
     ok.sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (rate(b) - rate(a)) || (b.hunt.xph - a.hunt.xph));
     return { f: ok[0] === P.cur ? null : ok[0] };
   }
@@ -6740,7 +6752,7 @@
     }
     const list = [...best.values()].sort((a, b) => b.g - a.g).slice(0, CFG.traitKeepMax);
     const old = CARRY ? CARRY.set : new Set();
-    CARRY = { sig, set: new Set(list.map((x) => x.r.uid)), why: Object.fromEntries(list.map((x) => [x.r.uid, `${traitName(x.tt)}: +${gainPct(x.g).toFixed(1)}% on ${x.on}`])),
+    CARRY = { sig, set: new Set(list.map((x) => x.r.uid)), on: Object.fromEntries(list.map((x) => [x.r.uid, x.on])), why: Object.fromEntries(list.map((x) => [x.r.uid, `${traitName(x.tt)}: +${gainPct(x.g).toFixed(1)}% on ${x.on}`])),
       fresh: list.filter((x) => !old.has(x.r.uid) && !(advCfg('carrySaid', []) || []).includes(x.r.uid)).map((x) => `${x.r.name} (${traitName(x.tt)}, +${gainPct(x.g).toFixed(1)}% on ${x.on})`) };
     return CARRY;
   }
@@ -6759,7 +6771,9 @@
       if (h.rarity >= 6) continue;
       // a last-of-its-subclass Legendary+ with no use and nothing invested counts too (spareLast): it's only ever used
       // in a protected fusion, the twin rule picks the partners second
-      const pool = GAME.heroPartners(save, h).filter((p) => !keep.has(p.uid) && (hasTwin(save, p, new Set([h.uid])) || spareLast(p))).sort((a, b) => spareLast(a) - spareLast(b) || carrySet().has(a.uid) - carrySet().has(b.uid) || invested(a) - invested(b));
+      // a hero kept for a trait joins only the fusion of the hero its trait is for (it's inherited there: your rule)
+      const forH = (p) => !carrySet().has(p.uid) || ((CARRY && CARRY.on) || {})[p.uid] === h.name;
+      const pool = GAME.heroPartners(save, h).filter((p) => !keep.has(p.uid) && forH(p) && (hasTwin(save, p, new Set([h.uid])) || spareLast(p))).sort((a, b) => spareLast(a) - spareLast(b) || carrySet().has(a.uid) - carrySet().has(b.uid) || invested(a) - invested(b));
       if (pool.length < 3) { out.heroes.push({ uid: h.uid, name: h.name, rarity: h.rarity, need: 3 - pool.length }); continue; }
       const up = clone(save); up.heroes.find((x) => x.uid === h.uid).rarity++;
       const gain = teamValue(up) - base;
@@ -6854,7 +6868,11 @@
   // your rule (Dec 14): a fusion Bond Runes protect loses nobody when the roll fails (only the runes and the gold), so it's
   // judged by its gain if it succeeds; an unprotected one by chance × gain, since a failure costs the sacrifices.
   // Which fusion goes first is still the biggest expected gain (chance × gain), so scarce runes go where they pay most
-  const fuseWorthGain = (f) => (f.protect ? (f.gain || 0) + (f.tGain || 0) : f.ev);
+  // your rule (Dec 16): a party hero has priority over fodder. When every partner is a Lv 1 hero with nothing invested, a
+  // failed roll loses only fodder that's easy to get again (and the game hands back a hero and raises the next try's
+  // odds), so it's judged by its gain if it succeeds, like a protected one
+  const cheapParts = (f) => !!(f.partners && f.partners.length && f.partners.every((p) => (p.baseLevel || 1) <= 1 && !invested(p)));
+  const fuseWorthGain = (f) => (f.protect || cheapParts(f) ? (f.gain || 0) + (f.tGain || 0) : f.ev);
   const fuseWorth = (f, save) => !f.need && f.partners && fuseWorthGain(f) >= CFG.fuseMinGain && (f.rarity < CFG.runeOnlyRarity || f.protect)
     && (f.protect || f.chance >= CFG.fuseAutoMinChance || (f.tGain || 0) >= CFG.fuseMinGain) && save.gold - f.cost >= CFG.forgeReserve;
   async function toTownOrCamp() {
@@ -6878,7 +6896,7 @@
   // out good. Its trait must not help the current lineup (trait carriers stay)
   const spareLast = (h) => ((h.rarity || 0) >= CFG.runeOnlyRarity || h.rarity === 2) && (h.baseLevel || 1) <= 1 && !invested(h)
     && !!(USES && USES.judged && USES.judged[h.uid] === h.rarity && !USES.set.has(h.uid)) && !carrySet().has(h.uid);
-  function consumeGuard(uids, runeProtected = false) {
+  function consumeGuard(uids, runeProtected = false, heirs = new Set()) {
     const s = liveSave(), roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])];
     const guard = new Set(roleGuards()), carry = carrySet(), uses = usesKeep(), recent = recentParty();
     for (const uid of uids) {
@@ -6891,13 +6909,13 @@
         const far = all.some((o) => !uids.includes(o.uid) && o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= h.rarity);
         throw new Error(far ? `kept ${h.name} (Lv ${h.baseLevel}): every other ${RARITY(h.rarity)}+ of their class is more than ${CFG.levelGap} levels lower` : `kept ${h.name}: the last ${RARITY(h.rarity)}+ of their class`);
       }
-      if (carry.has(uid)) throw new Error(`kept ${h.name}: kept for a trait`);
+      if (carry.has(uid) && !heirs.has(uid)) throw new Error(`kept ${h.name}: kept for a trait`); // unless its trait is inherited here
       if (uses.has(uid)) throw new Error(`kept ${h.name}: useful on ${((USES.why || {})[uid] || ['a coming map']).join(', ')}`);
     }
   }
   const pctTxt = (c) => (Number.isFinite(c) ? `${Math.round(c * 100)}% ` : ''); // 'missed the 35% roll', or 'missed the roll'
   async function doFuse(kind, f, status) {
-    if (kind === 'hero') consumeGuard(f.partners.map((p) => p.uid), !!f.protect && f.rarity >= CFG.runeOnlyRarity);
+    if (kind === 'hero') consumeGuard(f.partners.map((p) => p.uid), !!f.protect && f.rarity >= CFG.runeOnlyRarity, new Set((f.inherit || []).map((q) => q.fromUid)));
     if (kind === 'hero' && f.rarity >= CFG.runeOnlyRarity && !f.protect) throw new Error(`kept ${f.name}'s partners: ${RARITY(f.rarity)} heroes are only fused with Bond Runes (${f.rarity + 1} needed)`);
     if (!(await toTownOrCamp())) throw new Error("couldn't reach the town or the Camp");
     status(`Fusing ${f.name}…`);
@@ -7100,7 +7118,11 @@
       // which main fuses is decided later by the expected gain (cand below); this order only shares out partners: the
       // DPS and your best tank and healer first (a tie between them goes to the DPS), then from the lowest rarity up
       const pri = (h) => (isDps(h) || guard.has(h.uid) ? 1 : 0);
+      // a party hero's rarity below Legendary: those spares are its fusion partners first (party before fodder); only
+      // trait carriers still climb through it
+      const partyR = new Set(save.heroes.filter((h) => h.rarity < CFG.runeOnlyRarity).map((h) => h.rarity));
       for (const m of [...spare].sort((a, b) => pri(b) - pri(a) || isDps(b) - isDps(a) || a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
+        if (partyR.has(m.rarity) && !carry.has(m.uid)) continue;
         // (a last-of-its-subclass Lv 1 Epic with no use counts as spare: spareLast; Legendary+ ones wait for Bond Runes below)
         const ok = (p, skip) => hasTwin(save, p, skip) || (p.rarity < CFG.runeOnlyRarity && spareLast(p));
         let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && ok(p, new Set([m.uid]))); } catch (_) { continue; }
