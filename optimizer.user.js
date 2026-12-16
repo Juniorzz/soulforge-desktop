@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.99
+// @version      3.101.100
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.99'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.100'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5841,7 +5841,19 @@
       seen.add(k); seen.add(mix(f));
       cands.push({ names: f.names || f.vs.heroes.map((h) => h.name), vs: f.vs, f });
     }
-    if (!cands.length) cands.push({ names: save.heroes.map((h) => h.name), vs: save, cur: true }); // none ready: the party as it is (your rule)
+    // none ready (every lineup has a leveling hero): the planned lineups anyway, each with a survivor (your rule); the
+    // sims below pick the one that deals the most damage
+    if (!cands.length) {
+      const seen2 = new Set();
+      for (const f of [P.cur, ...P.finals]) {
+        if (!f || !f.vs || (f.sims && f.sims.length) || (f.invest && f.invest.length) || f.vs.heroes.length < 3) continue;
+        if (!f.vs.heroes.every((h) => all.some((x) => x.uid === h.uid)) || !survivorOk(f.vs.heroes, all, roles)) continue;
+        const k = f.vs.heroes.map((h) => h.uid).sort().join(); if (seen2.has(k) || seen2.has(mix(f))) continue;
+        seen2.add(k); seen2.add(mix(f));
+        cands.push(f === P.cur ? { names: save.heroes.map((h) => h.name), vs: save, cur: true } : { names: f.names || f.vs.heroes.map((h) => h.name), vs: f.vs, f });
+      }
+      if (!cands.length && survivorOk(save.heroes, all, roles)) cands.push({ names: save.heroes.map((h) => h.name), vs: save, cur: true });
+    }
     const seeds = Array.from({ length: CFG.wbSeeds }, (_, i) => 9100 + i * 7919);
     // the boss's breakable parts (Fin, Jaw, Tail): focusing one makes the party hit it until it breaks, which weakens
     // one of her attacks. Every break order is fought too (and none: the game's Automatic), the best one is kept
@@ -5869,6 +5881,17 @@
     const ok = cands.filter((c) => c.dmg != null).sort((a, b) => b.low - a.low || (b.cur ? 1 : 0) - (a.cur ? 1 : 0));
     WBP = { at: Date.now(), boss, cands, pick: ok[0] || null };
     return WBP;
+  }
+  // the game's result card after each attempt (damage, week total, Close / Fight again) stays up until clicked: the
+  // optimizer closes it (it starts the next attempt itself). Found by its pair of buttons, in English or Portuguese
+  async function closeWbResult() {
+    for (let i = 0; i < 25; i++) {
+      const bs = [...document.querySelectorAll('button')], again = bs.find((b) => /^(Fight again|Lutar de novo)$/i.test(b.textContent.trim()));
+      const close = again && [...again.parentElement.querySelectorAll('button')].find((b) => /^(Close|Fechar)$/i.test(b.textContent.trim()));
+      if (close) { close.click(); await sleep(300); return true; }
+      await sleep(200);
+    }
+    return false;
   }
   async function runWorldBoss(parts, say, order) {
     const s0 = liveSave(), boss = await wbBoss();
@@ -5898,6 +5921,7 @@
       }
       const w = liveSave().worldBoss, at = w && w.attempts && w.attempts[w.attempts.length - 1];
       if (at && at.dmg != null) dmg.push(at.dmg);
+      try { await closeWbResult(); } catch (_) { /* a later attempt or you close it */ }
       if (wbTickets(liveSave()) >= t0) { errs.push('the ticket was not used'); break; }
     }
     if (!liveSave().dungeon && back.map && (liveSave().lastHuntMap !== back.map || liveSave().stage !== back.stage || inTown())) { try { await backToHunt(back); } catch (_) { /* the travel step fixes it */ } }
@@ -6010,6 +6034,9 @@
    *  never with a hero who is leveling (far below the others). The strongest = the planner's ready lineup (no leveling,
    *  every hero near the party's level) with the fewest hunt wipes, then the most boss wins, then XP/h.
    *  Returns { f } (null: the party as it is) or { wait } when it can't be set yet (no plan right after a reload). */
+  // your survivor rule: a healer in the lineup, or a tank only when there's no healer at all
+  const survivorOk = (hs, all, roles) => { const has = (r) => all.some((x) => roleOf(x, roles) === r);
+    return has('heal') ? hs.some((h) => roleOf(h, roles) === 'heal') : has('tank') ? hs.some((h) => roleOf(h, roles) === 'tank') : true; };
   function strongestReady() {
     const save = liveSave();
     const lv = save.heroes.map((h) => h.baseLevel).sort((a, b) => b - a), top2 = lv[1] != null ? lv[1] : lv[0];
@@ -6019,9 +6046,13 @@
     const all = [...save.heroes, ...(save.roster || [])];
     const rate = (x) => (x.boss && x.boss.runs ? x.boss.wins / x.boss.runs : 0);
     const ok = P.finals.filter((f) => f.hunt && f.vs && !f.sims.length && !(f.invest && f.invest.length) && !low(f.vs.heroes) && f.inc.every((h) => all.some((x) => x.uid === h.uid)));
-    // your rule (Dec 16): no lineup without a leveling hero (e.g. every healer is still leveling): the party as it is is
-    // the strongest there is, so it goes (the dungeon planner still picks a level it wins)
-    if (!ok.length) return { f: null };
+    // your rule (Dec 16): no lineup without a leveling hero (e.g. every healer is still leveling): the strongest planned
+    // lineup goes anyway, leveling heroes allowed, still with a survivor (the dungeon planner still picks a level it wins)
+    if (!ok.length) {
+      const roles = loadRoles();
+      ok.push(...P.finals.filter((f) => f.hunt && f.vs && !f.sims.length && !(f.invest && f.invest.length) && f.inc.every((h) => all.some((x) => x.uid === h.uid)) && survivorOk(f.vs.heroes, all, roles)));
+      if (!ok.length) return { f: null };
+    }
     ok.sort((a, b) => (a.hunt.wipes - b.hunt.wipes) || (rate(b) - rate(a)) || (b.hunt.xph - a.hunt.xph));
     return { f: ok[0] === P.cur ? null : ok[0] };
   }
