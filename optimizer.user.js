@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.86
+// @version      3.101.87
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.86'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.87'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -467,7 +467,7 @@
   // CHECKS-END
   // item swap between your accounts (state; the step is near the Advisor): declared early, the panel reads it
   let SWAP_BOARDS = null, SWAP_REPLY = null, SWAP_INFO = '', SWAP_WANTED = new Set(), SWAP_PARTNERS = [], SWAP_EVAL = new Map(), SWAP_EVAL_SIG = '';
-  const GAME_CMDS = ['setting', 'salvage', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
+  const GAME_CMDS = ['setting', 'salvage', 'wheelSpin', 'transmute', 'dustToOre', 'bmCancel', 'equipSkill', 'reorderParty', 'refine', 'ascend', 'elevate', 'transferRefine', 'reforge', 'reforgeChoose', 'dismantle', 'buyOre',
     'equip', 'unequip', 'applySkillPlan', 'resetSkillPoints', 'setTactics', 'refineSafe',
     'craft', 'convertMaterials', 'bossForge', 'useSkillBook', 'trainTechnique', 'ascendPick', 'startTrial',
     'sellMany', 'bmBuy', 'bmList', 'bmCollect', 'buyPotions', 'buyManaPotions', 'goTown', 'startDepths', 'wbStart', 'mailSend', 'mailCollect'];
@@ -3132,6 +3132,7 @@
       <div class="card"><div class="ch"><b>Advisor</b><span>${lastRun ? 'checked ' + ago(lastRun) : 'not checked yet'}</span></div>
         ${sw('advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true))}
         ${sw('advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true))}
+        ${sw('advwheel', 'Free Forge Wheel spin', "Takes the Forge Wheel's free spin once a day (at the Camp or in town). Never the gold or Souls spins; an egg or hero chest it gives waits for you", advCfg('wheelFree', true))}
         ${sw('advmailswap', 'Swap items between my accounts', 'Spare gear this account can never use is mailed to your other accounts on this PC whose team it raises; pieces they send are collected and equipped. Turn it on in each account', advCfg('mailSwap', false))}
         ${advCfg('mailSwap', false) && SWAP_INFO ? `<p class="lead opt" style="margin-top:4px">${esc(SWAP_INFO)}</p>` : ''}
         ${(() => { const ql = questList(save); if (!ql.length) return ''; const on = advCfg('quest', null);
@@ -3229,6 +3230,7 @@
     onSw('bmauto', (v) => { lsSet('sfOtim.bmAuto', v); render(); });
     onSw('advon', (v) => { advSet('on', v); render(); });
     onSw('advquests', (v) => { advSet('quests', v); if (!v) advSet('quest', null); });
+    onSw('advwheel', (v) => { advSet('wheelFree', v); render(); });
     onSw('advmailswap', (v) => { advSet('mailSwap', v); if (!v) { swapPublishOff(); advSet('swapPut', false); } render(); });
     box.querySelectorAll('[data-gv]').forEach((b) => { b.onclick = () => { lsSet('sfOtim.growView', b.dataset.gv); box.querySelectorAll('[data-gv]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); }); renderAdv(); }; });
     box.querySelector('[data-act="adv"]').onclick = () => advisorCycle(true);
@@ -6041,6 +6043,10 @@
       const p = liveSave().pass || {}, n = (p.free || []).length + (p.prem || []).length - n0;
       if (!r.error && n > 0) parts.push(`Season pass: ${n} reward(s) claimed`);
     }
+    // Forge Wheel (12/15 7 PM game update; your OK, Dec 15): the day's free spin only, never a gold or Souls one (the
+    // command says pay: 'free', which the game counts on its own). Town or Camp only; never out of a dungeon. Prizes
+    // go to your stock: an egg or hero chest waits for you to open it
+    try { await freeSpin(parts); } catch (e) { log('wheel', e); }
     // Mara: collect what sold, then list items nobody can use (every 2 h, when a slot is free)
     const pr = (liveSave().blackMarket || {}).proceeds;
     if (pr && (sumOf(pr) > 0 || (Array.isArray(pr) && pr.length))) {
@@ -6062,6 +6068,18 @@
     }
   }
 
+  const WHEEL_PRIZE = { dust: 'Temper Dust', stones: 'Ascension Stones', egg: 'Pet Egg', skillBook: 'Skill Book', ore: 'Temper Ore', traitSeed: 'Trait Seed', rune: 'Bond Rune', chest: 'Hero Chest', traitScroll: 'Trait Scroll', tome: 'Technique Tome', chestPlus: 'Reinforced Chest', eggPlus: 'Reinforced Egg' };
+  async function freeSpin(parts) {
+    const s = liveSave();
+    if (!advCfg('wheelFree', true) || !s || s.dungeon || advCfg('wheelDay', '') === dayKey()) return;
+    if (s.wheel && s.wheel.day === dayKey() && (s.wheel.free || 0) >= 1) { advSet('wheelDay', dayKey()); return; } // taken already (by you)
+    if (!(await toTownOrCamp())) return;
+    const r = await sendCmd({ type: 'wheelSpin', pay: 'free' });
+    if (r.error) { if (/gr[aá]tis de hoje|today/i.test(String(r.error))) advSet('wheelDay', dayKey()); else parts.push('Forge Wheel skipped: ' + gameMsg(r.error)); return; }
+    advSet('wheelDay', dayKey());
+    const w = r.wheel || {};
+    parts.push(`Forge Wheel (free spin): ${w.n || 1}× ${WHEEL_PRIZE[w.prize] || w.prize || 'a prize'}`);
+  }
   // ---- the Workshop (Nima): map materials → gear pieces you choose -------------------------------------------
   const MAP_ORDER = () => Object.keys(GAME.MAPS).filter((m) => GAME.MAPS[m].spawns && GAME.MAPS[m].spawns.length && !GAME.MAPS[m].town && !GAME.MAPS[m].dungeon);
   const NOT_MAT = new Set(['minerio_de_refino', 'po_de_forja', 'pedra_de_ascensao', 'pergaminho_de_tecnica', 'tomo_de_tecnica']);
@@ -8263,7 +8281,7 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
