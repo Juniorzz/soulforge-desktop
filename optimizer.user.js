@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.111
+// @version      3.101.112
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.111'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.112'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -7341,6 +7341,8 @@
     }
     return out;
   }
+  let TL_PICK = null; // the hero clicked last (highlighted while its traits are simulated)
+  let TL_WAIT = null; // what the reroll tool is doing (or waiting to do), shown on its card
   let TLAB = null; // { uid, name, slot, S: { traitKey: { g, full } }, at, where }
   async function traitLabRun(uid, slot, say) {
     await loadGame(say);
@@ -8695,7 +8697,8 @@
     const pay = lsGet('sfo.traitPay', 'auto');
     let html = head + `<div class="card"><div class="ch"><b>Trait reroll</b><span>${free.toLocaleString('en-US')} Souls · ${sc} Trait Scroll${sc === 1 ? '' : 's'}</span></div>`
       + `<p class="lead opt" style="margin:0 0 6px">Pick a hero: every trait a roll can give is simulated while hunting here, then you roll. ${info("The Trait Altar rolls one trait for a few Souls or a Trait Scroll, and you keep whichever you like. The % is the hunting score (XP and hero chests, your 50/50 rule) against the trait the hero has now. Rolling happens in town or at the Camp.")}</p>`
-      + `<div class="acts">${s.heroes.map((x) => `<button class="b sm${TLAB && TLAB.uid === x.uid ? ' pri' : ''}" data-tlh="${x.uid}">${esc(x.name)}</button>`).join('')}</div>`;
+      + `<div class="acts">${s.heroes.map((x) => `<button class="b sm${(TL_WAIT && TL_PICK != null ? TL_PICK === x.uid : TLAB && TLAB.uid === x.uid) ? ' pri' : ''}" data-tlh="${x.uid}">${esc(x.name)}</button>`).join('')}</div>`;
+    if (TL_WAIT) html += `<p class="lead" style="margin-top:6px"><span class="up">${esc(TL_WAIT)}</span></p>`;
     if (TLAB && !L) html += `<p class="lead" style="margin-top:6px">${esc(TLAB.name)} changed (left the party or lost the trait): pick a hero again.</p>`;
     if (L) {
       const tr0 = h.traits || [], offer = h.traitOffer;
@@ -8717,23 +8720,37 @@
       }
     }
     out.innerHTML = html + '</div>';
-    const run = async (fn) => { if (BUSY) return; BUSY = true; try { const m = await fn(); if (m) setStatus(m); } catch (e) { setStatus('Trait reroll stopped: ' + gameMsg(e.message)); } finally { BUSY = false; } renderTraitLab(out, head); };
+    // a click while the optimizer is busy (an Advisor check runs for minutes) waits for it instead of doing nothing,
+    // and the card says what's happening right away
+    // (the panel may be rebuilt meanwhile: always draw into the card that's on screen now)
+    const redraw = () => { const o = box.querySelector('.advres'); if (o && lsGet('sfOtim.growView', 'map') === 'trait') renderTraitLab(o, head); };
+    const run = async (fn, label) => {
+      if (TL_WAIT) return;
+      TL_WAIT = label || 'Working…'; redraw();
+      try {
+        while (BUSY) await sleep(1000);
+        BUSY = true; TL_WAIT = label ? label.replace(/^Waiting[^:]*: /, '') : 'Working…'; redraw();
+        try { const m = await fn(); if (m) setStatus(m); } catch (e) { setStatus('Trait reroll stopped: ' + gameMsg(e.message)); } finally { BUSY = false; }
+      } finally { TL_WAIT = null; redraw(); }
+    };
+    const wait = (what) => (BUSY ? `Waiting for the current check to finish, then: ${what}` : what);
     const leave = async () => { if (CAMP_BY_US) { await leaveCamp(); CAMP_BY_US = false; } };
-    out.querySelectorAll('[data-tlh]').forEach((b) => { b.onclick = () => run(async () => {
+    out.querySelectorAll('[data-tlh]').forEach((b) => { b.onclick = () => { TL_PICK = +b.dataset.tlh; run(async () => {
       const uid = +b.dataset.tlh, x = liveSave().heroes.find((y) => y.uid === uid); if (!x) return '';
+      TL_PICK = uid;
       if (TLAB && TLAB.uid === uid && Date.now() - TLAB.at < 6 * 3600e3 && traitLabRows()) return '';
       // two traits: start with the one the team misses least (the one worth replacing)
       let slot = 0;
       if ((x.traits || []).length > 1) { const base = teamValue(liveSave()); let lo = Infinity; x.traits.forEach((_, i) => { const sv = clone(liveSave()); sv.heroes.find((y) => y.uid === uid).traits.splice(i, 1); const loss = base - teamValue(sv); if (loss < lo) { lo = loss; slot = i; } }); }
       await traitLabRun(uid, slot, setStatus); return `${x.name}: traits simulated`;
-    }); });
-    out.querySelectorAll('[data-tls]').forEach((b) => { b.onclick = () => run(async () => { await traitLabRun(TLAB.uid, +b.dataset.tls, setStatus); return 'Traits simulated'; }); });
-    out.querySelectorAll('[data-tlr]').forEach((b) => { b.onclick = () => run(async () => { const o = await traitRollOnce(TLAB.uid, TLAB.slot, b.dataset.tlr); return `Rolled ${traitName(o.trait)}`; }); });
+    }, wait(`simulating ${(liveSave().heroes.find((y) => y.uid === +b.dataset.tlh) || {}).name || 'the hero'}'s traits (about 2–3 min)…`)); }; });
+    out.querySelectorAll('[data-tls]').forEach((b) => { b.onclick = () => run(async () => { await traitLabRun(TLAB.uid, +b.dataset.tls, setStatus); return 'Traits simulated'; }, wait('simulating this slot (about 2–3 min)…')); });
+    out.querySelectorAll('[data-tlr]').forEach((b) => { b.onclick = () => run(async () => { const o = await traitRollOnce(TLAB.uid, TLAB.slot, b.dataset.tlr); return `Rolled ${traitName(o.trait)}`; }, wait('rolling…')); });
     out.querySelectorAll('[data-tlk]').forEach((b) => { b.onclick = () => run(async () => {
       const L1 = traitLabRows(), o = L1 && L1.h.traitOffer, take = b.dataset.tlk === '1';
       await traitTake(TLAB.uid, take); await leave();
       const m = o ? `Trait roll on ${L1.h.name}: ${take ? `${traitName(o.trait)} replaces ${traitName(L1.h.traits[TLAB.slot])}` : `kept ${traitName(L1.h.traits[TLAB.slot])} (rolled ${traitName(o.trait)})`}` : 'Done';
-      forgeLogAdd(m); return m; }); });
+      forgeLogAdd(m); return m; }, wait('saving your choice…')); });
     const ps = out.querySelector('[data-tlpay]'); if (ps) ps.onchange = () => lsSet('sfo.traitPay', ps.value);
     const go = out.querySelector('[data-tlgo]');
     if (go) go.onclick = async () => {
@@ -8741,7 +8758,7 @@
       const n = Math.max(1, Math.min(500, Math.round(+out.querySelector('[data-tln]').value || 1))), pm = (ps && ps.value) || 'auto';
       const most = pm === 'scroll' ? `up to ${Math.min(n, sc)} Trait Scroll(s)` : pm === 'cash' ? `up to ${(n * L1.cost).toLocaleString('en-US')} Souls` : `Trait Scrolls first (${sc}), then up to ${(Math.max(0, n - sc) * L1.cost).toLocaleString('en-US')} Souls`;
       if (!(await askOk(`Roll ${L1.h.name}'s ${traitName(L1.h.traits[TLAB.slot])} up to ${n} times, ${most}? It stops at the first of: ${L1.target.map((r) => traitName(r.t)).join(', ')}, and keeps it. Every other roll keeps the trait you have.`))) return;
-      run(async () => { try { return await traitRollFor(n, setStatus, pm); } finally { await leave(); } });
+      run(async () => { try { return await traitRollFor(n, setStatus, pm); } finally { await leave(); } }, wait(`rolling for a top ${L1.target.length}…`));
     };
     bindAdvSw(out); fitPanel();
   }
