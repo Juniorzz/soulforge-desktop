@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.93
+// @version      3.101.94
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.93'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.94'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -242,6 +242,10 @@
     bmDearGold: 250000, // …or listings worth 250,000+ gold (100+ Souls): 5% lower each time instead…
     bmRepriceXDear: 0.95,
     bmRepriceMaxDear: 6, // …up to 6 times (about 26% lower in all)
+    // your idea (Dec 15): Immortal, Arcane and Divine are rare. With no equal listed (and no earlier price), they start
+    // at this many times the game's reference value, then drop bmRareStep a day unsold, never below the reference value
+    bmRareStart: { 4: 3, 5: 4, 6: 5 },
+    bmRareStep: 0.9,
     bmSwapX: 1.25,    // window full: a candidate worth 1.25x+ the cheapest listing of ours takes its slot
     soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
     bmJunkMinX: 1.5,  // Bag cleanup: junk is listed at Mara (gold) only when it would fetch 1.5x+ the shop price after her 10%; Souls always
@@ -4935,9 +4939,10 @@
         const cp = comps.map(({ o }) => o.price);
         // none listed right now: the same item's earlier prices at Mara (price memory), else the game's reference value
         const mem = comps.length ? null : priceHistory(it, cur);
-        const raw = comps.length ? median(cp) * Math.sqrt(ref / median(comps.map(({ r }) => (cur === 'gold' ? r.gold : r.souls)))) * 0.95 : mem ? mem.median * 0.95 : ref;
+        const rare = !comps.length && !mem && CFG.bmRareStart[it.rarity] ? CFG.bmRareStart[it.rarity] : 0; // nothing to go by: start high
+        const raw = comps.length ? median(cp) * Math.sqrt(ref / median(comps.map(({ r }) => (cur === 'gold' ? r.gold : r.souls)))) * 0.95 : mem ? mem.median * 0.95 : ref * (rare || 1);
         const price = Math.max(lo, Math.min(hi, Math.round(raw)));
-        est[cur] = { price, comps: comps.length, mem: mem && mem.n, lo, hi, pmin: Math.min(...cp), pmax: Math.max(...cp) };
+        est[cur] = { price, comps: comps.length, mem: mem && mem.n, lo, hi, pmin: Math.min(...cp), pmax: Math.max(...cp), rare, floor: rare ? Math.max(lo, Math.min(hi, Math.round(ref))) : 0 };
       }
       const cur = est.souls ? 'souls' : 'gold'; // always Souls when the item accepts Souls
       return { uid: it.uid, it, est, cur, price: (est[cur] || {}).price, on: false, val: v.gold, junk: xIds.has(it.uid) };
@@ -4966,7 +4971,7 @@
     let html = `<div class="card"><div class="ch"><b>${nOn} of ${SELL.rows.length} ticked</b><span>${SELL.free} of ${SELL.lim} slots free at Mara</span></div><div class="rows">`;
     SELL.rows.slice(pg.from, pg.to).forEach((r, j) => {
       const i = pg.from + j, e = r.est[r.cur];
-      const ref = !e.comps && e.mem ? `usually ${Math.round(r.price / 0.95).toLocaleString('en-US')} (${e.mem} earlier listings)` : e.comps ? `${e.comps} similar at ${e.pmin.toLocaleString('en-US')}–${e.pmax.toLocaleString('en-US')}` : "no similar listings: the game's reference value";
+      const ref = e.rare ? `no equal listed: ${e.rare}× the game's reference value (${RARITY(r.it.rarity)}), 10% lower each day unsold` : !e.comps && e.mem ? `usually ${Math.round(r.price / 0.95).toLocaleString('en-US')} (${e.mem} earlier listings)` : e.comps ? `${e.comps} similar at ${e.pmin.toLocaleString('en-US')}–${e.pmax.toLocaleString('en-US')}` : "no similar listings: the game's reference value";
       html += `<div class="r"><input type="checkbox" class="tg" data-slon="${i}"${r.on ? ' checked' : ''} aria-label="Sell this item">`
         + `<div class="m"><div>${itemName(r.it)}</div><div class="s" title="${esc(ref)} · accepts ${e.lo.toLocaleString('en-US')}–${e.hi.toLocaleString('en-US')}">${esc(ref)}</div></div>`
         + `<input type="number" min="${e.lo}" max="${e.hi}" step="1" value="${r.price}" data-slp="${i}" style="width:84px" aria-label="Price">`
@@ -6498,7 +6503,9 @@
         const uid = l.item.uid, n = (rp[uid] && rp[uid].n) || 0;
         // Epic+ or expensive: small steps (and more of them), so a valuable piece isn't given away
         const dear = l.item.rarity >= CFG.bmDearRarity || bmVal(l.price, l.currency) >= CFG.bmDearGold;
-        const step = dear ? CFG.bmRepriceXDear : CFG.bmRepriceX, max = dear ? CFG.bmRepriceMaxDear : CFG.bmRepriceMax;
+        // Immortal+ (started high): 10% a day for as long as it takes; the reference value below is the floor
+        const rareIt = !!CFG.bmRareStart[l.item.rarity];
+        const step = rareIt ? CFG.bmRareStep : dear ? CFG.bmRepriceXDear : CFG.bmRepriceX, max = rareIt ? Infinity : dear ? CFG.bmRepriceMaxDear : CFG.bmRepriceMax;
         if (ours.has(uid) && n < max) { again.set(uid, { price: Math.round(l.price * step), cur: l.currency }); rp[uid] = { n: n + 1 }; back++; }
         else { markUnsold(uid); delete rp[uid]; ours.delete(uid); gone++; }
       }
@@ -6507,7 +6514,7 @@
       const plan = await sellPlan(say, [...extra, ...again.keys()], true);
       for (const r of plan.rows) {
         const a = again.get(r.uid);
-        if (a && r.est[a.cur]) { r.cur = a.cur; r.price = Math.min(r.est[a.cur].price, a.price); }
+        if (a && r.est[a.cur]) { r.cur = a.cur; r.price = Math.max(r.est[a.cur].floor || 0, Math.min(r.est[a.cur].price, a.price)); }
         r.v = bmVal(r.price, r.cur);
       }
       // 2) most valuable first; once the window is full, each one must beat the cheapest listing of ours by bmSwapX
