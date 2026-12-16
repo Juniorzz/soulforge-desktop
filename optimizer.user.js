@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.87
+// @version      3.101.88
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.87'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.88'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5716,6 +5716,9 @@
 
   // ------------------------------------------------------------ daily dungeons
   /** One check at a time: they all load their party into the same simulators. */
+  // the day the runs were all used, with the VIP state: VIP adds a 4th run per dungeon, so becoming VIP the same day
+  // opens the extra runs again
+  const dgKey = (s) => `${((s && s.daily) || {}).day || ''}${s && s.vip ? '|vip' : ''}`;
   function planDungeons(...a) { return simTurn(() => planDungeonsNow(...a)); }
   async function planDungeonsNow(status) {
     const sim = await loadSim();
@@ -7580,7 +7583,7 @@
       // (a step of its own: when it waited only for the lineup plan, it runs again right after step 2 plans it)
       let dgPlanWait = false;
       const dungeonStep = async () => {
-        if (advCfg('dungeons', true) && (manual || (advCfg('dgDay', '') !== (save.daily || {}).day && Date.now() > advCfg('dgNext', 0)))) {
+        if (advCfg('dungeons', true) && (manual || (advCfg('dgDay', '') !== dgKey(save) && Date.now() > advCfg('dgNext', 0)))) {
           let swapped = false;
           try {
             // a party left swapped by an interrupted run goes back first (so the snapshot is the real farming party)
@@ -7597,7 +7600,7 @@
               if (errs.length) parts.push('Dungeons skipped: ' + [...new Set(errs)].join(' · '));
               DGN = await planDungeons(say); // what's left
               const left = DGN.rows.reduce((a, x) => a + (x.entries || 0), 0);
-              if (!left) advSet('dgDay', (liveSave().daily || {}).day); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
+              if (!left) advSet('dgDay', dgKey(liveSave())); else advSet('dgNext', Date.now() + 2 * 3600 * 1000);
             }
           } catch (e) { parts.push('Dungeons skipped: ' + gameMsg(e.message)); advSet('dgNext', Date.now() + 2 * 3600 * 1000); }
           if (swapped && !liveSave().dungeon) { const u = lsGet(DEPTHS_SNAP, null); if (u) { try { await restoreSnap(u, say); localStorage.removeItem(DEPTHS_SNAP); parts.push('Dungeons: farming party restored'); } catch (_) { /* the next cycle puts it back */ } } }
@@ -8169,7 +8172,7 @@
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
     // today's dungeons not done and their retry time has come (e.g. they waited for the party plan after a reload)
-    const dgDue = advCfg('dungeons', true) && advCfg('dgDay', '') !== (s.daily || {}).day && advCfg('dgNext', 0) > 0 && now > advCfg('dgNext', 0);
+    const dgDue = advCfg('dungeons', true) && advCfg('dgDay', '') !== dgKey(s) && advCfg('dgNext', 0) > 0 && now > advCfg('dgNext', 0);
     const wbDue = advCfg('worldBoss', true) && !s.dungeon && (s.heroes || []).length >= 3 && wbTickets(s) > 0 && now > advCfg('wbNext', 0);
     if ((changed || due || dgDue || wbDue) && now - ADV_LAST_RUN > CFG.advMinGapSec * 1000) advisorCycle(false);
   }
