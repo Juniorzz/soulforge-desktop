@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.114
+// @version      3.101.118
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.114'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.118'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -111,7 +111,7 @@
     dustOreKeep: 2000,      // Dust kept on top of the forge reserves before spare Dust is turned into ore (40 → 1)
     scoreWorkers: true,     // party planner: lineup scores in the combat simulators too (in parallel; identical scores)
     simWorkers: 4,
-    labWorkers: 2,          // the trait reroll tool's own simulators (an eighth of the PC's threads at most; closed when idle)          // boss simulator: fights in parallel (each uses 1 core; the game and OBS stay free)
+    labWorkers: 4,          // the trait reroll tool's own simulators (an eighth of the PC's threads at most; closed after 10 idle min)          // boss simulator: fights in parallel (each uses 1 core; the game and OBS stay free)
     simFastRuns: 8,         // fights per option in the screening round
     bmEverySec: 600,        // Black Market: looks for upgrades every 10 min
     fragBuyShare: 0.5,      // Black Market: a played hero's missing class fragment is bought for up to half the spare gold…
@@ -3845,7 +3845,7 @@
       self.__sfoReset=(lvl)=>${wn}(lvl);
       self.__sfoVal=(its)=>${xm ? 'its.map(it=>' + xm[1] + '({item:it}))' : 'null'};
       self.__sfoFarm=(map,stage,pts,tacs,secs,seeds,mods)=>{let xp=0,sec=0,kills=0,deaths=0,wipes=0,boss=0,gold=0,drops=0,chests=0;const xpBy={};
-        for(const sd of seeds){const s=structuredClone(self.__sfoSave);for(const h of s.heroes){if(pts[h.uid])h.skillPts=pts[h.uid];if(tacs&&tacs[h.uid])h.tactics=tacs[h.uid];if(mods&&mods.eq&&mods.eq[h.uid])h.equippedSkills=mods.eq[h.uid];h.baseXp=0;}if(mods&&mods.order)s.heroes=mods.order.map(u=>s.heroes.find(h=>h.uid===u)).filter(Boolean);const L0=Object.fromEntries(s.heroes.map(h=>[h.uid,h.baseLevel]));const g0=s.gold||0;const c0=s.chests||0;const u0=new Set((s.bag||[]).map(i=>i.uid));
+        for(const sd of seeds){const s=structuredClone(self.__sfoSave);for(const h of s.heroes){if(pts[h.uid])h.skillPts=pts[h.uid];if(tacs&&tacs[h.uid])h.tactics=tacs[h.uid];if(mods&&mods.eq&&mods.eq[h.uid])h.equippedSkills=mods.eq[h.uid];if(mods&&mods.traits&&mods.traits[h.uid])h.traits=mods.traits[h.uid];h.baseXp=0;}if(mods&&mods.order)s.heroes=mods.order.map(u=>s.heroes.find(h=>h.uid===u)).filter(Boolean);const L0=Object.fromEntries(s.heroes.map(h=>[h.uid,h.baseLevel]));const g0=s.gold||0;const c0=s.chests||0;const u0=new Set((s.bag||[]).map(i=>i.uid));
           const k0=s.totalKills||0;const p=new self.__SfoSimC(s,{mapId:map,stage,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;
           g.save.trophyMiss={};const tm=()=>Object.values(g.save.trophyMiss||{}).reduce((a,b)=>a+b,0);let lt=0;
           const dead=new Set();while(p.seconds<secs&&!g.wipes&&!g.isTown){g.step();g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});
@@ -7369,19 +7369,22 @@
     const opt = { map: s.lastHuntMap, stage: s.stage || 1, pts: Object.fromEntries(s.heroes.map((x) => [x.uid, { ...(x.skillPts || {}) }])), tacs: null };
     const seeds = (n) => Array.from({ length: n }, (_, i) => 2000 + i * 7919), FAST = seeds(CFG.farmFastSeeds), FULL = seeds(CFG.farmSeeds);
     const base = clone(s); base.dungeon = null; base.heroes.forEach((x) => { delete x.traitOffer; });
-    const withT = (tt) => { const sv = clone(base); sv.heroes.find((x) => x.uid === uid).traits[slot] = clone(tt); return sv; };
+    // the save goes to the simulators once; each hunt carries only its trait change (same hunts, same seeds as one
+    // save per trait, so the same numbers), and the hunts of a batch spread over all the simulators at once
+    const job = (tt) => { if (!tt) return opt; const tr = clone(base.heroes.find((x) => x.uid === uid).traits); tr[slot] = clone(tt); return { ...opt, mods: { traits: { [uid]: tr } } }; };
     const score = (r) => balScore(r.xph, chestRate(opt.map, r, opt.stage));
-    const runOn = async (sv, sd) => { live(); await sim.setSave(sv); const r = (await sim.farmMany([opt], sd, CFG.farmSeconds))[0]; live(); return r; };
     const S = {}, t0 = Date.now(), total = odds.length + 1 + 9;
-    const tick = (k) => { const el = (Date.now() - t0) / 1000, left = k ? Math.round(el / k * (total - k)) : 0; say(`${h.name}: simulating traits ${k}/${total}${k ? ` · about ${left >= 60 ? Math.round(left / 60) + ' min' : left + ' s'} left` : ''}…`); };
+    let k = 0;
+    const tick = () => { const el = (Date.now() - t0) / 1000, left = k ? Math.round(el / k * (total - k)) : 0; say(`${h.name}: simulating traits ${k}/${total}${k ? ` · about ${left >= 60 ? Math.round(left / 60) + ' min' : left + ' s'} left` : ''}…`); };
+    const many = async (list, sd) => { const out = []; for (let i = 0; i < list.length; i += 12) { live(); const part = list.slice(i, i + 12); out.push(...(await sim.farmMany(part.map(job), sd, CFG.farmSeconds))); live(); k += part.length; tick(); } return out; };
     try {
-      // every possible trait with short hunts; then the best 8 again with the full check
-      tick(0);
-      const c1 = score(await runOn(base, FAST)); let k = 1;
-      for (const o of odds) { S[traitKey(o.t)] = { g: score(await runOn(withT(o.t), FAST)) / c1 - 1, full: false }; tick(++k); }
+      tick(); await sim.setSave(base); live();
+      // every possible trait with short hunts (the first is today's trait); then the best 8 again with the full check
+      const r1 = await many([null, ...odds.map((o) => o.t)], FAST), c1 = score(r1[0]);
+      odds.forEach((o, i) => { S[traitKey(o.t)] = { g: score(r1[i + 1]) / c1 - 1, full: false }; });
       const top = [...odds].sort((a, b) => S[traitKey(b.t)].g - S[traitKey(a.t)].g).slice(0, 8);
-      const c2 = score(await runOn(base, FULL)); tick(++k);
-      for (const o of top) { S[traitKey(o.t)] = { g: score(await runOn(withT(o.t), FULL)) / c2 - 1, full: true }; tick(++k); }
+      const r2 = await many([null, ...top.map((o) => o.t)], FULL), c2 = score(r2[0]);
+      top.forEach((o, i) => { S[traitKey(o.t)] = { g: score(r2[i + 1]) / c2 - 1, full: true }; });
     } finally {
       // the tool's simulators close after 10 idle minutes
       if (gen === TL_GEN) { clearTimeout(LAB_IDLE); LAB_IDLE = setTimeout(() => { if (LAB_SIM) LAB_SIM.close(); }, 10 * 60e3); }
@@ -7425,28 +7428,38 @@
     ADV_PARTY_SIG = ''; LAST_SIG = ''; // a new trait: gear and party are looked at again
   }
   /** Rolls up to n times (Trait Scrolls first, then Souls) until a trait from the best 5 that beats today's shows up,
-   *  keeps it, and stops; every other roll keeps today's trait. */
+   *  keeps it, and stops. Until then (your rule, Dec 16) any roll that beats the best trait so far is kept too, so if
+   *  no top 5 comes up the hero ends with the best trait those rolls gave (or today's one, if none beat it). */
   async function traitRollFor(n, say, payMode = 'auto') {
     const L0 = traitLabRows(); if (!L0) throw new Error('simulate the hero first');
     const want = new Set(L0.target.map((r) => r.k)), uid = TLAB.uid, slot = TLAB.slot;
-    if (!want.size) return `${L0.h.name} already has one of the best traits for this slot`;
-    let used = 0, souls = 0, sc = 0, got = null;
+    if (!want.size) return { msg: `${L0.h.name} already has one of the best traits for this slot`, short: `${esc(L0.h.name)} already has one of its best traits (${esc(traitName(L0.h.traits[slot]))}): no rolls needed.` };
+    const from = L0.h.traits[slot];
+    let used = 0, souls = 0, sc = 0, got = null, best = null, bestG = 0; // gains measured from today's trait
     for (let i = 0; i < n; i++) {
       // your choice (Dec 16): Trait Scrolls first then Souls, Souls only, or Scrolls only
       const pay = payMode === 'cash' ? 'cash' : payMode === 'scroll' ? 'scroll' : scrolls(liveSave()) > 0 ? 'scroll' : 'cash';
       if (pay === 'scroll' && scrolls(liveSave()) < 1) break;
       if (pay === 'cash' && soulsFree() < L0.cost) break;
       say(`Rolling ${L0.h.name}'s trait (${i + 1}/${n})…`);
+      const waiting = !!(liveSave().heroes.find((x) => x.uid === uid) || {}).traitOffer; // one you rolled at the altar: already paid
       const offer = await traitRollOnce(uid, slot, pay);
-      used++; if (pay === 'scroll') sc++; else souls += L0.cost;
+      used++; if (!waiting) { if (pay === 'scroll') sc++; else souls += L0.cost; }
       if (want.has(traitKey(offer.trait))) { await traitTake(uid, true); got = offer.trait; break; }
-      await traitTake(uid, false);
+      // not a top 5: kept only if it hunts better than the best so far (a trait not simulated is never taken)
+      const g = L0.rel(traitKey(offer.trait));
+      if (g != null && g > bestG) { await traitTake(uid, true); best = offer.trait; bestG = g; } else await traitTake(uid, false);
     }
     if (!used) throw new Error(payMode === 'scroll' ? 'no Trait Scroll left' : `a roll costs ${L0.cost} Souls (${soulsFree()} free)`);
     const msg = `Trait rolls on ${L0.h.name}: ${used} roll(s) (${[sc && `${sc} Trait Scroll(s)`, souls && `${souls.toLocaleString('en-US')} Souls`].filter(Boolean).join(' + ') || 'nothing'}) · `
-      + (got ? `got ${traitName(got)} (${fmtTraitGain(L0.rel(traitKey(got)))} hunting), kept it` : `none of the best 5 came up: kept ${traitName(L0.h.traits[slot])}`);
+      + (got ? `got ${traitName(got)} (${fmtTraitGain(L0.rel(traitKey(got)))} hunting), kept it`
+        : best ? `none of the best 5 came up: kept the best roll, ${traitName(best)} (${fmtTraitGain(bestG)} hunting vs ${traitName(from)})`
+          : `none of the rolls beat ${traitName(from)}: kept it`);
     forgeLogAdd(msg);
-    return msg;
+    const end = got || best, paid = [sc && `${sc} Trait Scroll${sc === 1 ? '' : 's'}`, souls && `${souls.toLocaleString('en-US')} Souls`].filter(Boolean).join(' + ') || 'nothing';
+    const short = end ? `${esc(L0.h.name)}: ${esc(traitName(from))} → <b>${esc(traitName(end))}</b>, <b class="up">${fmtTraitGain(got ? L0.rel(traitKey(got)) : bestG)}</b> hunting · ${used} roll${used === 1 ? '' : 's'}, ${paid}`
+      : `${esc(L0.h.name)}: no roll beat ${esc(traitName(from))}, kept it · ${used} roll${used === 1 ? '' : 's'}, ${paid}`;
+    return { msg, short };
   }
   const fmtTraitGain = (g) => (g == null ? '?' : `${g >= 0 ? '+' : ''}${(g * 100).toFixed(1)}%`);
   async function doTransfer(x, status) {
@@ -8710,84 +8723,54 @@
     bindAdvSw(out); fitPanel();
   }
   /** Grow → Traits: pick a party hero, see the best traits a roll can give (simulated) with their odds, and roll. */
+  let TL_RES = null; // the last result line, shown on the card
+  // the slot worth replacing on a two-trait hero: the one the team misses least
+  const traitSlotPick = (x) => { let slot = 0; if ((x.traits || []).length > 1) { const base = teamValue(liveSave()); let lo = Infinity; x.traits.forEach((_, i) => { const sv = clone(liveSave()); sv.heroes.find((y) => y.uid === x.uid).traits.splice(i, 1); const loss = base - teamValue(sv); if (loss < lo) { lo = loss; slot = i; } }); } return slot; };
+  /** Trait reroll (your design, Dec 16): pick a hero, say how many rolls, OK the cost; it simulates every trait a roll
+   *  can give (its own simulators), rolls (Trait Scrolls first, then Souls) until one of the best 5, keeping the best
+   *  roll otherwise, and shows only the trait it ended with and how much better the hero hunts. */
   function renderTraitLab(out, head) {
     const s = liveSave(); if (!s) return;
-    const L = TLAB && traitLabRows(), h = L && L.h, sc = scrolls(s), free = soulsFree(s);
-    const pay = lsGet('sfo.traitPay', 'auto');
+    const sc = scrolls(s), free = soulsFree(s), n0 = Math.max(1, Math.min(500, lsGet('sfo.traitN', 20)));
+    const pick = s.heroes.find((x) => x.uid === TL_PICK);
+    const busy = !!(TL_SIM || TL_WAIT);
     let html = head + `<div class="card"><div class="ch"><b>Trait reroll</b><span>${free.toLocaleString('en-US')} Souls · ${sc} Trait Scroll${sc === 1 ? '' : 's'}</span></div>`
-      + `<p class="lead opt" style="margin:0 0 6px">Pick a hero: every trait a roll can give is simulated while hunting here, then you roll. ${info("The Trait Altar rolls one trait for a few Souls or a Trait Scroll, and you keep whichever you like. The % is the hunting score (XP and hero chests, your 50/50 rule) against the trait the hero has now. Rolling happens in town or at the Camp.")}</p>`
-      + `<div class="acts">${s.heroes.map((x) => `<button class="b sm${(TL_SIM && TL_PICK != null ? TL_PICK === x.uid : TLAB && TLAB.uid === x.uid) ? ' pri' : ''}" data-tlh="${x.uid}">${esc(x.name)}</button>`).join('')}</div>`;
-    if (TL_SIM) html += `<p class="lead" style="margin-top:6px"><span class="up">${esc(TL_SIM)}</span></p>`;
-    if (TL_WAIT) html += `<p class="lead" style="margin-top:6px"><span class="up">${esc(TL_WAIT)}</span></p>`;
-    if (TLAB && !L && !TL_SIM) html += `<p class="lead" style="margin-top:6px">${esc(TLAB.name)} changed (left the party or lost the trait): pick a hero again.</p>`;
-    if (L && !TL_SIM) {
-      const tr0 = h.traits || [], offer = h.traitOffer;
-      if (tr0.length > 1) html += `<div class="acts" style="margin-top:6px">${tr0.map((x, i) => `<button class="b sm${i === TLAB.slot ? ' pri' : ''}" data-tls="${i}">Slot ${i + 1}: ${esc(traitName(x))}</button>`).join('')}</div>`;
-      html += `<p class="lead" style="margin:6px 0 0">${esc(h.name)} now: <b>${esc(traitName(tr0[TLAB.slot]))}</b> · simulated at ${esc(TLAB.where)} ${ago(TLAB.at)}</p>`;
-      html += '<div class="rows">' + L.top.map((r, i) => `<div class="r"><div class="m"><div>${i + 1}. ${esc(traitName(r.t))}</div><div class="s">${(r.p * 100).toFixed(r.p < 0.01 ? 2 : 1)}% a roll${r.full ? '' : ' · short check'}</div></div><b class="${r.g >= CFG.traitTargetMin ? 'up' : r.g < 0 ? 'down' : 'muted'}">${fmtTraitGain(r.g)}</b></div>`).join('') + '</div>';
-      if (offer) {
-        const g = L.rel(traitKey(offer.trait));
-        html += `<div class="verdict">${ic('sparkles')}<span>Rolled <b>${esc(traitName(offer.trait))}</b>: ${g == null ? 'not simulated' : `${fmtTraitGain(g)} hunting vs ${esc(traitName(tr0[TLAB.slot]))}`}. Keep it?</span></div>`
-          + `<div class="acts"><button class="b${g != null && g > 0 ? ' pri' : ''}" data-tlk="1">Keep new</button><button class="b${g == null || g <= 0 ? ' pri' : ''}" data-tlk="0">Keep ${esc(traitName(tr0[TLAB.slot]))}</button></div>`;
-      } else {
-        const p = L.pHit, need = p > 0 ? Math.ceil(Math.log(0.1) / Math.log(1 - Math.min(0.999, p))) : 0;
-        const n0 = Math.max(1, Math.min(need || 1, 500));
-        html += `<p class="lead" style="margin:6px 0 0">${L.target.length ? `One of the ${L.target.length} better ones: ${(p * 100).toFixed(1)}% a roll · about ${Math.round(1 / Math.max(p, 1e-9))} rolls on average (${need} for a 90% chance)` : 'Already one of the best 5 for this slot.'} · a roll: ${L.cost} Souls or 1 Trait Scroll</p>`
-          + `<div class="acts" style="margin-top:6px"><button class="b" data-tlr="scroll"${sc ? '' : ' disabled'}>Roll once (Scroll)</button><button class="b" data-tlr="cash"${free >= L.cost ? '' : ' disabled'}>Roll once (${L.cost} Souls)</button></div>`
-          + (L.target.length ? `<div class="acts" style="margin-top:6px"><span class="hint">Roll up to</span><input type="number" min="1" max="500" step="1" value="${n0}" data-tln style="width:60px" aria-label="Most rolls"><select data-tlpay aria-label="Pay with">`
-            + [['auto', 'Scrolls, then Souls'], ['cash', 'Souls only'], ['scroll', 'Scrolls only']].map(([k, v]) => `<option value="${k}"${k === pay ? ' selected' : ''}>${v}</option>`).join('')
-            + `</select><button class="b pri" data-tlgo>Roll for a top ${L.target.length}</button></div>` : '');
-      }
-    }
+      + `<div class="acts">${s.heroes.map((x) => `<button class="b sm${pick && pick.uid === x.uid ? ' pri' : ''}" data-tlh="${x.uid}"${busy ? ' disabled' : ''}>${esc(x.name)}</button>`).join('')}</div>`;
+    if (pick && !busy) html += `<div class="acts" style="margin-top:6px"><input type="number" min="1" max="500" step="1" value="${n0}" data-tln style="width:60px" aria-label="Rolls"><span class="hint">rolls</span><button class="b pri" data-tlgo>Roll</button>`
+      + `${info('Trait Scrolls first, then Souls. Every trait a roll can give is simulated first (about a minute). Rolling stops at one of the best 5; otherwise the hero keeps the best trait the rolls gave, or the one it has if none beat it.')}</div>`;
+    const line = TL_SIM || TL_WAIT;
+    if (line) html += `<p class="lead" style="margin-top:6px"><span class="up">${esc(line)}</span></p>`;
+    else if (TL_RES) html += `<p class="lead" style="margin-top:6px">${TL_RES}</p>`;
     out.innerHTML = html + '</div>';
-    // a click while the optimizer is busy (an Advisor check runs for minutes) waits for it instead of doing nothing,
-    // and the card says what's happening right away
     // (the panel may be rebuilt meanwhile: always draw into the card that's on screen now)
     const redraw = () => { const o = box.querySelector('.advres'); if (o && lsGet('sfOtim.growView', 'map') === 'trait') renderTraitLab(o, head); };
-    const run = async (fn, label) => {
-      if (TL_WAIT) return;
-      TL_WAIT = label || 'Working…'; redraw();
-      try {
-        while (BUSY) await sleep(1000);
-        BUSY = true; TL_WAIT = label ? label.replace(/^Waiting[^:]*: /, '') : 'Working…'; redraw();
-        try { const m = await fn(); if (m) setStatus(m); } catch (e) { setStatus('Trait reroll stopped: ' + gameMsg(e.message)); } finally { BUSY = false; }
-      } finally { TL_WAIT = null; redraw(); }
-    };
-    const wait = (what) => (BUSY ? `Waiting for the current check to finish, then: ${what}` : what);
-    const leave = async () => { if (CAMP_BY_US) { await leaveCamp(); CAMP_BY_US = false; } };
-    // simulating needs no turn: the tool's own simulators. A newer click cancels the one running
-    const simulate = (uid, slot) => {
-      const x = liveSave().heroes.find((y) => y.uid === uid); if (!x) return;
-      const g = TL_GEN + 1;
-      TL_PICK = uid; TL_SIM = `${x.name}: starting…`; redraw();
-      traitLabRun(uid, slot, (m) => { if (g === TL_GEN) { TL_SIM = m; redraw(); } })
-        .then(() => { if (g === TL_GEN) { TL_SIM = null; setStatus(`${x.name}: traits simulated`); redraw(); } })
-        .catch((e) => { if (g === TL_GEN) { TL_SIM = null; setStatus('Trait simulation stopped: ' + gameMsg(e.message)); redraw(); } });
-    };
-    out.querySelectorAll('[data-tlh]').forEach((b) => { b.onclick = () => {
-      const uid = +b.dataset.tlh, x = liveSave().heroes.find((y) => y.uid === uid); if (!x) return;
-      if (!TL_SIM && TLAB && TLAB.uid === uid && Date.now() - TLAB.at < 6 * 3600e3 && traitLabRows()) return;
-      if (TL_SIM && TL_PICK === uid) return; // already simulating this one
-      // two traits: start with the one the team misses least (the one worth replacing)
-      let slot = 0;
-      if ((x.traits || []).length > 1) { const base = teamValue(liveSave()); let lo = Infinity; x.traits.forEach((_, i) => { const sv = clone(liveSave()); sv.heroes.find((y) => y.uid === uid).traits.splice(i, 1); const loss = base - teamValue(sv); if (loss < lo) { lo = loss; slot = i; } }); }
-      simulate(uid, slot);
-    }; });
-    out.querySelectorAll('[data-tls]').forEach((b) => { b.onclick = () => simulate(TLAB.uid, +b.dataset.tls); });
-    out.querySelectorAll('[data-tlr]').forEach((b) => { b.onclick = () => run(async () => { const o = await traitRollOnce(TLAB.uid, TLAB.slot, b.dataset.tlr); return `Rolled ${traitName(o.trait)}`; }, wait('rolling…')); });
-    out.querySelectorAll('[data-tlk]').forEach((b) => { b.onclick = () => run(async () => {
-      const L1 = traitLabRows(), o = L1 && L1.h.traitOffer, take = b.dataset.tlk === '1';
-      await traitTake(TLAB.uid, take); await leave();
-      const m = o ? `Trait roll on ${L1.h.name}: ${take ? `${traitName(o.trait)} replaces ${traitName(L1.h.traits[TLAB.slot])}` : `kept ${traitName(L1.h.traits[TLAB.slot])} (rolled ${traitName(o.trait)})`}` : 'Done';
-      forgeLogAdd(m); return m; }, wait('saving your choice…')); });
-    const ps = out.querySelector('[data-tlpay]'); if (ps) ps.onchange = () => lsSet('sfo.traitPay', ps.value);
+    out.querySelectorAll('[data-tlh]').forEach((b) => { b.onclick = () => { TL_PICK = +b.dataset.tlh; TL_RES = null; redraw(); }; });
+    const ni = out.querySelector('[data-tln]'); if (ni) ni.onchange = () => lsSet('sfo.traitN', Math.max(1, Math.min(500, Math.round(+ni.value || 1))));
     const go = out.querySelector('[data-tlgo]');
     if (go) go.onclick = async () => {
-      const L1 = traitLabRows(); if (!L1 || BUSY) return;
-      const n = Math.max(1, Math.min(500, Math.round(+out.querySelector('[data-tln]').value || 1))), pm = (ps && ps.value) || 'auto';
-      const most = pm === 'scroll' ? `up to ${Math.min(n, sc)} Trait Scroll(s)` : pm === 'cash' ? `up to ${(n * L1.cost).toLocaleString('en-US')} Souls` : `Trait Scrolls first (${sc}), then up to ${(Math.max(0, n - sc) * L1.cost).toLocaleString('en-US')} Souls`;
-      if (!(await askOk(`Roll ${L1.h.name}'s ${traitName(L1.h.traits[TLAB.slot])} up to ${n} times, ${most}? It stops at the first of: ${L1.target.map((r) => traitName(r.t)).join(', ')}, and keeps it. Every other roll keeps the trait you have.`))) return;
-      run(async () => { try { return await traitRollFor(n, setStatus, pm); } finally { await leave(); } }, wait(`rolling for a top ${L1.target.length}…`));
+      const x = liveSave().heroes.find((y) => y.uid === TL_PICK); if (!x) return;
+      const n = Math.max(1, Math.min(500, Math.round(+ni.value || 1))); lsSet('sfo.traitN', n);
+      const cost = traitRollCost(x.rarity || 0), useSc = Math.min(n, sc), souls = (n - useSc) * cost;
+      const total = [useSc && `${useSc} Trait Scroll${useSc === 1 ? '' : 's'}`, souls && `${souls.toLocaleString('en-US')} Souls`].filter(Boolean).join(' + ');
+      if (!(await askOk(`Roll ${x.name}'s trait up to ${n} time${n === 1 ? '' : 's'}: at most ${total}${souls > free ? ` (you have ${free.toLocaleString('en-US')} free Souls: it stops when they run out)` : ''}. It stops early on one of the best 5 traits.`))) return;
+      TL_RES = null;
+      try {
+        // 1) simulate (own simulators, no wait), unless done for this hero and slot in the last 6 h
+        const slot = traitSlotPick(x);
+        if (!(TLAB && TLAB.uid === x.uid && TLAB.slot === slot && Date.now() - TLAB.at < 6 * 3600e3 && traitLabRows())) {
+          TL_SIM = `${x.name}: simulating traits…`; redraw();
+          await traitLabRun(x.uid, slot, (m) => { TL_SIM = m; redraw(); });
+        }
+        TL_SIM = null;
+        // 2) roll: needs the optimizer's turn (it may travel to town or the Camp)
+        TL_WAIT = BUSY ? 'Waiting for the current check to finish, then rolling…' : 'Rolling…'; redraw();
+        while (BUSY) await sleep(1000);
+        BUSY = true;
+        try {
+          const r = await traitRollFor(n, (m) => { TL_WAIT = m; redraw(); }, 'auto');
+          TL_RES = r.short; setStatus(r.msg);
+        } finally { BUSY = false; if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* back to hunting next check */ } CAMP_BY_US = false; } }
+      } catch (e) { TL_RES = `Trait reroll stopped: ${esc(gameMsg(e.message))}`; } finally { TL_SIM = null; TL_WAIT = null; redraw(); }
     };
     bindAdvSw(out); fitPanel();
   }
@@ -8803,7 +8786,12 @@
       const rows = all.map((o, i) => ({ map: mapName(o.map), id: o.map, stage: o.stage, lv: stageLv(o.map, o.stage), xph: Math.round(rs[i].xph / n), chestH: +chestRate(o.map, rs[i], o.stage).toFixed(2), wipes: rs[i].wipes, deathsH: rs[i].sec ? +(rs[i].deaths / rs[i].sec * 3600).toFixed(1) : 0, goldH: Math.round(rs[i].goldH || 0) }));
       const plan = await planTravelNow(() => {});
       return { rows, pick: plan.best && { map: plan.best.map, stage: plan.best.stage, chestPick: !!plan.best.chestPick, matPick: !!plan.best.matPick, fragPick: !!plan.best.fragPick, xpLoss: plan.best.xpLoss || 0, short: plan.best.short || 0 }, action: plan.action, cur: plan.cur, boss: plan.boss && { wins: plan.boss.wins, runs: plan.boss.runs }, frontier: plan.frontier, fStage: plan.fStage };
-    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, fragState: async () => fragState(liveSave()), traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+    }), carriers: async () => { CARRY = null; const c = await traitCarriers(); return c.why; }, uses: () => USES && { n: USES.set.size, maps: USES.maps }, fragOffers: () => fragOffers(), fragBuyers: () => fragBuyers(liveSave()).map((h) => h.name), planWorldBoss: (q) => planWorldBoss(q || (() => {})), swapBoards: () => swapBoards(), swapSpare: () => swapSpare(liveSave()).map((x) => x.uid), swapState: () => ({ on: swapOn(), info: SWAP_INFO, hold: [...swapHold()], wanted: [...SWAP_WANTED] }), mailSwap: async () => { const p = []; await mailSwapStep(p, () => {}); return p; }, freeSpin: async () => { const p = []; await freeSpin(p); return p; }, fragState: async () => fragState(liveSave()), traitProof: async (uid, slot, n) => { const s = liveSave(), h = s.heroes.find((x) => x.uid === uid), odds = traitOdds(h, slot).slice(0, n || 3), sim = await loadSim(true);
+      const opt = { map: s.lastHuntMap, stage: s.stage || 1, pts: Object.fromEntries(s.heroes.map((x) => [x.uid, { ...(x.skillPts || {}) }])), tacs: null }, sd = [2000, 9919];
+      const base = clone(s); base.dungeon = null; base.heroes.forEach((x) => { delete x.traitOffer; });
+      const ta = performance.now(); const old = []; for (const o of odds) { const sv = clone(base); sv.heroes.find((x) => x.uid === uid).traits[slot] = clone(o.t); await sim.setSave(sv); old.push((await sim.farmMany([opt], sd, CFG.farmSeconds))[0]); }
+      const tb = performance.now(); await sim.setSave(base); const nw = await sim.farmMany(odds.map((o) => { const tr = clone(h.traits); tr[slot] = clone(o.t); return { ...opt, mods: { traits: { [uid]: tr } } }; }), sd, CFG.farmSeconds); const tc = performance.now();
+      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
