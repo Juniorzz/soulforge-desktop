@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.106
+// @version      3.101.107
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.106'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.107'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6550,7 +6550,8 @@
    */
   const bmVal = (price, cur) => price * (cur === 'souls' ? CFG.soulGold : 1);
   /** Heroes you approved for sale one by one (never chosen by the optimizer): each keeps its listing price until a day
-   *  passes unsold (then 10% lower) or a hero as good (same subclass and rarity, evolved alike, at least its level) is
+   *  passes unsold (then 10% lower, but not under the cheapest other hero of the same rarity listed, so it settles at the
+   *  going price for that rarity) or a hero as good (same subclass and rarity, evolved alike, at least its level) is
    *  listed cheaper (then just under it); never under the floor you approved. Put in the party: the sale stops. */
   async function heroSell(S, listings, done, now, say) {
     let ho = lsGet('sfo.bmHeroOurs', []); if (!ho.length) return;
@@ -6565,7 +6566,8 @@
       const h = l ? l.hero : inRoster, cheap = offs.filter((o) => asGood(o.hero, h)).map((o) => o.price);
       const c = cheap.length ? Math.min(...cheap) : null, price = l ? l.price : e.price;
       const stale = l ? now - (l.listedAt || now) >= CFG.bmRepriceH * 3600e3 || (l.expiresAt && now >= l.expiresAt) : true;
-      let np = c != null && c < price ? Math.floor(c * 0.95) : stale ? Math.round(price * CFG.fragStep) : price;
+      const peers = offs.filter((o) => o.hero.rarity === h.rarity).map((o) => o.price), peer = peers.length ? Math.min(...peers) : null;
+      let np = c != null && c < price ? Math.floor(c * 0.95) : stale ? (peer != null && price <= peer ? price : Math.max(Math.round(price * CFG.fragStep), peer || 0)) : price;
       np = Math.max(e.floor, np);
       if (l && np === price && !(l.expiresAt && now >= l.expiresAt)) { keep.push(e); continue; } // at the floor (or not due): left as it is
       if (l) { const r = await S.getState().send({ type: 'bmCancel', id: l.id }); await sleep(500); if (r && r.error) { keep.push(e); continue; } }
