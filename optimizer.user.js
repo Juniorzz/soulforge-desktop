@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.129
+// @version      3.101.130
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.129'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.130'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3809,7 +3809,8 @@
     // the main code; the self-test checks both give identical scores). Any missing: lineups are scored on the page.
     const scoreGame = (() => {
       const o = (re) => { const m = [...src.matchAll(re)]; return m.length === 1 ? m[0] : null; };
-      const x5 = o(/function ([\w$]+)\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}(?:var|const|let) [\w$]+=\{attack:1,aspd:/g);
+      // since the Dec 17 evening update a subclass multiplier table follows it ({atirador_veloz:.939,...}) instead of {attack:1,aspd:
+      const x5 = o(/function ([\w$]+)\(e,t\)\{return [\w$]+\(t,[\w$]+\(e,t\)\)\}(?:var|const|let) [\w$]+=\{(?:attack:1,aspd:|[a-z_]+:[\d.]+,)/g);
       const rq = o(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<n\.reqLevel/g);
       const one1 = (re) => { const m = o(re); return m && m[1]; };
       const v = {
