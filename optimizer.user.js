@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.124
+// @version      3.101.126
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.124'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.126'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -88,6 +88,9 @@
     // Damage is summed in absolute value: whoever hits harder weighs more, and the tank's damage counts
     // for what it actually deals. 10% more tank survival is worth the same as 10% more team damage.
     survWeight: { dps: 0.10, tank: 1, heal: 0.10 },
+    // a DPS twice as tough as with today's gear is safe: more toughness is worth nothing. Without the cap, a weapon with
+    // a little lifesteal read as "never dies" (200x) and an Arcane weapon worth +12% XP/h in the real hunt lost (Dec 17)
+    survCap: { dps: 2 },
     healWeight: 1,
     progScoreShare: 0.82,   // progress bar: share of a party plan spent scoring lineups (measured: 93 of 114 s; the rest: real combat checks)
     progHuntShare: 0.7,     // …and of each real check spent on the hunt (measured ~1.5 of 2.1 s; the rest: the boss)
@@ -1063,7 +1066,8 @@
     rs.forEach((r, i) => {
       dmg += r.m.dps;
       if (role[i] === 'off') return;
-      s += (CFG.survWeight[role[i]] ?? 0.1) * Math.log(Math.max(1e-6, r.m.surv));
+      const cap = CFG.survCap[role[i]];
+      s += (CFG.survWeight[role[i]] ?? 0.1) * Math.log(Math.max(1e-6, cap ? Math.min(cap, r.m.surv) : r.m.surv));
       if (role[i] === 'heal') s += CFG.healWeight * Math.log(1 + r.m.heal);
     });
     // while hunting, the party's XP and drop bonuses (the game takes the best hero's, not a sum) count too:
@@ -7602,6 +7606,28 @@
    * current lineup there by CFG.futureMinGain with no wipes and as many boss wins. Cached per roster.
    */
   let FUTURE = null;
+  /** A typical Trait Seed roll for h's empty slot: the median (by odds) of every possible trait, ranked by the team
+   *  score with h in the party (the hero of the same role steps aside, else the least rare one). Party traits count. */
+  function seedMedian(s, h, R) {
+    const odds = traitOdds(h, (h.traits || []).length);
+    if (!odds.length) return null;
+    const { X5 } = GAME, focus = lsGet(LS.focus, 'caca'), mix = monsterMix(s.mapId, focus), pool = monsterPool(s.mapId, focus, null);
+    const party = s.heroes.slice();
+    let k = party.findIndex((x) => x.uid === h.uid);
+    if (k < 0) k = party.findIndex((x) => roleOf(x, R) === roleOf(h, R));
+    if (k < 0) k = party.reduce((b, x, i) => ((x.rarity || 0) < (party[b].rarity || 0) ? i : b), 0);
+    const at = (hh) => { const heroes = party.map((x, i) => (i === k ? hh : x)); return { sv: { ...s, heroes }, heroes }; };
+    const role = at(h).heroes.map((x) => roleOf(x, R));
+    const b0 = at(h), ref = b0.heroes.map((x) => { const st = X5(b0.sv, x); return st.maxHp * (100 + (st.def || 0)) / 100 / (1 - Math.min(0.75, st.evade || 0)) / Math.max(0.05, intakeMul(st, x, mix)) / CFG.survHorizonS; });
+    const score = (tr) => {
+      const { sv, heroes } = at({ ...h, traits: tr }), sts = heroes.map((x) => X5(sv, x)), tc = teamCtx(sts);
+      return teamScore(sts.map((st, i) => ({ st, m: model(st, heroes[i], { ...tc, hunt: focus !== 'chefe', aoeTargets: CFG.aoeTargets[focus] ?? 3, refInc: ref[i], nHeroes: heroes.length, mix, pool }) })), role);
+    };
+    const rows = odds.map((o) => ({ o, v: score([...(h.traits || []), o.t]) })).sort((a, b) => a.v - b.v);
+    let acc = 0;
+    for (const r of rows) { acc += r.o.p; if (acc >= 0.5) return r.o.t; }
+    return rows[rows.length - 1].o.t;
+  }
   async function futurePick(P, live, block, say) {
     const sig = advSig(live).split('|').slice(0, 2).join('|');
     if (FUTURE && FUTURE.sig === sig && FUTURE.until > Date.now()) return FUTURE.pick;
@@ -7619,6 +7645,15 @@
       // Lv 35 everyone here is simulated evolved (+15% stats, the evolved skills), the stored heroes and the party alike,
       // so a hero who happens to be evolved already doesn't beat a rarer one who isn't yet. Only this copy changes
       if (L2 >= 35) for (const h of [...s.heroes, ...(s.roster || [])]) if (h.subclassId && !h.evolved) { h.evolved = true; delete h.equippedSkills; }
+      // your rule (Dec 17): the same goes for the 2nd trait. An empty slot (a Trait Seed grows it) counts as a typical
+      // roll, the median of its odds by team score, for the party and the rarer stored heroes alike, so a hero with two
+      // traits doesn't beat a rarer one only because the seed wasn't used yet. Only this copy changes
+      const R0 = loadRoles(), seeded = [];
+      for (const h of [...s.heroes, ...(s.roster || []).filter((x) => rare.some((r) => r.uid === x.uid))]) {
+        if ((h.traits || []).length !== 1) continue;
+        const t = seedMedian(s, h, R0);
+        if (t) { h.traits = [...h.traits, clone(t)]; seeded.push(h.uid); }
+      }
       const forge = lsGet(LS.autoForge, false);
       say(`Looking ahead: would a rarer hero be stronger at Lv ${L2}?`);
       const F = await planParty(s, loadRoles(), lsGet(LS.focus, 'caca'), { keepRoles: lsGet('sfOtim.partyKeepRoles', true), equalWeapon: forge }, say);
@@ -7636,7 +7671,8 @@
         && x.hunt && c.hunt && x.hunt.xph >= c.hunt.xph * (1 + (sameUp(x) ? 0 : CFG.futureMinGain)) && !x.hunt.wipes
         && (!x.boss || !c.boss || x.boss.wins >= c.boss.wins) && x.inc.every((h) => !(block[h.uid] > Date.now()) && upOk(heroOf(h.uid))));
       const f = benefitOrder(ok, (x) => x.hunt.xph, (x) => x.inc.some((h) => isDps(heroOf(h.uid))))[0];
-      if (f) pick = { f, gain: f.hunt.xph / c.hunt.xph - 1, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})` };
+      if (f) pick = { f, gain: f.hunt.xph / c.hunt.xph - 1, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})`
+        + (f.inc.some((h) => seeded.includes(h.uid)) ? ' · counting a typical Trait Seed roll for the empty 2nd trait' : '') };
     }
     FUTURE = { sig, pick, until: Date.now() + (pick ? 12 : 1) * 3600 * 1000 }; // a 'nobody' answer is re-checked hourly
     return pick;
@@ -8852,7 +8888,7 @@
       const base = clone(s); base.dungeon = null; base.heroes.forEach((x) => { delete x.traitOffer; });
       const ta = performance.now(); const old = []; for (const o of odds) { const sv = clone(base); sv.heroes.find((x) => x.uid === uid).traits[slot] = clone(o.t); await sim.setSave(sv); old.push((await sim.farmMany([opt], sd, CFG.farmSeconds))[0]); }
       const tb = performance.now(); await sim.setSave(base); const nw = await sim.farmMany(odds.map((o) => { const tr = clone(h.traits); tr[slot] = clone(o.t); return { ...opt, mods: { traits: { [uid]: tr } } }; }), sd, CFG.farmSeconds); const tc = performance.now();
-      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), autoLineup: (...a) => autoLineup(...a),
+      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), seedMedian: (...a) => seedMedian(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
