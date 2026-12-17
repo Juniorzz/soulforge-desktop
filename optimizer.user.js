@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.122
+// @version      3.101.124
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.122'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.124'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3825,7 +3825,7 @@
       self.__SfoDP=${dPf[1]};self.__SfoDU=${dUf[1]};self.__SfoDD=${dDf[1]};self.__sfoDgDefs=()=>({list:Object.values(${dDefs[2]}).map(d=>({id:d.id,name:d.name,blurb:d.blurb})),diffs:${dDefs[1]}.map((c,i)=>({i,name:c.name,reqMap:c.reqMap,rewardMul:c.rewardMul,open:!!self.__SfoDD(self.__sfoSave,i)})),
         entries:Object.fromEntries(Object.keys(${dDefs[2]}).map(id=>[id,self.__SfoDU(self.__sfoSave,id)]))});
       self.__sfoDaily=(id,diff,seeds)=>{let wins=0,sec=0;for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.daily.used={};s.settings.autoDepths=false;
-        const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=self.__SfoDP(g,id,diff);if(err)return{err:String(err)};
+        const p=new self.__SfoSimC(self.__sfoSeed(s,sd),{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=self.__SfoDP(g,id,diff);if(err)return{err:String(err)};
         const t0=g.save.playSeconds,w0=g.save.dungeonsWon||0;let n=0;while(g.save.dungeon&&n<40000){g.step();n++;}
         wins+=(g.save.dungeonsWon||0)>w0?1:0;sec+=g.save.playSeconds-t0;}return{wins,runs:seeds.length,sec:sec/seeds.length}};` : '';
     // the Depths: the game's own start (next floor) with its auto-climb on, run until the party loses; restarted when
@@ -3833,7 +3833,7 @@
     const dDp = opt1(/function ([\w$]+)\(e\)\{let t=e\.save;if\(!e\.partyFull\)return`[^`]*`;if\(t\.dungeon\)return`[^`]*`;[\w$]+\(t\);let n=t\.depthsFloor\+1/g);
     const depthsCode = dDp ? `
       self.__SfoDS=${dDp[1]};self.__sfoDepths=(seeds,maxGain)=>{const out=[];for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.settings.autoDepths=true;const f0=s.depthsFloor||0;
-        const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
+        const p=new self.__SfoSimC(self.__sfoSeed(s,sd),{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
         for(let k=0;k<maxGain;k++){const b=g.save.depthsFloor||0;if(b-f0>=maxGain)break;const err=self.__SfoDS(g);if(err)return{err:String(err)};let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
         out.push({gain:(g.save.depthsFloor||0)-f0,sec:g.save.playSeconds-t0});}return out};` : '';
     // the World Boss (since 12/15): the game's own start (its 60 s fight, the boss's skills, parts and the Breach), run
@@ -3841,7 +3841,7 @@
     const wbF = opt1(/function ([\w$]+)\(e,t\)\{let n=e\.save,r=[\w$]+\[t\];if\(!r\)return`World Boss desconhecido`/g);
     const wbCode = wbF ? `
       self.__SfoWB=${wbF[1]};self.__sfoWB=(boss,seeds,order,sv)=>{const out=[];for(const sd of seeds){const s=structuredClone(sv||self.__sfoSave);delete s.dungeon;s.worldBoss=undefined;
-        const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=self.__SfoWB(g,boss);if(err)return[{err:String(err)}];const wb=g.save.dungeon.wb;
+        const p=new self.__SfoSimC(self.__sfoSeed(s,sd),{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const err=self.__SfoWB(g,boss);if(err)return[{err:String(err)}];const wb=g.save.dungeon.wb;
         const pick=()=>{const k=(order||[]).find(k=>wb.parts[k]>0);wb.focus=k||'';};
         let n=0,deaths=0;const dead=new Set();while(g.save.dungeon&&n<200000){if(order&&n%16===0)pick();g.step();n++;g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});}
         const a=(g.save.worldBoss&&g.save.worldBoss.attempts||[]).slice(-1)[0];out.push(a?{dmg:a.dmg,parts:a.parts,deaths}:{err:'the fight did not end'});}return out};
@@ -3849,15 +3849,17 @@
       self.__sfoWBParts=(boss,sv)=>{const s=structuredClone(sv||self.__sfoSave);delete s.dungeon;s.worldBoss=undefined;const p=new self.__SfoSimC(s,{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},1,true);
         const g=p.game;const e=self.__SfoWB(g,boss);return e?[]:Object.keys(g.save.dungeon.wb.parts)};` : '';
     // the game's functions are kept under private names first: a minified name (c0, g, p…) can match a local variable below
-    const init = `self.__SfoSimC=${cm[1]};self.__SfoEg=${eg};self.__sfoSim=(map,pts,seeds,stage)=>{const s=structuredClone(self.__sfoSave);for(const [u,p] of Object.entries(pts)){const h=s.heroes.find(h=>h.uid===+u);if(h)h.skillPts=p;}
+    // Since a game update the simulator takes its dice from the save (rngState) and uses the seed only for made-up
+    // teams, so every seed ran the very same fight: 10 boss fights were one fight 10 times. Each seed sets the dice
+    const init = `self.__sfoSeed=(s,sd)=>{s.rngState=(Math.imul((sd|0)+1,0x9e3779b1)^0x6d2b79f5)|0;return s};self.__SfoSimC=${cm[1]};self.__SfoEg=${eg};self.__sfoSim=(map,pts,seeds,stage)=>{const s=structuredClone(self.__sfoSave);for(const [u,p] of Object.entries(pts)){const h=s.heroes.find(h=>h.uid===+u);if(h)h.skillPts=p;}
       const b={mapId:map,stage:stage||5,useMine:true,potions:s.potions,maxSeconds:600};let cost=0,wins=0,sec=0,deaths=0;
-      for(const sd of seeds){const r=self.__SfoEg(s,b,sd);cost+=(r.win?r.seconds:600+600*r.bossHp)+5*r.deaths;wins+=r.win?1:0;sec+=r.seconds;deaths+=r.deaths;}
+      for(const sd of seeds){const r=self.__SfoEg(self.__sfoSeed(s,sd),b,sd);cost+=(r.win?r.seconds:600+600*r.bossHp)+5*r.deaths;wins+=r.win?1:0;sec+=r.seconds;deaths+=r.deaths;}
       return{cost,wins,runs:seeds.length,sec,deaths}};
       self.__sfoReset=(lvl)=>${wn}(lvl);
       self.__sfoVal=(its)=>${xm ? 'its.map(it=>' + xm[1] + '({item:it}))' : 'null'};
       self.__sfoFarm=(map,stage,pts,tacs,secs,seeds,mods)=>{let xp=0,sec=0,kills=0,deaths=0,wipes=0,boss=0,gold=0,drops=0,chests=0;const xpBy={};
         for(const sd of seeds){const s=structuredClone(self.__sfoSave);for(const h of s.heroes){if(pts[h.uid])h.skillPts=pts[h.uid];if(tacs&&tacs[h.uid])h.tactics=tacs[h.uid];if(mods&&mods.eq&&mods.eq[h.uid])h.equippedSkills=mods.eq[h.uid];if(mods&&mods.traits&&mods.traits[h.uid])h.traits=mods.traits[h.uid];h.baseXp=0;}if(mods&&mods.order)s.heroes=mods.order.map(u=>s.heroes.find(h=>h.uid===u)).filter(Boolean);const L0=Object.fromEntries(s.heroes.map(h=>[h.uid,h.baseLevel]));const g0=s.gold||0;const c0=s.chests||0;const u0=new Set((s.bag||[]).map(i=>i.uid));
-          const k0=s.totalKills||0;const p=new self.__SfoSimC(s,{mapId:map,stage,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;
+          const k0=s.totalKills||0;const p=new self.__SfoSimC(self.__sfoSeed(s,sd),{mapId:map,stage,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;
           g.save.trophyMiss={};const tm=()=>Object.values(g.save.trophyMiss||{}).reduce((a,b)=>a+b,0);let lt=0;
           const dead=new Set();while(p.seconds<secs&&!g.wipes&&!g.isTown){g.step();g.heroes.forEach((x,i)=>{if(x.deadUntil&&!dead.has(i)){dead.add(i);deaths++}else if(!x.deadUntil)dead.delete(i)});
             const t=tm();if(t>lt)boss+=t-lt;else if(t<lt)boss+=1;lt=t;}
@@ -8805,8 +8807,13 @@
       + `<div class="acts">${s.heroes.map((x) => `<button class="b sm${pick && pick.uid === x.uid ? ' pri' : ''}" data-tlh="${x.uid}"${busy ? ' disabled' : ''}>${esc(x.name)}</button>`).join('')}</div>`;
     // what the hero has, the best a roll can give, and the odds of a top 5: keep rolling, or another hero?
     if (pick && L && !busy) {
-      const b = L.top[0], cur = L.h.traits[TLAB.slot];
-      html += `<p class="lead" style="margin:6px 0 0">Now: <b>${esc(traitName(cur))}</b>${L.target.length ? ` · best: <b>${esc(traitName(b.t))}</b> <b class="up">${fmtTraitGain(b.g)}</b> · a top ${L.target.length} (${fmtTraitGain(L.target[L.target.length - 1].g)} to ${fmtTraitGain(b.g)}): ${(L.pHit * 100).toFixed(1)}% a roll` : ' · already one of its best 5: another hero gains more'}</p>`;
+      const b = L.top[0], cur = L.h.traits[TLAB.slot], row = (k, v, sub) => `<div class="r"><div class="m"><div>${k}</div>${sub ? `<div class="s">${sub}</div>` : ''}</div>${v}</div>`;
+      html += '<div class="rows" style="margin-top:4px">' + row('Current trait', `<b>${esc(traitName(cur))}</b>`)
+        + (L.target.length
+          ? row('Best a roll can give', `<b>${esc(traitName(b.t))}</b> <b class="up">${fmtTraitGain(b.g)}</b>`, 'hunting XP and chests vs the current trait')
+            + row(`Chance a roll lands a top ${L.target.length}`, `<b>${(L.pHit * 100).toFixed(1)}%</b>`, `${L.target.map((r) => `${esc(traitName(r.t))} ${fmtTraitGain(r.g)}`).join(' · ')}`)
+          : row('Already one of its best 5', '<span class="muted">another hero gains more</span>'))
+        + '</div>';
     }
     if (pick && !busy && !TL_SIM && L && L.target.length) html += `<div class="acts" style="margin-top:6px"><input type="number" min="1" max="500" step="1" value="${n0}" data-tln style="width:60px" aria-label="Rolls"><span class="hint">rolls</span><button class="b pri" data-tlgo>Roll</button>`
       + `${info('Trait Scrolls first, then Souls. Every trait a roll can give is simulated first (about a minute). Rolling stops at one of the best 5; otherwise the hero keeps the best trait the rolls gave, or the one it has if none beat it.')}</div>`;
