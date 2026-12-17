@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.126
+// @version      3.101.127
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.126'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.127'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -91,6 +91,10 @@
     // a DPS twice as tough as with today's gear is safe: more toughness is worth nothing. Without the cap, a weapon with
     // a little lifesteal read as "never dies" (200x) and an Arcane weapon worth +12% XP/h in the real hunt lost (Dec 17)
     survCap: { dps: 2 },
+    // your rule (Dec 17): with a healer in the party a DPS plays for damage. As tough as with today's gear is enough,
+    // and below that toughness weighs half as much (10% less toughness costs what 0.5% less damage does)
+    survCapHealed: { dps: 1 },
+    survWeightHealed: { dps: 0.05 },
     healWeight: 1,
     progScoreShare: 0.82,   // progress bar: share of a party plan spent scoring lineups (measured: 93 of 114 s; the rest: real combat checks)
     progHuntShare: 0.7,     // …and of each real check spent on the hunt (measured ~1.5 of 2.1 s; the rest: the boss)
@@ -1063,11 +1067,14 @@
 
   function teamScore(rs, role) {
     let dmg = 0, s = 0;
+    const healed = role.includes('heal');
     rs.forEach((r, i) => {
       dmg += r.m.dps;
       if (role[i] === 'off') return;
-      const cap = CFG.survCap[role[i]];
-      s += (CFG.survWeight[role[i]] ?? 0.1) * Math.log(Math.max(1e-6, cap ? Math.min(cap, r.m.surv) : r.m.surv));
+      const cap = (healed ? CFG.survCapHealed : CFG.survCap)[role[i]];
+      const w = (healed ? CFG.survWeightHealed : CFG.survWeight)[role[i]] ?? CFG.survWeight[role[i]] ?? 0.1;
+      // measured against the cap (0 = safe), so lineups with and without a healer compare fairly
+      s += w * Math.log(Math.max(1e-6, cap ? Math.min(cap, r.m.surv) / cap : r.m.surv));
       if (role[i] === 'heal') s += CFG.healWeight * Math.log(1 + r.m.heal);
     });
     // while hunting, the party's XP and drop bonuses (the game takes the best hero's, not a sum) count too:
