@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.127
+// @version      3.101.129
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.127'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.129'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -95,6 +95,10 @@
     // and below that toughness weighs half as much (10% less toughness costs what 0.5% less damage does)
     survCapHealed: { dps: 1 },
     survWeightHealed: { dps: 0.05 },
+    // a DPS's raw toughness (HP × DEF × evasion, no lifesteal or regen) on its own: 10% less of it costs what 1.5% less
+    // team damage does. -20% HP and -16% DEF (-33%) needs over +6% team damage, about +12% ATK for a DPS doing half of
+    // it; the Arcane Shurikens (+36% damage, -6% HP, no lifesteal) still win easily
+    toughW: 0.15,
     healWeight: 1,
     progScoreShare: 0.82,   // progress bar: share of a party plan spent scoring lineups (measured: 93 of 114 s; the rest: real combat checks)
     progHuntShare: 0.7,     // …and of each real check spent on the hunt (measured ~1.5 of 2.1 s; the rest: the boss)
@@ -506,8 +510,11 @@
     const fresh = posts.filter((p) => !seen.has(p.at + p.title));
     lsSet('sfOtim.updatesSeen', posts.map((p) => p.at + p.title).slice(0, 200));
     if (first) return; // the first run only remembers what's there
-    for (const p of fresh.reverse()) forgeLogAdd(`Game update (${new Date(p.at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}): ${tr(p.title)}: ${tr(p.summary)} Plans now follow the new rules.`);
-    if (fresh.length) setTimeout(() => notify(`Game update: ${fresh.map((p) => tr(p.title)).join(' · ')}`), 800);
+    // the posts are read before the game code is loaded (so GAME.tr isn't there yet): the English text comes from the
+    // game's own dictionary in this same file ("pt":`en` or 'pt':`en`)
+    const en = (s) => { for (const q of ['"', "'"]) { const k = q + s + q + ':`', i = raw.indexOf(k); if (i >= 0) { const j = raw.indexOf('`', i + k.length); if (j > 0) return raw.slice(i + k.length, j); } } return tr(s); };
+    for (const p of fresh.reverse()) forgeLogAdd(`Game update (${new Date(p.at).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })}): ${en(p.title)}: ${en(p.summary)} Plans now follow the new rules.`);
+    if (fresh.length) setTimeout(() => notify(`Game update: ${fresh.map((p) => en(p.title)).join(' · ')}`), 800);
   }
   async function checkGameVersion(raw, src) {
     const wm = raw.match(/worker-[\w-]+\.js/);
@@ -1062,7 +1069,9 @@
     const net = Math.max(ctx.refInc * 0.05, ctx.refInc - sustain * mit);
     const surv = ehp / net;
 
-    return { dps: Math.max(1e-6, dps), heal, surv, ehp, sustain, parts, hunt: !!ctx.hunt, sp: { regen: st.spRegen || 0, perBasic: spPerBasic } };
+    // raw toughness (HP, DEF, evasion; no sustain) against the reference: 1 = as tough as the reference gear
+    const tough = ehp / Math.max(1e-9, ctx.refInc * CFG.survHorizonS);
+    return { dps: Math.max(1e-6, dps), heal, surv, ehp, tough, sustain, parts, hunt: !!ctx.hunt, sp: { regen: st.spRegen || 0, perBasic: spPerBasic } };
   }
 
   function teamScore(rs, role) {
@@ -1074,7 +1083,10 @@
       const cap = (healed ? CFG.survCapHealed : CFG.survCap)[role[i]];
       const w = (healed ? CFG.survWeightHealed : CFG.survWeight)[role[i]] ?? CFG.survWeight[role[i]] ?? 0.1;
       // measured against the cap (0 = safe), so lineups with and without a healer compare fairly
-      s += w * Math.log(Math.max(1e-6, cap ? Math.min(cap, r.m.surv) / cap : r.m.surv));
+      // above the cap, sustain (lifesteal, regen) is worth nothing more, but raw toughness (HP, DEF, evasion) always
+      // counts on its own (CFG.toughW): your rule (Dec 17), even +5-7% ATK must not cost 20% HP and 16% DEF
+      s += cap ? w * Math.log(Math.max(1e-6, Math.min(cap, r.m.surv) / cap)) + CFG.toughW * Math.log(Math.max(1e-6, r.m.tough || 1))
+        : w * Math.log(Math.max(1e-6, r.m.surv));
       if (role[i] === 'heal') s += CFG.healWeight * Math.log(1 + r.m.heal);
     });
     // while hunting, the party's XP and drop bonuses (the game takes the best hero's, not a sum) count too:
