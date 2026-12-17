@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.118
+// @version      3.101.122
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.118'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.122'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2623,6 +2623,20 @@
   #sfo-tac button.on{color:#2a1a08;border-image:none;border-color:transparent;background:linear-gradient(#ffc65e,#e9962f)}
   #sfo-tac button.wait{opacity:.6;cursor:progress}
   #sfo-btn:focus-visible,#sfo-tac button:focus-visible{outline:2px solid var(--sf-accent);outline-offset:2px}
+  /* ---- confirmation dialog: the panel's own frame, text and buttons */
+  .sfo-ask{position:fixed;inset:0;z-index:2147483647;background:#0009;display:flex;align-items:center;justify-content:center}
+  .sfo-ask .dlg{max-width:440px;box-sizing:border-box;padding:16px 18px 14px;background:var(--sf-panel);border:1px solid transparent;
+    border-image:url("/assets/ui/frame_tabbar.png") 6 fill / 12px / 0 stretch;image-rendering:pixelated;box-shadow:0 10px 30px #000a;font-size:13px;line-height:1.5}
+  .sfo-ask .t{margin:0 0 6px;display:flex;align-items:center;gap:8px;font-size:15px;font-weight:900;color:var(--sf-accent)}
+  .sfo-ask .t svg.sfo-i{width:18px;height:18px}
+  .sfo-ask .m{white-space:pre-wrap;margin:0 0 14px;color:var(--sf-text)}
+  .sfo-ask .row{display:flex;gap:8px;justify-content:flex-end}
+  .sfo-ask button{background:var(--sf-panel2);border:1px solid var(--sf-line);color:var(--sf-text);font-weight:800;font-size:13px;line-height:1;font-family:inherit;
+    padding:9px 14px;cursor:pointer;border-radius:0}
+  .sfo-ask button:hover{border-color:color-mix(in srgb,var(--sf-accent) 60%,var(--sf-line))}
+  .sfo-ask button.pri{background:linear-gradient(#ffc65e,#e9962f);border-color:transparent;color:#2a1a08}
+  .sfo-ask button.pri:hover{filter:brightness(1.08)}
+  .sfo-ask button:focus-visible{outline:2px solid var(--sf-accent);outline-offset:2px}
   /* ---- panel: the game's sidebar frame */
   #sfo{position:fixed;z-index:99999;width:452px;box-sizing:border-box;display:flex;flex-direction:column;gap:10px;overflow:hidden;
     padding:14px 16px 14px;background:var(--sf-panel);border:1px solid transparent;
@@ -2761,29 +2775,22 @@
   setInterval(syncSignedIn, 5000);
 
   // Our own confirmation (Claude's built-in browser answers "Cancel" by itself to confirm() boxes)
+  /** A yes/no question in the panel's own look (the game's frame, text and buttons). Enter confirms, Esc or a click
+   *  outside cancels. */
   function askOk(text) {
     return new Promise((resolve) => {
       const bg = document.createElement('div');
-      bg.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#0008;display:flex;align-items:center;justify-content:center';
-      const card = document.createElement('div');
-      card.style.cssText = 'max-width:440px;background:#1c1410;color:#eadfcf;border:1px solid #a8743a;border-radius:10px;padding:14px 16px;font:13px/1.45 system-ui,sans-serif;box-shadow:0 8px 30px #000a';
-      const msg = document.createElement('div');
-      msg.style.cssText = 'white-space:pre-wrap;margin-bottom:12px';
-      msg.textContent = text;
-      const row = document.createElement('div');
-      row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
-      const mk = (label, ok, pri) => {
-        const b = document.createElement('button');
-        b.textContent = label;
-        b.style.cssText = 'padding:6px 14px;border-radius:6px;cursor:pointer;font:inherit;border:1px solid ' + (pri ? '#f4c97a;background:#a8743a;color:#fff;font-weight:700' : '#5a4632;background:#2a1d14;color:#eadfcf');
-        b.onclick = (e) => { e.stopPropagation(); bg.remove(); resolve(ok); };
-        return b;
-      };
-      row.append(mk('Cancel', false, false), mk('Confirm', true, true));
-      card.append(msg, row);
-      bg.onclick = (e) => { if (e.target === bg) { bg.remove(); resolve(false); } };
-      bg.appendChild(card);
+      bg.className = 'sfo-ask';
+      bg.innerHTML = `<div class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="sfo-ask-t"><p class="t" id="sfo-ask-t">${ICON_SWORDS}Optimizer</p><p class="m"></p>`
+        + '<div class="row"><button type="button" data-k="0">Cancel</button><button type="button" class="pri" data-k="1">Confirm</button></div></div>';
+      bg.querySelector('.m').textContent = text;
+      const done = (ok) => { document.removeEventListener('keydown', key, true); bg.remove(); resolve(ok); };
+      const key = (e) => { if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); done(e.key === 'Enter'); } };
+      bg.querySelectorAll('button').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); done(b.dataset.k === '1'); }; });
+      bg.onclick = (e) => { if (e.target === bg) done(false); };
+      document.addEventListener('keydown', key, true);
       document.body.appendChild(bg);
+      bg.querySelector('.pri').focus();
     });
   }
 
@@ -2997,7 +3004,11 @@
   // down. So its bar runs on time: how long the same kind of batch took per simulated unit (an option × a seed) last
   // times, remembered across restarts. The first time, the line shows the time spent instead.
   const SIM_RATE = lsGet('sfo.simRate', {});
+  // trait rolls you confirmed while a check runs: the check does them at its next pause, the start of its next
+  // simulation batch (nothing is half done there), instead of making you wait for the whole check
+  let TL_JOB_RUN = null;
   async function eta(say, text, kind, units, run) {
+    if (TL_JOB_RUN && !(liveSave() || {}).dungeon) { const j = TL_JOB_RUN; TL_JOB_RUN = null; await j.run(); }
     const exp = (SIM_RATE[kind] || 0) * units, t0 = Date.now();
     await huntWhileThinking(exp);
     const tick = () => { if (say) say(text, exp ? Math.min(0.97, (Date.now() - t0) / exp) : undefined); };
@@ -3192,7 +3203,7 @@
           ['advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true), false, 'Stronger party'],
           ['advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true), false, 'Daily quests'],
           ['advwheel', 'Free Forge Wheel spin', "Takes the Forge Wheel's free spin once a day (at the Camp or in town). Never the gold or Souls spins; an egg or hero chest it gives waits for you", advCfg('wheelFree', true), false, 'Free spin'],
-          ['advmailswap', 'Swap items between my accounts', 'Spare gear this account can never use is mailed to your other accounts on this PC whose team it raises; pieces they send are collected and equipped. Turn it on in each account', advCfg('mailSwap', false), false, 'Item swap']])}
+          ['advmailswap', 'Trade between my accounts', 'Off by default. Spare gear this account can never use, and class fragments it has no hero for, are mailed to your other accounts on this PC that need them; what they send is collected and used. Off: nothing is mailed, and spare fragments are only sold at Mara. Turn it on in each account', advCfg('mailSwap', false), false, 'Account trades']])}
         ${advCfg('mailSwap', false) && SWAP_INFO ? `<p class="lead opt" style="margin-top:4px">${esc(SWAP_INFO)}</p>` : ''}
         ${(() => { const ql = questList(save); if (!ql.length) return ''; const on = advCfg('quest', null);
           return `<div class="log opt" style="margin-top:6px"><div><b>Daily quests ${ql.filter((q) => q.done).length}/${ql.length}</b></div>${ql.map((q) =>
@@ -6634,12 +6645,14 @@
       const np = c != null && c < unit ? Math.floor(c * 0.95) : Math.round(unit * CFG.fragStep);
       again.push({ id: l.material.id, n: l.material.n || 1, unit: Math.max(CFG.fragRef, np) });
     }
-    // new ones: spare here, and none of your other accounts is missing them (unknown: nothing is listed)
+    // new ones: spare here, and none of your other accounts is missing them (trading on but their needs unknown:
+    // nothing is listed). Trading between accounts off: every spare one is sold
     let fresh = [];
-    if (FRAG_PARTNERS && FRAG_PARTNERS.every((b) => now - (b.at || 0) < 6 * 3600e3)) {
+    const solo = !advCfg('mailSwap', false), parts = solo ? [] : FRAG_PARTNERS;
+    if (parts && parts.every((b) => now - (b.at || 0) < 6 * 3600e3)) {
       const FS = await fragState(liveSave()) || {};
       for (const [id, x] of Object.entries(FS)) {
-        const left = x.spare - FRAG_PARTNERS.reduce((a, b) => a + ((b.want || {})[id] || 0), 0) - again.filter((g) => g.id === id).reduce((a, g) => a + g.n, 0);
+        const left = x.spare - parts.reduce((a, b) => a + ((b.want || {})[id] || 0), 0) - again.filter((g) => g.id === id).reduce((a, g) => a + g.n, 0);
         if (left > 0) { const c = cheapest(id); fresh.push({ id, n: left, unit: c != null ? Math.max(CFG.fragRef, Math.floor(c * 0.95)) : CFG.fragRef * CFG.fragStartX }); }
       }
     }
@@ -7356,6 +7369,7 @@
   let TL_SIM = null; // the trait simulation in progress (its own simulators: runs whatever the optimizer is doing)
   let TL_WAIT = null; // what the reroll tool is doing (or waiting to do), shown on its card
   let TLAB = null; // { uid, name, slot, S: { traitKey: { g, full } }, at, where }
+  const TLAB_BY = {}; // the last simulation of each hero (switching heroes on the card shows it at once)
   let TL_GEN = 0; // a newer request cancels the older simulation (it stops between two trait checks)
   async function traitLabRun(uid, slot, say) {
     const gen = ++TL_GEN, live = () => { if (gen !== TL_GEN) throw new Error('cancelled'); };
@@ -7390,7 +7404,7 @@
       if (gen === TL_GEN) { clearTimeout(LAB_IDLE); LAB_IDLE = setTimeout(() => { if (LAB_SIM) LAB_SIM.close(); }, 10 * 60e3); }
     }
     S[traitKey(h.traits[slot])] = { g: 0, full: true }; // today's trait: the baseline
-    TLAB = { uid, name: h.name, slot, S, at: Date.now(), where: `${mapName(opt.map)} ${opt.stage}` };
+    TLAB = TLAB_BY[uid] = { uid, name: h.name, slot, S, at: Date.now(), where: `${mapName(opt.map)} ${opt.stage}` };
     return TLAB;
   }
   /** The lab's view of a hero now: every trait a roll can give, how it hunts vs the current trait, its chance a roll. */
@@ -7445,6 +7459,8 @@
       const waiting = !!(liveSave().heroes.find((x) => x.uid === uid) || {}).traitOffer; // one you rolled at the altar: already paid
       const offer = await traitRollOnce(uid, slot, pay);
       used++; if (!waiting) { if (pay === 'scroll') sc++; else souls += L0.cost; }
+      { const j = lsGet('sfo.traitJob', null); if (j && j.uid === uid) lsSet('sfo.traitJob', { ...j, used: (j.used || 0) + 1 }); } // a reload resumes with the rest
+      { const g = L0.rel(traitKey(offer.trait)); say(`${L0.h.name}: roll ${i + 1}/${n} gave ${traitName(offer.trait)} (${g == null ? 'not simulated' : fmtTraitGain(g)})${want.has(traitKey(offer.trait)) ? ': a top 5, keeping it' : best || (g != null && g > bestG) ? ` · best so far ${traitName(g != null && g > bestG ? offer.trait : best)} (${fmtTraitGain(Math.max(bestG, g || 0))})` : ''}`); }
       if (want.has(traitKey(offer.trait))) { await traitTake(uid, true); got = offer.trait; break; }
       // not a top 5: kept only if it hunts better than the best so far (a trait not simulated is never taken)
       const g = L0.rel(traitKey(offer.trait));
@@ -8724,6 +8740,56 @@
   }
   /** Grow → Traits: pick a party hero, see the best traits a roll can give (simulated) with their odds, and roll. */
   let TL_RES = null; // the last result line, shown on the card
+  let TL_HEAD = null; // the card's header (redraws from outside the card)
+  const tlRedraw = () => { const o = box.querySelector('.advres'); if (o && TL_HEAD != null && lsGet('sfOtim.growView', 'map') === 'trait') renderTraitLab(o, TL_HEAD); };
+  /** Your confirmed reroll: simulate (own simulators), then roll. While a check runs, the check does the rolls at its
+   *  next pause. Stored with the rolls done so far, so a reload (an update) resumes it with only the rest. */
+  let TL_JOB_ON = false;
+  async function traitJob(uid, n, at = Date.now(), used = 0) {
+    lsSet('sfo.traitJob', { uid, n, at, used });
+    TL_PICK = uid; TL_RES = null; TL_JOB_ON = true;
+    const left = n - used, x = liveSave().heroes.find((y) => y.uid === uid);
+    try {
+      if (!x) throw new Error('that hero left the party');
+      if (left < 1) return;
+      const slot = traitSlotPick(x);
+      if (!(TLAB && TLAB.uid === uid && TLAB.slot === slot && Date.now() - TLAB.at < 6 * 3600e3 && traitLabRows())) {
+        TL_SIM = `${x.name}: simulating traits…`; tlRedraw();
+        await traitLabRun(uid, slot, (m) => { TL_SIM = m; tlRedraw(); });
+      }
+      TL_SIM = null;
+      let err = null;
+      const run = async () => {
+        try { const r = await traitRollFor(left, (m) => { TL_WAIT = m; tlRedraw(); }, 'auto'); TL_RES = r.short; setStatus(r.msg); } catch (e) { err = e; }
+        if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* the next check goes back to hunting */ } CAMP_BY_US = false; }
+      };
+      const what = `${x.name}: ${left} roll${left === 1 ? '' : 's'} queued`;
+      TL_WAIT = BUSY ? `${what}, starting at the check's next pause…` : 'Rolling…'; tlRedraw();
+      await new Promise((res) => {
+        TL_JOB_RUN = { run: async () => { TL_WAIT = 'Rolling…'; tlRedraw(); await run(); res(); } };
+        const iv = setInterval(async () => {
+          if (!TL_JOB_RUN) { clearInterval(iv); return; } // the check took it
+          if (!BUSY && !(liveSave() || {}).dungeon) { const j = TL_JOB_RUN; TL_JOB_RUN = null; clearInterval(iv); BUSY = true; try { await j.run(); } finally { BUSY = false; } return; }
+          TL_WAIT = `${what}, starting at the check's next pause · the check now: ${NOW.text || 'working'}${progTail()}`; tlRedraw();
+        }, 1000);
+      });
+      if (err) throw err;
+    } catch (e) { TL_RES = `Trait reroll stopped: ${esc(gameMsg(e.message))}`; } finally { TL_SIM = null; TL_WAIT = null; TL_JOB_ON = false; lsSet('sfo.traitJob', null); tlRedraw(); }
+  }
+  /** Picking a hero on the card: show the last simulation, or simulate now (own simulators; a newer pick cancels it). */
+  function traitPick(uid) {
+    const x = liveSave().heroes.find((y) => y.uid === uid); if (!x) return;
+    TL_PICK = uid; TL_RES = null;
+    const slot = traitSlotPick(x), c = TLAB_BY[uid];
+    if (c && c.slot === slot && Date.now() - c.at < 6 * 3600e3) { TLAB = c; if (traitLabRows()) { TL_SIM = null; tlRedraw(); return; } }
+    const g = TL_GEN + 1;
+    TL_SIM = `${x.name}: simulating traits…`; tlRedraw();
+    traitLabRun(uid, slot, (m) => { if (g === TL_GEN) { TL_SIM = m; tlRedraw(); } })
+      .then(() => { if (g === TL_GEN) { TL_SIM = null; tlRedraw(); } })
+      .catch((e) => { if (g === TL_GEN) { TL_SIM = null; TL_RES = `Trait simulation stopped: ${esc(gameMsg(e.message))}`; tlRedraw(); } });
+  }
+  // a confirmed reroll cut short by a reload (an update) goes on by itself, with the rolls left (within 30 min)
+  { const resume = () => { const j = lsGet('sfo.traitJob', null); if (!j) return; if (!liveSave()) { setTimeout(resume, 10000); return; } if (Date.now() - j.at < 30 * 60e3) traitJob(j.uid, j.n, j.at, j.used || 0); else lsSet('sfo.traitJob', null); }; setTimeout(resume, 30000); }
   // the slot worth replacing on a two-trait hero: the one the team misses least
   const traitSlotPick = (x) => { let slot = 0; if ((x.traits || []).length > 1) { const base = teamValue(liveSave()); let lo = Infinity; x.traits.forEach((_, i) => { const sv = clone(liveSave()); sv.heroes.find((y) => y.uid === x.uid).traits.splice(i, 1); const loss = base - teamValue(sv); if (loss < lo) { lo = loss; slot = i; } }); } return slot; };
   /** Trait reroll (your design, Dec 16): pick a hero, say how many rolls, OK the cost; it simulates every trait a roll
@@ -8731,20 +8797,25 @@
    *  roll otherwise, and shows only the trait it ended with and how much better the hero hunts. */
   function renderTraitLab(out, head) {
     const s = liveSave(); if (!s) return;
+    TL_HEAD = head;
     const sc = scrolls(s), free = soulsFree(s), n0 = Math.max(1, Math.min(500, lsGet('sfo.traitN', 20)));
     const pick = s.heroes.find((x) => x.uid === TL_PICK);
-    const busy = !!(TL_SIM || TL_WAIT);
+    const busy = TL_JOB_ON, L = pick && TLAB && TLAB.uid === pick.uid && traitLabRows();
     let html = head + `<div class="card"><div class="ch"><b>Trait reroll</b><span>${free.toLocaleString('en-US')} Souls · ${sc} Trait Scroll${sc === 1 ? '' : 's'}</span></div>`
       + `<div class="acts">${s.heroes.map((x) => `<button class="b sm${pick && pick.uid === x.uid ? ' pri' : ''}" data-tlh="${x.uid}"${busy ? ' disabled' : ''}>${esc(x.name)}</button>`).join('')}</div>`;
-    if (pick && !busy) html += `<div class="acts" style="margin-top:6px"><input type="number" min="1" max="500" step="1" value="${n0}" data-tln style="width:60px" aria-label="Rolls"><span class="hint">rolls</span><button class="b pri" data-tlgo>Roll</button>`
+    // what the hero has, the best a roll can give, and the odds of a top 5: keep rolling, or another hero?
+    if (pick && L && !busy) {
+      const b = L.top[0], cur = L.h.traits[TLAB.slot];
+      html += `<p class="lead" style="margin:6px 0 0">Now: <b>${esc(traitName(cur))}</b>${L.target.length ? ` · best: <b>${esc(traitName(b.t))}</b> <b class="up">${fmtTraitGain(b.g)}</b> · a top ${L.target.length} (${fmtTraitGain(L.target[L.target.length - 1].g)} to ${fmtTraitGain(b.g)}): ${(L.pHit * 100).toFixed(1)}% a roll` : ' · already one of its best 5: another hero gains more'}</p>`;
+    }
+    if (pick && !busy && !TL_SIM && L && L.target.length) html += `<div class="acts" style="margin-top:6px"><input type="number" min="1" max="500" step="1" value="${n0}" data-tln style="width:60px" aria-label="Rolls"><span class="hint">rolls</span><button class="b pri" data-tlgo>Roll</button>`
       + `${info('Trait Scrolls first, then Souls. Every trait a roll can give is simulated first (about a minute). Rolling stops at one of the best 5; otherwise the hero keeps the best trait the rolls gave, or the one it has if none beat it.')}</div>`;
     const line = TL_SIM || TL_WAIT;
     if (line) html += `<p class="lead" style="margin-top:6px"><span class="up">${esc(line)}</span></p>`;
     else if (TL_RES) html += `<p class="lead" style="margin-top:6px">${TL_RES}</p>`;
     out.innerHTML = html + '</div>';
-    // (the panel may be rebuilt meanwhile: always draw into the card that's on screen now)
-    const redraw = () => { const o = box.querySelector('.advres'); if (o && lsGet('sfOtim.growView', 'map') === 'trait') renderTraitLab(o, head); };
-    out.querySelectorAll('[data-tlh]').forEach((b) => { b.onclick = () => { TL_PICK = +b.dataset.tlh; TL_RES = null; redraw(); }; });
+    const redraw = tlRedraw;
+    out.querySelectorAll('[data-tlh]').forEach((b) => { b.onclick = () => traitPick(+b.dataset.tlh); });
     const ni = out.querySelector('[data-tln]'); if (ni) ni.onchange = () => lsSet('sfo.traitN', Math.max(1, Math.min(500, Math.round(+ni.value || 1))));
     const go = out.querySelector('[data-tlgo]');
     if (go) go.onclick = async () => {
@@ -8753,24 +8824,7 @@
       const cost = traitRollCost(x.rarity || 0), useSc = Math.min(n, sc), souls = (n - useSc) * cost;
       const total = [useSc && `${useSc} Trait Scroll${useSc === 1 ? '' : 's'}`, souls && `${souls.toLocaleString('en-US')} Souls`].filter(Boolean).join(' + ');
       if (!(await askOk(`Roll ${x.name}'s trait up to ${n} time${n === 1 ? '' : 's'}: at most ${total}${souls > free ? ` (you have ${free.toLocaleString('en-US')} free Souls: it stops when they run out)` : ''}. It stops early on one of the best 5 traits.`))) return;
-      TL_RES = null;
-      try {
-        // 1) simulate (own simulators, no wait), unless done for this hero and slot in the last 6 h
-        const slot = traitSlotPick(x);
-        if (!(TLAB && TLAB.uid === x.uid && TLAB.slot === slot && Date.now() - TLAB.at < 6 * 3600e3 && traitLabRows())) {
-          TL_SIM = `${x.name}: simulating traits…`; redraw();
-          await traitLabRun(x.uid, slot, (m) => { TL_SIM = m; redraw(); });
-        }
-        TL_SIM = null;
-        // 2) roll: needs the optimizer's turn (it may travel to town or the Camp)
-        TL_WAIT = BUSY ? 'Waiting for the current check to finish, then rolling…' : 'Rolling…'; redraw();
-        while (BUSY) await sleep(1000);
-        BUSY = true;
-        try {
-          const r = await traitRollFor(n, (m) => { TL_WAIT = m; redraw(); }, 'auto');
-          TL_RES = r.short; setStatus(r.msg);
-        } finally { BUSY = false; if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* back to hunting next check */ } CAMP_BY_US = false; } }
-      } catch (e) { TL_RES = `Trait reroll stopped: ${esc(gameMsg(e.message))}`; } finally { TL_SIM = null; TL_WAIT = null; redraw(); }
+      traitJob(x.uid, n);
     };
     bindAdvSw(out); fitPanel();
   }
