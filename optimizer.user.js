@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.130
+// @version      3.101.132
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.130'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.132'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -272,7 +272,8 @@
     soulGold: 2500,   // gold per Soul, the game's own ratio on Mara (Bond Rune 50,000 gold or 20 Souls, Trait Scroll, Tome…)
     bmJunkMinX: 1.5,  // Bag cleanup: junk is listed at Mara (gold) only when it would fetch 1.5x+ the shop price after her 10%; Souls always
     runeHoldAt: 3,    // …and once the account holds this many heroes (or pets) of a rarer tier, runes wait for that tier instead
-    ladderPerCycle: 4, // spare-hero ladder fusions per Advisor pass
+    // your request (Dec 17): every ready ladder fusion in one pass (was 4); this only stops a runaway loop
+    ladderPerCycle: 60, // spare-hero ladder fusions per Advisor pass (all that are ready)
     townIdleSec: 60, // a party idle in town or at the Camp this long after your last click (Auto on, nothing running) goes back to hunting
     levelGap: 10, // a party hero this many levels under the middle hero hunts where they level fastest
     bookMinGain: 0.01, // a skill book is used when it adds at least 1% simulated XP/h; otherwise it's kept
@@ -7101,9 +7102,11 @@
   function consumeGuard(uids, runeProtected = false, heirs = new Set()) {
     const s = liveSave(), roles = loadRoles(), all = [...s.heroes, ...(s.roster || [])];
     const guard = new Set(roleGuards()), carry = carrySet(), uses = usesKeep(), recent = recentParty();
+    const forSale = new Set(lsGet('sfo.bmHeroOurs', []).map((e) => e.uid)); // approved for sale: back in storage only between listings
     for (const uid of uids) {
       const h = all.find((x) => x.uid === uid); if (!h) continue;
       const role = roleOf(h, roles);
+      if (forSale.has(uid)) throw new Error(`kept ${h.name}: you approved them for sale at Mara`);
       if (guard.has(uid)) throw new Error(`kept ${h.name}: your best ${role === 'tank' ? 'tank' : 'healer'}`);
       if (recent.has(uid)) throw new Error(`kept ${h.name}: played in the party in the last ${CFG.recentPartyH} h`);
       if ((role === 'tank' || role === 'heal') && all.filter((x) => roleOf(x, roles) === role && !uids.includes(x.uid)).length === 0) throw new Error(`kept ${h.name}: your last ${role === 'tank' ? 'tank' : 'healer'}`);
@@ -7309,6 +7312,9 @@
     const cr = await traitCarriers();
     if (cr.fresh && cr.fresh.length) { parts.push('Kept for their traits: ' + cr.fresh.join(', ')); cr.fresh = []; advSet('carrySaid', [...cr.set].slice(-50)); }
     const done = [];
+    // a hero fused up in this pass isn't judged at its new rarity yet: it may climb again as the main, but is never
+    // fodder before the next pass has checked it (useful heroes and trait carriers are judged there)
+    const fusedNow = new Set(), forSale = new Set(lsGet('sfo.bmHeroOurs', []).map((e) => e.uid)); // for sale: never fodder
     for (let k = 0; k < CFG.ladderPerCycle; k++) {
       const save = liveSave(), keep = keepUids(), party = new Set(save.heroes.map((h) => h.uid));
       const top = Math.max(...save.heroes.map((h) => h.rarity));
@@ -7327,7 +7333,7 @@
         if (partyR.has(m.rarity) && !carry.has(m.uid)) continue;
         // (a last-of-its-subclass Lv 1 Epic with no use counts as spare: spareLast; Legendary+ ones wait for Bond Runes below)
         const ok = (p, skip) => hasTwin(save, p, skip) || (p.rarity < CFG.runeOnlyRarity && spareLast(p));
-        let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && ok(p, new Set([m.uid]))); } catch (_) { continue; }
+        let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !fusedNow.has(p.uid) && !forSale.has(p.uid) && !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && ok(p, new Set([m.uid]))); } catch (_) { continue; }
         // partners of one subclass can't use each other as the twin that stays
         { const picked = []; for (const p of pool.sort((a, b) => spareLast(a) - spareLast(b) || a.baseLevel - b.baseLevel)) if (ok(p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
         if (pool.length < 3) continue;
@@ -7341,7 +7347,7 @@
       }
       if (!f) break;
       say(`Ladder fusion: ${f.name}…`);
-      try { done.push(await doFuse('hero', f, say)); } catch (e) { parts.push('Ladder fusion skipped: ' + gameMsg(e.message)); break; }
+      try { done.push(await doFuse('hero', f, say)); fusedNow.add(f.uid); } catch (e) { parts.push('Ladder fusion skipped: ' + gameMsg(e.message)); break; }
     }
     if (done.length) { parts.push(`Ladder: ${done.length} fusion(s) of spare heroes`); PARTY = null; ADV_PARTY_SIG = ''; USES = null; }
   }
