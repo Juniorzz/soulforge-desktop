@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.102.1
+// @version      3.102.2
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.102.1'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.102.2'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2912,7 +2912,7 @@
   #sfo .small{font-size:11.5px}#sfo .foot{display:flex;align-items:center;gap:6px;margin:0}#sfo .foot .inf{color:var(--sf-faint);cursor:help}
   #sfo .card.empty{display:flex;gap:10px;align-items:flex-start;border-image:none;border:1px dashed color-mix(in srgb,var(--sf-accent) 45%,transparent);background:color-mix(in srgb,var(--sf-accent) 6%,var(--sf-panel2))}
   #sfo .card.empty>svg.sfo-i{color:var(--sf-accent);width:20px;height:20px;margin-top:1px}
-  #sfo .dot{display:inline-block;width:7px;height:7px;background:var(--sf-faint);vertical-align:1px}#sfo .dot.on{background:var(--sf-good)}
+  #sfo .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--sf-faint);vertical-align:1px}#sfo .dot.on{background:var(--sf-good)}
   #sfo .partyres:empty,#sfo .bmres:empty,#sfo .slres:empty,#sfo .advres:empty{display:none}`;
   const style = document.createElement('style');
   // hidden until you're signed in and the game has loaded your save (sign-in screen, loading screen: nothing shows)
@@ -8358,8 +8358,13 @@
   // ------------------------------------------------------------ panel views for the Advisor
   const advHead = () => ''; // the Advisor's switches live in the Automation tab now
   const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
-  const advEmpty = () => '<p class="lead">Not checked yet: click Check now.</p>';
-  const bindAdvSw = (root) => root.querySelectorAll('[data-sw^="adv:"]').forEach((el) => { el.onchange = () => advSet(el.dataset.sw.slice(4), el.checked); });
+  const advEmpty = () => `<div class="card empty"><p class="lead">${ADV_RUNNING ? 'Checking now: results show here when it finishes (2–8 min).' : 'Not checked yet.'}</p>`
+    + (ADV_RUNNING ? '' : `<button class="b" data-act="advnow" title="Runs every automation that is on, right now (2–8 min)">${ic('play')}Check now</button>`) + '</div>';
+  const bindAdvSw = (root) => {
+    root.querySelectorAll('[data-sw^="adv:"]').forEach((el) => { el.onchange = () => advSet(el.dataset.sw.slice(4), el.checked); });
+    const b = root.querySelector('[data-act="advnow"]');
+    if (b) b.onclick = () => { b.disabled = true; b.textContent = 'Checking…'; advisorCycle(true); };
+  };
   function renderAdv() {
     const v = lsGet('sfOtim.growView', 'map');
     if (v === 'map') renderTravel(); else if (v === 'dg') renderDungeons(); else renderGrow();
