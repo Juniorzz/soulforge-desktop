@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.135
+// @version      3.102.1
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.135'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.102.1'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -296,6 +296,121 @@
   };
   const lsGet = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (_) { return d; } };
   const lsSet = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+  // ---------------------------------------------------------------- settings (one list: the panel, the defaults and
+  // the cloud copy all read it). Each switch keeps its old storage key, so every rule reads it the way it always has.
+  // [id, storage key, group, label, one-line description, parent switch (shown under it, only while it is on)]
+  const SET = [
+    ['gear', 'sfOtim.auto', 'gear', 'Equip the best gear', 'Swaps gear and spends free skill points when the party gains 0.3% or more', null],
+    ['forge', 'sfOtim.autoForge', 'gear', 'Forge upgrades', 'Refines, adds ★, elevates, moves refines and reforges where the party gains. Spends gold, ore, gems and Dust', null],
+    ['clean', 'sfOtim.autoClean', 'gear', 'Clean the bag after forging', 'Sells or scraps gear that can never help (Epic+ is transmuted for Ascension Stones)', 'forge'],
+    ['workshop', 'sfOtim.adv.workshop', 'gear', 'Workshop crafting', "Turns map materials into the gear pieces that help most, at Nima's workshop", null],
+    ['tune', 'sfOtim.adv.tune', 'gear', 'Combat setup', 'Tunes skill points and tactics in simulated fights, and keeps your Boss / Adds focus', null],
+    ['swap', 'sfOtim.adv.swap', 'heroes', 'Swap in stronger lineups', 'Uses the strongest party with a healer, and brings in heroes worth leveling', null],
+    ['fuse', 'sfOtim.adv.fuse', 'heroes', 'Fuse heroes and pets', "Only at a real team gain. Bond Runes protect fusions at the party's lowest rarity and up", null],
+    ['traits', 'sfOtim.adv.traits', 'heroes', 'Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one. Never spends Souls', null],
+    ['upkeep', 'sfOtim.adv.upkeep', 'heroes', 'Books, techniques and trials', 'Skill Books on Immortal+, Technique Tomes, ascension choices and evolution trials', null],
+    ['travel', 'sfOtim.adv.travel', 'hunt', 'Auto-travel', "Goes to the next boss once it's beatable; until then hunts the best spot. Takes the party back out of town when it sits there idle", null],
+    ['chestFarm', 'sfOtim.adv.chestFarm', 'hunt', 'Hero chests in hunting', 'Spots score XP × hero chests 50/50. Off: XP only, to reach new maps sooner', 'travel'],
+    ['runes', 'sfOtim.adv.runes', 'hunt', 'Bond Runes first', "Each day, a short stage-5 detour until the day's 2 random Bond Runes drop", 'travel'],
+    ['quests', 'sfOtim.adv.quests', 'hunt', 'Daily quests', 'Short, safe detours for map, element and boss quests', 'travel'],
+    ['potions', 'sfOtim.adv.potions', 'hunt', 'Restock potions', 'Buys health and mana potions with spare gold when they run low', null],
+    ['dungeons', 'sfOtim.adv.dungeons', 'daily', 'Daily dungeons', 'Every run, at the richest difficulty it wins in simulations', null],
+    ['worldBoss', 'sfOtim.adv.worldBoss', 'daily', 'World Boss', 'Uses every ticket with the strongest ready party, then goes back to farming', null],
+    ['depths', 'sfOtim.adv.depths', 'daily', 'Depths climb', "One Depths climb a day, after the day's class-fragment rolls", null],
+    ['wheelFree', 'sfOtim.adv.wheelFree', 'daily', 'Free Forge Wheel spin', 'The free spin once a day. Never a gold or Souls spin', null],
+    ['chores', 'sfOtim.adv.chores', 'daily', 'Daily rewards', 'Claims free season-pass rewards and collects what sold at Mara', null],
+    ['market', 'sfOtim.bmAutoBuy', 'market', 'Buy market upgrades', "Scans Mara's market and buys gear and class fragments that make the party stronger, within your Souls limits", null],
+    ['sell', 'sfOtim.adv.sell', 'market', 'Sell what nobody can use', 'Lists gear no hero can use and spare class fragments at Mara, and keeps their prices current', null],
+    ['mailSwap', 'sfOtim.adv.mailSwap', 'accounts', 'Trade between my accounts', 'Mails spare gear and class fragments to your other accounts on this PC that need them', null],
+  ];
+  const SET_GROUPS = [['gear', 'Gear & forge'], ['heroes', 'Heroes'], ['hunt', 'Hunting & travel'], ['daily', 'Daily content'], ['market', 'Market & Souls'], ['accounts', 'Accounts']];
+  // other choices that follow the account too (sliders, roles, the Boss / Adds pick)
+  const SET_EXTRA = ['sfo.soulsDay', 'sfo.upSouls', 'sfo.fragSouls', 'sfo.bmMinGainGold', 'sfo.bmMinGainSouls', 'sfOtim.roles', 'sfo.partyTemplate', 'sfOtim.tacPick'];
+  const SET_BY = Object.fromEntries(SET.map((r) => [r[0], r]));
+  /** A switch's value (every switch is stored explicitly once the settings are set up, see below). */
+  const setOn = (id) => !!lsGet(SET_BY[id][1], false);
+  /** On, and its parent switch on too. */
+  const setLive = (id) => { const r = SET_BY[id]; return setOn(id) && (!r[5] || setLive(r[5])); };
+  const anyAuto = () => SET.some((r) => r[0] !== 'mailSwap' && setOn(r[0]));
+  // First run of this settings system on this account (this PC's copy):
+  //  - an account that used the optimizer before keeps exactly what it had (the old defaults where it never chose);
+  //    the switches split out of "Daily chores" start as that switch was;
+  //  - a brand-new account starts with every switch off, no Souls spent and its own tactics kept: you turn on what you want.
+  // (Then the cloud copy, if newer, replaces it: see cloudSync.)
+  {
+    const V = 'sfo.settingsV';
+    if (!localStorage.getItem(V)) {
+      const used = ['sfOtim.gameCheck', 'sfo.selfTest', 'sfOtim.tab', 'sfOtim.adv.lastRun', 'sfOtim.auto'].some((k) => localStorage.getItem(k) != null);
+      const old = (k, d) => lsGet(k, d);
+      const chores = old('sfOtim.adv.chores', true);
+      const legacy = {
+        gear: old('sfOtim.auto', true), forge: old('sfOtim.autoForge', false), clean: old('sfOtim.autoClean', true),
+        workshop: chores, tune: chores, swap: old('sfOtim.adv.swap', true), fuse: old('sfOtim.adv.fuse', true), traits: old('sfOtim.adv.traits', true), upkeep: chores,
+        // the old "last travel" record shared this key (an object): it read as on, so Auto-travel came back on at
+        // every start. Only a real true/false is a choice; the record moves to its own key.
+        travel: typeof old('sfOtim.adv.travel', true) === 'boolean' ? old('sfOtim.adv.travel', true) : true,
+        chestFarm: old('sfOtim.adv.chestFarm', true), runes: old('sfOtim.adv.runes', true), quests: old('sfOtim.adv.quests', true), potions: true,
+        dungeons: old('sfOtim.adv.dungeons', true), worldBoss: old('sfOtim.adv.worldBoss', true), depths: old('sfOtim.adv.depths', true), wheelFree: old('sfOtim.adv.wheelFree', true), chores,
+        market: old('sfOtim.bmAutoBuy', true) && old('sfOtim.bmAuto', true), sell: chores, mailSwap: old('sfOtim.adv.mailSwap', false),
+      };
+      const rec = lsGet('sfOtim.adv.travel', null);
+      if (rec && typeof rec === 'object') lsSet('sfOtim.adv.travelAt', rec);
+      for (const [id, key] of SET) lsSet(key, used ? !!legacy[id] : false);
+      if (!used) { lsSet('sfo.soulsDay', 0); lsSet('sfo.fragSouls', 0); lsSet('sfOtim.tacPick', 'meu'); }
+      lsSet('sfo.settingsAt', used ? Date.now() : 0); // a new account takes the cloud copy whenever one exists
+      lsSet(V, 1);
+    }
+  }
+  /** Every setting as one object (what the cloud keeps). */
+  const settingsSnap = () => { const o = {}; for (const [, k] of SET) o[k] = lsGet(k, false); for (const k of SET_EXTRA) { const v = lsGet(k, null); if (v != null) o[k] = v; } return o; };
+  let CLOUD_PUSH = null;
+  /** A setting changed here: saved now, sent to the cloud a few seconds later (one write for a burst of clicks). */
+  const settingSet = (key, v) => { lsSet(key, v); lsSet('sfo.settingsAt', Date.now()); clearTimeout(CLOUD_PUSH); CLOUD_PUSH = setTimeout(() => cloudSync(false).catch(() => {}), 4000); };
+  // ---- the cloud copy (Cloudflare worker): the same settings on every PC this account plays on. The account's key is
+  // SHA-256(name | creation time): the creation time never leaves this PC, so the name alone opens nothing. What's sent:
+  // the settings above, the account name, the optimizer version and a random id for this PC (the creator's user list).
+  const CLOUD = 'https://soulforge-sync.juniorzz-dnn.workers.dev';
+  let CLOUD_ID = null, CLOUD_STATE = '';
+  const hexOf = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  async function cloudId() {
+    if (CLOUD_ID) return CLOUD_ID;
+    const s = liveSave(); if (!s || !s.playerName || !s.createdAt) return null;
+    CLOUD_ID = hexOf(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(s.playerName).toLowerCase() + '|' + s.createdAt)));
+    return CLOUD_ID;
+  }
+  const pcId = () => { let p = lsGet('sfo.pcId', null); if (!p) { p = hexOf(crypto.getRandomValues(new Uint8Array(6))); lsSet('sfo.pcId', p); } return p; };
+  const SET_KEYS = new Set([...SET.map((r) => r[1]), ...SET_EXTRA]);
+  /** pull: take the cloud copy when it is newer than this PC's. Then (or otherwise) send this PC's copy, which is also
+   *  the "still playing" mark on the creator's list. Fails quietly: offline just means local settings. */
+  async function cloudSync(pull) {
+    const id = await cloudId(); if (!id) return;
+    const at = +lsGet('sfo.settingsAt', 0) || 0;
+    try {
+      if (pull) {
+        const r = await fetch(`${CLOUD}/a/${id}`, { cache: 'no-store' });
+        const j = r.ok ? await r.json() : null;
+        if (j && j.cfg && (+j.at || 0) > at) {
+          for (const [k, v] of Object.entries(j.cfg)) if (SET_KEYS.has(k)) lsSet(k, v);
+          lsSet('sfo.settingsAt', +j.at);
+          CLOUD_STATE = 'synced';
+          try { setBtn(); if (box.style.display !== 'none') render(); } catch (_) { /* panel not built yet */ }
+          if (Date.now() - (+lsGet('sfo.cloudAt', 0) || 0) < 12 * 3600e3) return; // the mark is fresh: no write needed
+        }
+      }
+      const s = liveSave();
+      const r = await fetch(`${CLOUD}/a/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cfg: settingsSnap(), at, name: s && s.playerName, opt: VERSION, pc: pcId() }) });
+      if (r.ok) { lsSet('sfo.cloudAt', Date.now()); CLOUD_STATE = 'synced'; } else CLOUD_STATE = 'offline';
+    } catch (_) { CLOUD_STATE = 'offline'; }
+  }
+  // first sync once the save is in, then a look for changes every hour and the "still playing" mark every 12 h
+  { const go = () => { if (!liveSave()) { setTimeout(go, 10000); return; } cloudSync(true); setInterval(() => cloudSync(Date.now() - (+lsGet('sfo.cloudAt', 0) || 0) < 12 * 3600e3), 3600e3); }; setTimeout(go, 15000); }
+  /** The creator's list of accounts using the app (needs the creator key, kept only on the creator's PCs). */
+  const creatorKey = () => lsGet('sfo.creatorKey', '');
+  async function cloudUsers() {
+    const r = await fetch(`${CLOUD}/users`, { cache: 'no-store', headers: { 'X-Creator-Key': creatorKey() } });
+    if (!r.ok) throw new Error(r.status === 403 ? 'the creator key was refused' : 'the server answered ' + r.status);
+    return (await r.json()).users || [];
+  }
   // move speed's measured worth while hunting (calibrateMove): { sig, at, melee, ranged, per } or null (not measured yet)
   const MOVE_KEY = 'sfOtim.moveE', MOVE_CACHE_KEY = 'sfOtim.moveCache';
   let MOVE_E = lsGet(MOVE_KEY, null);
@@ -2133,7 +2248,7 @@
     let openedCamp = false;
     // the player market first: junk worth more at Mara than at the shop or as Dust goes into her free slots
     const bmFree = () => { const s = liveSave(); return (s.vip ? 10 : 5) - (((s.blackMarket || {}).listings) || []).length; };
-    const bmOn = lsGet('sfOtim.bmAuto', true);
+    const bmOn = setOn('market');
     let marketDone = false;
     // every CFG.bmEveryH hours (sooner when the bag is nearly full): a full window still gets checked, cheaper listings make way
     const marketDue = () => Date.now() - advCfg('sellAt', 0) >= CFG.bmEveryH * 3600e3 || bagCap(liveSave()) - liveSave().bag.length < CFG.bmBagLow;
@@ -2599,6 +2714,10 @@
   // ------------------------------------------------------------------ UI
   // Icons: Lucide (https://lucide.dev, ISC license), SVG bodies copied from the lucide-static 0.468.0 package
   const LUCIDE = {
+    home: '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    sliders: '<path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/>',
+    map: '<path d="M14.106 5.553a2 2 0 0 0 1.788 0l3.659-1.83A1 1 0 0 1 21 4.619v12.764a1 1 0 0 1-.553.894l-4.553 2.277a2 2 0 0 1-1.788 0l-4.212-2.106a2 2 0 0 0-1.788 0l-3.659 1.83A1 1 0 0 1 3 19.381V6.618a1 1 0 0 1 .553-.894l4.553-2.277a2 2 0 0 1 1.788 0z"/><path d="M15 5.764v15"/><path d="M9 3.236v15"/>',
+    cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
     swords: '<polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" x2="19" y1="19" y2="13"/><line x1="16" x2="20" y1="16" y2="20"/><line x1="19" x2="21" y1="21" y2="19"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" x2="9" y1="14" y2="18"/><line x1="7" x2="4" y1="17" y2="20"/><line x1="3" x2="5" y1="19" y2="21"/>',
     x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
@@ -2702,15 +2821,6 @@
   #sfo .b.pri:hover{filter:brightness(1.08)}
   #sfo .b.sm{padding:6px 9px;font-size:12px}
   #sfo .b:disabled{opacity:.4;filter:grayscale(.6) brightness(.7);cursor:default}
-  #sfo .soulsbar>summary{list-style:none;display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 12px;
-    background:var(--sf-panel2);border:1px solid var(--sf-line);color:var(--sf-text);font-weight:800;font-size:13px;cursor:pointer;user-select:none;text-align:center}
-  #sfo .soulsbar>summary::-webkit-details-marker{display:none}
-  #sfo .soulsbar>summary .t{display:inline-flex;align-items:center;gap:6px}#sfo .soulsbar>summary .row{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
-  #sfo .soulsbar>summary:hover,#sfo .soulsbar[open]>summary{border-color:color-mix(in srgb,var(--sf-accent) 60%,var(--sf-line));background:color-mix(in srgb,var(--sf-accent) 7%,var(--sf-panel2))}
-  #sfo .soulsbar>summary:active{transform:translateY(1px)}
-  #sfo .soulsbar>summary:focus-visible{outline:2px solid var(--sf-accent);outline-offset:1px}
-  #sfo .soulsbar .chev{color:var(--sf-accent);display:inline-flex;transition:transform .15s}#sfo .soulsbar[open] .chev{transform:rotate(180deg)}
-  #sfo .soulsbar .body{background:var(--sf-panel2);border:1px solid var(--sf-line);border-top:0;padding:10px 12px}
   #sfo .b:focus-visible,#sfo .tabs button:focus-visible,#sfo select:focus-visible,#sfo input:focus-visible,#sfo .x:focus-visible{outline:2px solid var(--sf-accent);outline-offset:1px}
   /* switch rows: like the game's settings; the switch takes effect immediately */
   #sfo .sw{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;cursor:pointer}
@@ -2769,21 +2879,41 @@
   #sfo .st::before{content:"";flex:none;width:8px;height:8px;background:var(--sf-accent)}
   #sfo .st{cursor:pointer}#sfo .st:not(.full):not(:empty){display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #sfo .st:not(.full)::before{display:inline-block;margin-right:8px;vertical-align:1px}
-  /* folded switch groups: chips with a dot (green = on); the switches open below */
-  #sfo .sets>summary{list-style:none;display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;padding:1px 0}
-  #sfo .sets>summary::-webkit-details-marker{display:none}
-  #sfo .sets>summary:focus-visible{outline:2px solid var(--sf-accent);outline-offset:2px}
-  #sfo .sets .chips{display:flex;flex-wrap:wrap;gap:5px;flex:1;min-width:0}
-  #sfo .sets .chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:800;color:var(--sf-faint);padding:2px 7px;border:1px solid var(--sf-line);white-space:nowrap}
-  #sfo .sets .chip::before{content:"";width:6px;height:6px;background:var(--sf-faint)}
-  #sfo .sets .chip.on{color:var(--sf-text)}#sfo .sets .chip.on::before{background:var(--sf-good)}
-  #sfo .sets>summary:hover .chip{border-color:color-mix(in srgb,var(--sf-accent) 50%,var(--sf-line))}
-  #sfo .sets .chev{color:var(--sf-accent);display:inline-flex;transition:transform .15s}#sfo .sets[open] .chev{transform:rotate(180deg)}
-  #sfo .sets[open]>summary{padding-bottom:4px;border-bottom:1px solid #ffffff0f}
   /* party slots: three dropdowns in one row */
   #sfo .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
   #sfo .slots label{display:flex;flex-direction:column;gap:3px;font-size:11.5px;font-weight:800;color:var(--sf-muted)}
-  #sfo .slots select{width:100%}`;
+  #sfo .slots select{width:100%}
+  /* header: version, the run/pause pill (a real button), creator's list */
+  #sfo .hd .ver{font-size:10px;font-weight:700;color:var(--sf-faint);margin-left:2px;align-self:flex-end;padding-bottom:2px}
+  #sfo button.pill{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-family:inherit;line-height:1;padding:5px 9px}
+  #sfo button.pill svg.sfo-i{width:12px;height:12px}
+  #sfo button.pill:not(.on){color:var(--sf-bad);border-color:color-mix(in srgb,var(--sf-bad) 45%,transparent)}
+  #sfo button.pill:hover{filter:brightness(1.2)}
+  #sfo button.pill:focus-visible{outline:2px solid var(--sf-accent);outline-offset:1px}
+  #sfo .x.on{color:var(--sf-accent);background:color-mix(in srgb,var(--sf-accent) 14%,transparent)}
+  /* Automation: one section per group, like the game's own settings lists */
+  #sfo .grp{background:var(--sf-panel2);border:1px solid transparent;border-image:url("/assets/ui/frame_card.png") 5 fill / 10px / 0 stretch}
+  #sfo .grp>summary{list-style:none;display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;user-select:none}
+  #sfo .grp>summary::-webkit-details-marker{display:none}
+  #sfo .grp>summary b{flex:1;font-size:12px;font-weight:900;letter-spacing:.6px;text-transform:uppercase;color:var(--sf-accent)}
+  #sfo .grp>summary:hover b{filter:brightness(1.15)}
+  #sfo .grp>summary:focus-visible{outline:2px solid var(--sf-accent);outline-offset:-2px}
+  #sfo .grp .cnt{font-size:11px;font-weight:800;color:var(--sf-faint);display:inline-flex;align-items:center;gap:5px}
+  #sfo .grp .cnt.on{color:var(--sf-good)}#sfo .grp .cnt.on::before{content:"";width:6px;height:6px;background:var(--sf-good)}
+  #sfo .grp .chev{color:var(--sf-muted);display:inline-flex;transition:transform .15s}#sfo .grp[open] .chev{transform:rotate(180deg)}
+  #sfo .grp .body{padding:0 12px 8px;border-top:1px solid #ffffff0f}
+  #sfo .grp + .grp{margin-top:-4px}
+  #sfo .sw.sub{margin-left:14px;padding-left:10px;border-left:2px solid color-mix(in srgb,var(--sf-accent) 35%,transparent)}
+  #sfo .sw + .sw.sub{border-top:0}
+  #sfo div.sub{margin:0 0 6px 14px;padding:6px 0 4px 10px;border-left:2px solid color-mix(in srgb,var(--sf-accent) 35%,transparent);display:flex;flex-direction:column;gap:4px}
+  #sfo p.sub{margin:0 0 6px 24px}
+  #sfo .souls .ch{margin:6px 0 0}#sfo .souls input[type=range]{accent-color:var(--sf-accent)}
+  #sfo .step{display:flex;gap:4px;align-items:center}#sfo .step input{width:52px;text-align:right}#sfo .step .b{padding:4px 7px}
+  #sfo .small{font-size:11.5px}#sfo .foot{display:flex;align-items:center;gap:6px;margin:0}#sfo .foot .inf{color:var(--sf-faint);cursor:help}
+  #sfo .card.empty{display:flex;gap:10px;align-items:flex-start;border-image:none;border:1px dashed color-mix(in srgb,var(--sf-accent) 45%,transparent);background:color-mix(in srgb,var(--sf-accent) 6%,var(--sf-panel2))}
+  #sfo .card.empty>svg.sfo-i{color:var(--sf-accent);width:20px;height:20px;margin-top:1px}
+  #sfo .dot{display:inline-block;width:7px;height:7px;background:var(--sf-faint);vertical-align:1px}#sfo .dot.on{background:var(--sf-good)}
+  #sfo .partyres:empty,#sfo .bmres:empty,#sfo .slres:empty,#sfo .advres:empty{display:none}`;
   const style = document.createElement('style');
   // hidden until you're signed in and the game has loaded your save (sign-in screen, loading screen: nothing shows)
   style.textContent = css + '\nhtml:not(.sfo-in) #sfo-btn,html:not(.sfo-in) #sfo-rbtn,html:not(.sfo-in) #sfo-tac,html:not(.sfo-in) #sfo,html:not(.sfo-in) #sfo-note{display:none!important}';
@@ -2971,7 +3101,7 @@
         // the real last check (saved only when one ran); before the first one, when it comes
         const lr = advCfg('lastRun', 0), due = typeof ADV_LAST_RUN !== 'undefined' && ADV_LAST_RUN ? ADV_LAST_RUN + CFG.advMinGapSec * 1000 : 0;
         const last = lr && lr > STAT_T0 - 6 * 3600 * 1000 ? ` · last check ${statAgo(Date.now() - lr)}` : due > Date.now() ? ` · first check in ~${Math.max(1, Math.ceil((due - Date.now()) / 60000))} min` : ' · first check starting';
-        const hold = advCfg('travel', null), held = hold && hold.t && Date.now() - hold.t < 3 * 3600 * 1000 && advCfg('travelSeen', null) === null ? '' : '';
+        const hold = advCfg('travelAt', null), held = hold && hold.t && Date.now() - hold.t < 3 * 3600 * 1000 && advCfg('travelSeen', null) === null ? '' : '';
         html = `<b>Hunting</b> ${esc(mapLabel(m, sv.stage))}${last}${held}`;
       }
       title = html.replace(/<[^>]+>/g, '');
@@ -3136,218 +3266,146 @@
   const sw = (key, title, sub, on, disabled) => `<label class="sw${disabled ? ' off' : ''}"><span class="t"><b>${title}</b><span class="opt2">${sub}</span></span>`
     + `<input type="checkbox" class="tg" role="switch" data-sw="${key}"${on ? ' checked' : ''}${disabled ? ' disabled' : ''}></label>`;
 
-  /** A group of switches folded into one row of chips (green dot = on); click it to change them. Open state remembered. */
-  const setsBox = (id, items) => { // items: [key, title, sub, on, disabled, short]
-    const open = !!(lsGet('sfo.setsOpen', {})[id]);
-    const chips = items.map(([, ti, , on, dis, sh]) => `<span class="chip${on && !dis ? ' on' : ''}">${esc(sh || ti)}</span>`).join('');
-    return `<details class="sets" data-sets="${esc(id)}"${open ? ' open' : ''}><summary title="Show or hide these switches" aria-label="${esc(items.map((i) => `${i[5] || i[1]} ${i[3] && !i[4] ? 'on' : 'off'}`).join(', '))}">`
-      + `<span class="chips">${chips}</span><span class="chev">${ic('chevronDown')}</span></summary>${items.map(([k, ti, s, on, dis]) => sw(k, ti, s, on, dis)).join('')}</details>`;
-  };
-  // (one listener each on the panel: open state saved, chips follow their switch at once)
-  box.addEventListener('toggle', (e) => { const d = e.target; if (!d.matches || !d.matches('details[data-sets]')) return; const o = lsGet('sfo.setsOpen', {}); if (!!o[d.dataset.sets] === d.open) return; o[d.dataset.sets] = d.open; lsSet('sfo.setsOpen', o); render(); fitPanel(); }, true); // re-fit: a closed group gives its room back to the lists
-  box.addEventListener('change', (e) => { const d = e.target.closest && e.target.closest('details.sets'); if (!d || !e.target.matches('input[data-sw]')) return; const c = d.querySelectorAll('.chip')[[...d.querySelectorAll('input[data-sw]')].indexOf(e.target)]; if (c) c.classList.toggle('on', e.target.checked && !e.target.disabled); });
   // the status line: one line (hover for all of it); a click shows it whole
   box.addEventListener('click', (e) => { const s = e.target.closest && e.target.closest('.st'); if (s) { s.classList.toggle('full'); fitPanel(); } });
+
+  // ---- Automation tab: one section per group (one open at a time, so the panel never needs a scrollbar). Each row: what
+  // it does in a line, and its switch; a switch's own options sit right under it and show only while it is on.
+  const autoRow = (r, lvl) => {
+    const [id, , , label, desc, parent] = r, on = setOn(id), live = !parent || setLive(parent);
+    return `<label class="sw${lvl ? ' sub' : ''}${live ? '' : ' off'}"><span class="t"><b>${esc(label)}</b><span class="opt2">${esc(desc)}</span></span>`
+      + `<input type="checkbox" class="tg" role="switch" data-set="${id}"${on ? ' checked' : ''}${live ? '' : ' disabled'} aria-label="${esc(label)}"></label>`;
+  };
+  const autoKids = (id, lvl) => SET.filter((r) => r[5] === id).map((r) => (setOn(id) ? autoRow(r, lvl + 1) + autoKids(r[0], lvl + 1) : '')).join('');
+  function soulsBody() {
+    const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0, f = fragSoulsMax(), u = upSoulsMax();
+    const held = (() => { const s = liveSave(), h = s ? (s.cash || 0) - soulsFree(s) : 0; return h > 0 ? ` · <span class="down">${h.toLocaleString('en-US')} held by the game</span>` : ''; })();
+    const slider = (key, label, val, min, max, txt, help) => `<div class="ch"><b>${label}</b><span data-v="${key}">${txt(val)}</span></div>`
+      + `<input type="range" min="${min}" max="${max}" step="10" value="${val}" data-slide="${key}" aria-label="${esc(label)}" style="width:100%">`
+      + `<div class="muted small">${help}</div>`;
+    return `<div class="sub souls">`
+      + slider('sfo.soulsDay', 'Souls a day', v, 0, 3000, (x) => (x ? `${x.toLocaleString('en-US')} a day` : 'never'), `Spent today: ${spent.toLocaleString('en-US')}${held}. 0 = the market buys with gold only.`)
+      + slider('sfo.upSouls', 'Most Souls for one upgrade', u, 10, 3000, (x) => `${x.toLocaleString('en-US')} Souls`, 'So one buy can never use up the day.')
+      + slider('sfo.fragSouls', 'Most Souls for one class fragment', f, 0, 1000, (x) => (x ? `${x.toLocaleString('en-US')} Souls` : 'gold only'), 'Missing evolution fragments for heroes you play. 0 = gold only.')
+      + [['gold', 'Least gain to buy with gold', false], ['souls', 'Least gain to buy with Souls', true]].map(([k, label, so]) =>
+        `<div class="ch"><b>${label}</b><span class="step"><button class="b sm" data-gstep="${k}" data-d="-5" aria-label="${label}: 5% less">−5%</button>`
+        + `<input type="number" min="1" max="100" step="1" value="${Math.round(bmMinGain(so) * 100)}" data-gain="${k}" aria-label="${label} (%)">%`
+        + `<button class="b sm" data-gstep="${k}" data-d="5" aria-label="${label}: 5% more">+5%</button></span></div>`).join('')
+      + '</div>';
+  }
+  function autoPane() {
+    const open = lsGet('sfo.autoOpen', 'gear');
+    let h = anyAuto() ? '' : `<div class="card empty">${ic('sparkles')}<div><b>Everything is off</b><div class="muted">Turn on only what you want the optimizer to do for you. Each switch takes effect at once.</div></div></div>`;
+    for (const [g, name] of SET_GROUPS) {
+      const rows = SET.filter((r) => r[2] === g), top = rows.filter((r) => !r[5]), n = rows.filter((r) => setOn(r[0]) && (!r[5] || setLive(r[5]))).length;
+      h += `<details class="grp" data-grp="${g}"${open === g ? ' open' : ''}><summary><b>${esc(name)}</b><span class="cnt${n ? ' on' : ''}">${n ? `${n} of ${rows.length} on` : 'off'}</span><span class="chev">${ic('chevronDown')}</span></summary><div class="body">`
+        + top.map((r) => autoRow(r, 0) + autoKids(r[0], 0) + (r[0] === 'market' && setOn('market') ? soulsBody() : '') + (r[0] === 'mailSwap' && setOn('mailSwap') && SWAP_INFO ? `<p class="muted small sub">${esc(SWAP_INFO)}</p>` : '')).join('')
+        + '</div></details>';
+    }
+    const cs = CLOUD_STATE === 'synced' ? 'Saved online: these settings follow this account to every PC.' : CLOUD_STATE === 'offline' ? "Saved on this PC (the online copy couldn't be reached; it retries every hour)." : 'Saved on this PC; the online copy syncs shortly.';
+    return h + `<p class="muted small foot">${ic('cloud')} ${cs} ${info("Kept online: these switches and sliders, your account name, the optimizer's version and a random id for this PC. The app's creator can see which accounts use the app. Nothing else from your account leaves this PC.")}</p>`;
+  }
+  // ---- the creator's view: who uses the app (shown only on a PC that holds the creator key)
+  let USERS = null, USERS_ERR = '';
+  function usersPane() {
+    if (USERS_ERR) return `<div class="card warn"><b>Couldn't load the list</b><div class="muted">${esc(USERS_ERR)}</div></div>`;
+    if (!USERS) return '<p class="lead">Loading…</p>';
+    const day = 864e5, now = Date.now(), act = USERS.filter((u) => now - u.s < day).length, wk = USERS.filter((u) => now - u.s < 7 * day).length;
+    const pg = pager('users', USERS.length, Math.max(4, PER), () => render());
+    return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div><div class="rows">`
+      + USERS.slice(pg.from, pg.to).map((u) => `<div class="r"><div class="m"><div><b>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}</div>`
+        + `<div class="s">v${esc(u.o || '?')} · ${u.p || 1} PC${(u.p || 1) === 1 ? '' : 's'} · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`).join('')
+      + `</div>${pg.html}</div><div class="acts"><button class="b" data-act="users">${ic('refresh')}Refresh</button></div>`;
+  }
 
   function render(refit) {
     const S = store();
     if (!S || !S.getState().save) { box.innerHTML = `<div class="hd"><h3>${ICON_SWORDS}Optimizer</h3></div><p class="lead">Waiting for the game to load…</p>`; return; }
     if (!refit) { PER = Math.max(3, Math.min(8, Math.floor((window.innerHeight - 380) / 52))); box.classList.remove('tight'); }
-    const save = S.getState().save;
-    const roles = loadRoles();
-    const focus = lsGet(LS.focus, 'caca');
-    const auto = lsGet(LS.auto, true), autoForge = lsGet(LS.autoForge, false), autoClean = lsGet(LS.autoClean, true);
+    const save = S.getState().save, roles = loadRoles(), creator = !!creatorKey();
     const cls = (h) => (GAME && GAME.F[h.classId] ? GAME.F[h.classId].name : h.classId);
-    const tab = ['eq', 'gr', 'pt', 'bs', 'fm', 'bm', 'sl'].includes(lsGet('sfOtim.tab', 'eq')) ? lsGet('sfOtim.tab', 'eq') : 'eq';
-    const T = (id, icon, label) => `<button role="tab" aria-selected="${tab === id}" data-tab="${id}" class="${tab === id ? 'on' : ''}">${ic(icon)}${label}</button>`;
-    const P = (id) => `class="pane" role="tabpanel" data-pane="${id}"${tab === id ? '' : ' style="display:none"'}`;
-    const autos = [auto && 'gear', autoForge && 'forge', lsGet('sfOtim.bmAuto', true) && 'market'].filter(Boolean);
-    let html = `<div class="hd"><h3>${ICON_SWORDS}Optimizer</h3>`
-      + `<span class="pill${autos.length ? ' on' : ''}" title="Automatic: ${autos.length ? autos.join(', ') : 'nothing'}">${autos.length ? 'Auto · ' + autos.join(' · ') : 'Auto off'}</span>`
+    const TABS = [['home', 'home', 'Home'], ['auto', 'sliders', 'Automation'], ['heroes', 'users', 'Heroes'], ['world', 'map', 'World'], ['market', 'cart', 'Market']];
+    let tab = lsGet('sfOtim.tab', 'home');
+    if (!TABS.some((t) => t[0] === tab) && !(tab === 'users' && creator)) tab = 'home';
+    const heroV = ['party', 'fuse', 'level', 'trait'].includes(lsGet('sfo.heroView', 'party')) ? lsGet('sfo.heroView', 'party') : 'party';
+    const worldV = lsGet('sfo.worldView', 'map') === 'dg' ? 'dg' : 'map';
+    // the Advisor's views read this: the open tab decides which one draws
+    lsSet('sfOtim.growView', tab === 'world' ? worldV : heroV === 'party' ? 'fuse' : heroV);
+    const paused = autoPaused();
+    let html = `<div class="hd"><h3>${ICON_SWORDS}Optimizer<span class="ver">v${VERSION}</span></h3>`
+      + `<button class="pill${paused ? '' : ' on'}" data-act="pause" title="${paused ? 'Automatic play is paused. Click to resume.' : 'Automatic play is on. Click to pause everything.'}">${paused ? ic('play') : '<span class="dot on" aria-hidden="true"></span>'}${paused ? 'Paused' : 'Running'}</button>`
+      + (creator ? `<button class="x${tab === 'users' ? ' on' : ''}" data-act="userstab" title="Who uses the app (only you see this)" aria-label="Who uses the app">${ic('users')}</button>` : '')
       + `<button class="x" data-act="x" title="Close" aria-label="Close">${ICON_X}</button></div>`
-      + (GAME_RISK ? `<div class="card warn"><div class="ch"><b>${ic('alert')} The game changed</b></div><div class="muted">${esc(GAME_RISK)}. The automatic forge is stopped; update the script before using the forge.</div></div>` : '')
-    // Souls and market buys: the Market tab's settings (a summary line; click it for the sliders, remembered)
-    const soulsHtml = (() => {
-        const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0, f0 = fragSoulsMax();
-        const sum = `${v ? `${v.toLocaleString('en-US')} a day, up to ${Math.min(v, upSoulsMax()).toLocaleString('en-US')} each` : 'never'} · fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'} · min gain ${Math.round(bmMinGain(false) * 100)}% / ${Math.round(bmMinGain(true) * 100)}%`;
-        return `<details class="soulsbar" data-soulsbox${lsGet('sfo.soulsOpen', false) ? ' open' : ''}>`
-          + `<summary title="Show or hide the Souls and market settings" aria-label="Souls and market settings: ${esc(sum)}">`
-          + `<span class="t">${ic('coins')} Souls &amp; market <span class="chev">${ic('chevronDown')}</span></span><span class="row">`
-          + `<span class="pill">${v ? `${v.toLocaleString('en-US')} a day · ≤ ${Math.min(v, upSoulsMax()).toLocaleString('en-US')} each` : 'no Souls'}</span>`
-          + `<span class="pill">fragments ${f0 ? `≤ ${f0.toLocaleString('en-US')}` : 'gold only'}</span>`
-          + `<span class="pill">gain ${Math.round(bmMinGain(false) * 100)}% · ${Math.round(bmMinGain(true) * 100)}%</span>`
-          + `</span></summary><div class="body">`
-          + `<div class="ch"><b>Souls for market upgrades</b><span data-soulsv>${v ? `${v.toLocaleString('en-US')} a day` : 'never spent'}</span></div>`
-          + `<input type="range" min="0" max="3000" step="10" value="${v}" data-souls aria-label="Souls the market may spend per day" style="width:100%;accent-color:${v ? '#4fd67a' : '#ff6b6b'}">`
-          + `<div class="muted" style="font-size:12px">Spent today: ${spent.toLocaleString('en-US')}${(() => { const s = liveSave(), held = s ? (s.cash || 0) - soulsFree(s) : 0; if (held <= 0) return ''; const u = Math.min(...(s.cashHold || []).map((x) => x.until).filter((x) => x > Date.now())); return ` · <span class="down">${held.toLocaleString('en-US')} held by the game until ${new Date(u).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</span>`; })()} · set to 0 to never spend Souls.</div>`
-          + (() => { const u = upSoulsMax(); // one upgrade: the most Souls it may cost (within the day's Souls above)
-            return `<div class="ch" style="margin-top:8px"><b>Max Souls per upgrade</b><span data-upv>${u.toLocaleString('en-US')} Souls</span></div>`
-              + `<input type="range" min="10" max="3000" step="10" value="${u}" data-upsouls aria-label="Most Souls paid for one market upgrade" style="width:100%;accent-color:#4fd67a">`
-              + `<div class="muted" style="font-size:12px">No single gear upgrade costs more than this, so one buy can't use up the day.</div>`; })()
-          + (() => { const f = fragSoulsMax(); // class fragments: the most Souls paid for one (within the day's Souls above)
-            return `<div class="ch" style="margin-top:8px"><b>Max Souls per class fragment</b><span data-fragv>${f ? `${f.toLocaleString('en-US')} Souls` : 'gold only'}</span></div>`
-              + `<input type="range" min="0" max="1000" step="10" value="${f}" data-fragsouls aria-label="Most Souls paid for one class fragment" style="width:100%;accent-color:${f ? '#4fd67a' : '#ff6b6b'}">`
-              + `<div class="muted" style="font-size:12px">Missing evolution fragments for the heroes you play are bought with gold, or with Souls up to this price. 0 = gold only.</div>`; })()
-          + [['gold', 'Minimum gain to buy with gold', false], ['souls', 'Minimum gain to buy with Souls', true]].map(([k, label, so]) =>
-            `<div class="ch" style="margin-top:8px;align-items:center"><b>${label}</b><span style="display:flex;gap:4px;align-items:center">`
-            + `<button class="b" data-gstep="${k}" data-d="-5" title="5% less" aria-label="${label}: 5% less" style="padding:2px 8px">−5%</button>`
-            + `<input type="number" min="1" max="100" step="1" value="${Math.round(bmMinGain(so) * 100)}" data-gain="${k}" aria-label="${label} (%)" style="width:52px;text-align:right">%`
-            + `<button class="b" data-gstep="${k}" data-d="5" title="5% more" aria-label="${label}: 5% more" style="padding:2px 8px">+5%</button></span></div>`).join('')
-          + `<div class="muted" style="font-size:12px">The market buys only pieces that make the party at least this much stronger, weapons first.</div></div></details>`;
-      })();
-    html += `<div class="tabs" role="tablist">${T('eq', 'shield', 'Gear')}${T('gr', 'sparkles', 'Grow')}${T('pt', 'users', 'Party')}${T('bs', 'crown', 'Boss')}${T('fm', 'trend', 'Farm')}${T('bm', 'cart', 'Market')}${T('sl', 'coins', 'Sell')}</div>`;
+      + (GAME_RISK ? `<div class="card warn"><div class="ch"><b>${ic('alert')} The game changed</b></div><div class="muted">${esc(GAME_RISK)}. The automatic forge is stopped until the script is updated.</div></div>` : '');
+    html += `<div class="tabs" role="tablist">${TABS.map(([id, icon, label]) => `<button role="tab" aria-selected="${tab === id}" data-tab="${id}" class="${tab === id ? 'on' : ''}">${ic(icon)}${label}</button>`).join('')}</div>`;
+    const pane = (id, body) => (tab === id ? `<div class="pane" role="tabpanel" data-pane="${id}">${body}</div>` : '');
 
-    // ---- Gear
-    html += `<div ${P('eq')}>
-      <div class="card"><div class="ch"><b>Improve everything</b></div>
-        <p class="lead opt" style="margin-bottom:8px">Gear, free points, refine, ★ and reforge, only where the team gets stronger.
-          ${info(`Swaps gear, assigns free skill points, moves refine/★ to better items, refines up to +${CFG.forgeMaxRefine} (no Dust), adds ★, elevates and reforges (with Dust). Keeps ${CFG.forgeReserve.toLocaleString('en-US')} gold in reserve.`)}</p>
-        <div class="acts"><button class="b pri" data-act="all">${ic('hammer')}Improve all</button>
-          <button class="b" data-act="cl" title="Sells or dismantles gear that can never help: keeps anything the optimizer would use, possible upgrades (rarer than what a hero wears there), ★ copies, refine-transfer sources and locked items.">${ic('trash')}Clean bag</button>
-          ${undoAvail() ? `<button class="b" data-act="undo" title="Puts back the party and gear from before: ${esc(undoAvail().what)}">${ic('undo')}Undo</button>` : ''}</div></div>
-      <div class="card"><div class="ch"><b>Roles</b><span>Focus: ${focus === 'chefe' ? 'Boss' : 'Adds'} ${info('Follows the Boss / Adds buttons next to the Optimizer button: Boss = single-target damage, Adds = area damage.')}</span></div>`;
-    save.heroes.forEach((h) => {
-      // Auto (no choice saved) follows the class: Warrior = Tank, Healer = Healer, everyone else = DPS
-      const r = roles[h.uid] || '', auto = ROLE_NAME[roleOf(h, {})];
-      html += `<div class="hr"><div class="n"><b>${esc(h.name)}</b> <span>${esc(cls(h))} · Lv ${h.baseLevel}</span></div>
-        <select data-uid="${h.uid}" aria-label="${esc(h.name)}'s role"><option value=""${r ? '' : ' selected'}>Auto (${auto})</option>${Object.entries(ROLE_NAME).map(([k, v]) => `<option value="${k}"${k === r ? ' selected' : ''}>${v}</option>`).join('')}</select></div>`;
-    });
-    html += `</div>
-      <div class="card"><div class="ch"><b>Automatic</b><span>every 30 min</span></div>
-        ${sw('auto', 'Gear and skill points', 'Only when the team gains 0.3% or more', auto)}
-        ${sw('autoforge', 'Forge', 'Spends gold, ore, gems and Dust without asking', autoForge)}
-        ${sw('autoclean', 'Clean the bag after forging', `Sells gear that can never help for gold (scraps it for Dust when Dust is under ${CFG.cleanSellDust.toLocaleString('en-US')}; Epic+ is transmuted for Ascension Stones). Needs Forge on`, autoClean, !autoForge)}</div>
-      ${FORGE_LOG.length ? `<div class="card log opt"><div class="ch"><b>Last actions</b></div>${FORGE_LOG.slice(0, 3).map((l) => `<div title="${esc(l)}">${esc(l)}</div>`).join('')}</div>` : ''}
-      <div class="res" hidden></div></div>`;
-
-    // ---- Grow (the Advisor)
-    const gv = lsGet('sfOtim.growView', 'map'), rep = reportDay(), lastRun = advCfg('lastRun', 0);
-    const G = (id, label) => `<button data-gv="${id}" class="${gv === id ? 'on' : ''}" aria-pressed="${gv === id}">${label}</button>`;
-    html += `<div ${P('gr')}>
-      <div class="card"><div class="ch"><b>Advisor</b><span>${lastRun ? 'checked ' + ago(lastRun) : 'not checked yet'}</span></div>
-        ${setsBox('adv', [
-          ['advon', 'Always look for a stronger party', 'Checks again whenever heroes, pets, drops, levels or maps change', advCfg('on', true), false, 'Stronger party'],
-          ['advquests', 'Do the daily quests', `Short, safe detours for map, element and Boss quests (${CFG.questMaxMin} min at most)`, advCfg('quests', true), false, 'Daily quests'],
-          ['advwheel', 'Free Forge Wheel spin', "Takes the Forge Wheel's free spin once a day (at the Camp or in town). Never the gold or Souls spins; an egg or hero chest it gives waits for you", advCfg('wheelFree', true), false, 'Free spin'],
-          ['advmailswap', 'Trade between my accounts', 'Off by default. Spare gear this account can never use, and class fragments it has no hero for, are mailed to your other accounts on this PC that need them; what they send is collected and used. Off: nothing is mailed, and spare fragments are only sold at Mara. Turn it on in each account', advCfg('mailSwap', false), false, 'Account trades']])}
-        ${advCfg('mailSwap', false) && SWAP_INFO ? `<p class="lead opt" style="margin-top:4px">${esc(SWAP_INFO)}</p>` : ''}
-        ${(() => { const ql = questList(save); if (!ql.length) return ''; const on = advCfg('quest', null);
-          return `<div class="log opt" style="margin-top:6px"><div><b>Daily quests ${ql.filter((q) => q.done).length}/${ql.length}</b></div>${ql.map((q) =>
-            `<div title="${esc(q.how)}">${q.done ? '✓' : '○'} ${esc(q.title)} · ${q.have.toLocaleString('en-US')}/${q.target.toLocaleString('en-US')}${q.done ? '' : on && on.id === q.id ? ` · <span class="up">on it: ${esc(mapName(on.map))} ${on.stage}, ~${on.min} min</span>` : ` · ${esc(q.how)}`}</div>`).join('')}</div>`; })()}
-        <div class="acts" style="margin-top:8px"><button class="b pri" data-act="adv">${ic('play')}Check now</button><span class="hint">About 2–8 min</span></div>
-        ${rep ? `<p class="lead opt" style="margin-top:8px" title="Team strength: the optimizer's score of the party (damage per second, survival, healing, and the XP and drop bonuses while hunting), each hero in their best gear. +100% = twice as strong.">Last ${Math.round(rep.hrs)} h: ${rep.gold >= 0 ? '+' : ''}${rep.gold.toLocaleString('en-US')} gold · ${rep.lv >= 0 ? '+' : ''}${rep.lv} levels${rep.team != null ? ` · team strength ${rep.team >= 0 ? '+' : ''}${rep.team.toFixed(1)}%` : ''}</p>` : ''}</div>
-      <div class="seg">${G('map', 'Map')}${G('dg', 'Dungeons')}${G('fuse', 'Fusion')}${G('level', 'Level')}${G('trait', 'Traits')}</div>
-      <div class="advres"></div></div>`;
-
-    // ---- Party
-    html += `<div ${P('pt')}>
-      <p class="lead">Tests every lineup from your party and ${(save.roster || []).length} stored heroes, all at your party's level.
-        ${info("Rarity, extra skill points and unlocked skills all count. Gear is re-fitted for each lineup, then the best are checked in simulated hunts and boss fights. With the automatic switch on, the Advisor (Grow tab) swaps lineups for you; the Undo button on the Gear tab puts the last one back.")}</p>
-      <div class="card">
-        ${setsBox('party', [
-          ['advswap', 'Swap lineups automatically', 'Uses a stronger lineup once it is ready, and brings in heroes worth leveling (spare heroes give them XP first)', advCfg('swap', true), false, 'Auto swap'],
-          ['partyroles', 'At most one tank and one healer', 'Never two of either, unless your party roles below ask for them', lsGet('sfOtim.partyKeepRoles', true), false, '1 tank, 1 healer'],
-          ['partyweapon', 'What-if: refined weapon', "New heroes get a weapon refined like the one they replace (refines can't move between classes)", lsGet('sfOtim.partyEqualWeapon', false), false, 'Refined weapon']])}
-        <div class="acts" style="margin-top:8px"><button class="b pri" data-act="pt">${ic('play')}Plan party</button><span class="hint">About 1–3 min</span></div></div>
-      <div class="card"><div class="ch"><b>Party roles</b><span>${partyTemplate() ? 'your rule' : 'all Auto: the trainer decides'} ${info('Pick what each slot must be, for example Tank + Healer + DPS, or Tank + 2 DPS. Auto takes anyone. The trainer only uses lineups with these roles and swaps to one if the party lacks them, bringing in at most one low-level hero at a time. With all Auto, your best tank and healer (when not in the party) level up to ' + CFG.supportBehind + ' levels below your lowest DPS, and closer when content needs them.')}</span></div>
-        <div class="slots">${[0, 1, 2].map((i) => { const tp = lsGet(TPL_KEY, null) || []; const v = tp[i] || 'any'; return `<label><span>Slot ${i + 1}</span><select data-tpl="${i}" aria-label="Party slot ${i + 1} role">${Object.entries(TPL_NAME).map(([k, nm]) => `<option value="${k}"${k === v ? ' selected' : ''}>${nm}</option>`).join('')}</select></label>`; }).join('')}</div></div>
-      <div class="partyres"></div></div>`;
-
-    // ---- Boss
-    html += `<div ${P('bs')}>
-      <p class="lead">Fights the stage 5 boss of this map in the game's own engine and finds each hero's best skill points.
-        ${info("Runs in a copy of the game: nothing changes on your account until you click a hero's Apply. One-click tactics are on the Boss / Adds buttons.")}</p>
-      <div class="acts"><button class="b pri" data-act="bs">${ic('play')}Simulate boss</button><span class="hint">About 5–15 min</span></div>
-      <div class="bossres"></div></div>`;
-
-    // ---- Farm
-    html += `<div ${P('fm')}>
-      <p class="lead">Simulates hunting on this map to find the stage, tactics and skill points with the most XP per hour.
-        ${info('Runs in a copy of the game: nothing changes on your account until you click Apply.')}</p>
-      <div class="acts"><button class="b pri" data-act="fm">${ic('play')}Find best farm</button><span class="hint">About 1–3 min</span></div>
-      <div class="farmres"></div></div>`;
-
-    // ---- Market
-    html += `<div ${P('bm')}>
-      <p class="lead opt">Checks Mara's Black Market for items that make the team stronger. It buys them on its own within these Souls settings (minimum gain, Souls a day).</p>
-      ${soulsHtml}
-      <div class="card">${sw('bmauto', `Scan every ${CFG.bmEverySec / 60} min`, 'Shows a small popup when it finds an upgrade', lsGet('sfOtim.bmAuto', true))}
-        <div class="acts" style="margin-top:8px"><button class="b pri" data-act="bm">${ic('refresh')}Scan now</button></div></div>
-      <div class="bmres"></div></div>`;
-
-    // ---- Sell
-    html += `<div ${P('sl')}>
-      <p class="lead">Finds Rare-or-better items no hero can use and prices them from similar listings at Mara.
-        ${info("Only items none of your characters (party and storage) can equip. You review the list, adjust prices and confirm: nothing is listed before that. Mara keeps 10%; a listing lasts 48 h.")}</p>
-      <div class="acts"><button class="b pri" data-act="sl">${ic('list')}Build list</button></div>
-      <div class="slres"></div></div>`;
+    // ---- Home: what it's doing, what it did, and the big buttons
+    if (tab === 'home') {
+      const rep = reportDay(), lastRun = advCfg('lastRun', 0), ql = questList(save), on = advCfg('quest', null);
+      const offN = SET.filter((r) => !r[5] && !setOn(r[0])).length;
+      html += pane('home', (anyAuto() ? '' : `<div class="card empty">${ic('sparkles')}<div><b>Nothing runs on its own yet</b><div class="muted">Pick what the optimizer should do in Automation.</div><div class="acts" style="margin-top:6px"><button class="b pri sm" data-goto="auto">${ic('sliders')}Open Automation</button></div></div></div>`)
+        + `<div class="card"><div class="ch"><b>Improve now</b><span>${lastRun ? 'last check ' + ago(lastRun) : 'not checked yet'}</span></div>`
+        + `<div class="acts"><button class="b pri" data-act="all" title="Gear, free points, refine, ★ and reforge, only where the team gets stronger. Keeps ${CFG.forgeReserve.toLocaleString('en-US')} gold in reserve.">${ic('hammer')}Improve gear</button>`
+        + `<button class="b" data-act="adv" title="Runs every automation that is on, right now (2–8 min)">${ic('play')}Check now</button>`
+        + `<button class="b" data-act="cl" title="Sells or dismantles gear that can never help: keeps anything the optimizer would use, possible upgrades, ★ copies, refine sources and locked items.">${ic('trash')}Clean bag</button>`
+        + (undoAvail() ? `<button class="b" data-act="undo" title="Puts back the party and gear from before: ${esc(undoAvail().what)}">${ic('undo')}Undo</button>` : '') + '</div></div>'
+        + (rep || ql.length ? `<div class="card"><div class="ch"><b>Today</b>${rep ? `<span title="Team strength: the optimizer's score of the party. +100% = twice as strong.">last ${Math.round(rep.hrs)} h</span>` : ''}</div><dl class="kv">`
+          + (rep ? `<dt>Gold</dt><dd class="${rep.gold >= 0 ? 'up' : 'down'}">${rep.gold >= 0 ? '+' : ''}${rep.gold.toLocaleString('en-US')}</dd><dt>Levels</dt><dd>${rep.lv >= 0 ? '+' : ''}${rep.lv}</dd>` : '')
+          + (ql.length ? `<dt>Daily quests</dt><dd title="${esc(ql.map((q) => `${q.done ? '✓' : '○'} ${q.title} ${q.have}/${q.target}`).join('\n'))}">${ql.filter((q) => q.done).length} of ${ql.length} done${on && !ql.find((q) => q.id === on.id && q.done) ? ` · <span class="up">on it</span>` : ''}</dd>` : '')
+          + `<dt>Switches</dt><dd>${SET.filter((r) => !r[5]).length - offN} of ${SET.filter((r) => !r[5]).length} on</dd></dl></div>` : '')
+        + (FORGE_LOG.length ? `<div class="card log"><div class="ch"><b>Recent activity</b></div>${FORGE_LOG.slice(0, Math.max(2, PER - 2)).map((l) => `<div title="${esc(l)}">${esc(l)}</div>`).join('')}</div>` : ''));
+    }
+    // ---- Automation
+    if (tab === 'auto') html += pane('auto', autoPane());
+    // ---- Heroes: party plan and roles, fusion, leveling, traits
+    if (tab === 'heroes') {
+      const V = (id, label) => `<button data-hv="${id}" class="${heroV === id ? 'on' : ''}" aria-pressed="${heroV === id}">${label}</button>`;
+      let body = `<div class="seg">${V('party', 'Party')}${V('fuse', 'Fusion')}${V('level', 'Level')}${V('trait', 'Traits')}</div>`;
+      if (heroV === 'party') {
+        const tp = lsGet(TPL_KEY, null) || [];
+        body += `<div class="card"><div class="ch"><b>Strongest party</b><span>${(save.roster || []).length} stored heroes</span></div>`
+          + `<p class="lead opt">Tests every lineup at your party's level, re-fitting gear for each, then checks the best in simulated hunts and boss fights. ${info('With "Swap in stronger lineups" on, the optimizer switches by itself; the Undo button on Home puts the last lineup back.')}</p>`
+          + `<div class="acts"><button class="b pri" data-act="pt">${ic('play')}Plan party</button><span class="hint">1–3 min</span></div></div><div class="partyres"></div>`
+          + `<details class="grp" data-fold="roles"${lsGet('sfo.rolesOpen', false) ? ' open' : ''}><summary><b>Roles</b><span class="cnt">${partyTemplate() ? 'your rule' : 'Auto'}</span><span class="chev">${ic('chevronDown')}</span></summary><div class="body">`
+          + `<div class="slots">${[0, 1, 2].map((i) => `<label><span>Slot ${i + 1}</span><select data-tpl="${i}" aria-label="Party slot ${i + 1} role">${Object.entries(TPL_NAME).map(([k, nm]) => `<option value="${k}"${k === (tp[i] || 'any') ? ' selected' : ''}>${nm}</option>`).join('')}</select></label>`).join('')}</div>`
+          + save.heroes.map((h) => { const r = roles[h.uid] || '', au = ROLE_NAME[roleOf(h, {})]; return `<div class="hr"><div class="n"><b>${esc(h.name)}</b> <span>${esc(cls(h))} · Lv ${h.baseLevel}</span></div>`
+            + `<select data-uid="${h.uid}" aria-label="${esc(h.name)}'s role"><option value=""${r ? '' : ' selected'}>Auto (${au})</option>${Object.entries(ROLE_NAME).map(([k, v]) => `<option value="${k}"${k === r ? ' selected' : ''}>${v}</option>`).join('')}</select></div>`; }).join('')
+          + '</div></details>';
+      } else body += '<div class="advres"></div>';
+      html += pane('heroes', body);
+    }
+    // ---- World: where to hunt, dungeons
+    if (tab === 'world') {
+      const V = (id, label) => `<button data-wv="${id}" class="${worldV === id ? 'on' : ''}" aria-pressed="${worldV === id}">${label}</button>`;
+      html += pane('world', `<div class="seg">${V('map', 'Map')}${V('dg', 'Dungeons')}</div><div class="advres"></div>`);
+    }
+    // ---- Market: upgrades found at Mara, and items to sell
+    if (tab === 'market') {
+      const v = soulsBudget(), sd = lsGet('sfo.bmSouls', {}), spent = sd.day === new Date().toDateString() ? sd.n || 0 : 0;
+      html += pane('market', `<div class="card"><div class="ch"><b>Upgrades at Mara</b><span>${setOn('market') ? `buys on its own · ${v ? `${spent.toLocaleString('en-US')} / ${v.toLocaleString('en-US')} Souls today` : 'gold only'}` : 'automatic buying off'}</span></div>`
+        + `<div class="acts"><button class="b pri" data-act="bm">${ic('refresh')}Scan now</button><button class="b sm" data-goto="auto" data-grp="market">${ic('sliders')}Souls limits</button></div></div><div class="bmres"></div>`
+        + `<div class="card"><div class="ch"><b>Sell at Mara</b></div><p class="lead opt">Rare-or-better items no hero can use, priced from similar listings. You review and confirm. ${info('Mara keeps 10%; a listing lasts 48 h.')}</p>`
+        + `<div class="acts"><button class="b" data-act="sl">${ic('list')}Build list</button></div></div><div class="slres"></div>`);
+    }
+    if (tab === 'users') html += pane('users', usersPane());
     html += '<div class="st" role="status" aria-live="polite"></div>';
     const keepStatus = (box.querySelector('.st') || {}).textContent || '';
     box.innerHTML = html;
     if (keepStatus) setStatus(keepStatus);
 
     const resetPlan = () => { PLAN = null; FORGE = null; LAST_SIG = ''; };
-    box.querySelectorAll('select[data-uid]').forEach((sel) => sel.addEventListener('change', () => {
-      const r = loadRoles(); if (sel.value) r[sel.dataset.uid] = sel.value; else delete r[sel.dataset.uid]; lsSet(LS.roles, r); resetPlan();
-    }));
-    const onSw = (key, fn) => { const el = box.querySelector(`[data-sw="${key}"]`); if (el) el.addEventListener('change', (e) => fn(e.target.checked)); };
-    onSw('auto', (v) => { lsSet(LS.auto, v); LAST_SIG = ''; setBtn(); render(); });
-    onSw('autoforge', (v) => { lsSet(LS.autoForge, v); setBtn(); if (v) setTimeout(forgeTick, 2000); render(); });
-    onSw('autoclean', (v) => lsSet(LS.autoClean, v));
-    const sl = box.querySelector('[data-souls]'), slv = box.querySelector('[data-soulsv]');
-    if (sl) {
-      sl.addEventListener('input', () => { const v = +sl.value; slv.textContent = v ? `${v.toLocaleString('en-US')} a day` : 'never spent'; sl.style.accentColor = v ? '#4fd67a' : '#ff6b6b'; });
-      sl.addEventListener('change', () => lsSet('sfo.soulsDay', +sl.value));
-    }
-    const sbx = box.querySelector('[data-soulsbox]');
-    if (sbx) sbx.addEventListener('toggle', () => { if (!!lsGet('sfo.soulsOpen', false) !== sbx.open) { lsSet('sfo.soulsOpen', sbx.open); render(); fitPanel(); } });
-    const usl = box.querySelector('[data-upsouls]'), uslv = box.querySelector('[data-upv]');
-    if (usl) {
-      usl.addEventListener('input', () => { uslv.textContent = `${(+usl.value).toLocaleString('en-US')} Souls`; });
-      usl.addEventListener('change', () => { lsSet('sfo.upSouls', +usl.value); render(); fitPanel(); });
-    }
-    const fsl = box.querySelector('[data-fragsouls]'), fslv = box.querySelector('[data-fragv]');
-    if (fsl) {
-      fsl.addEventListener('input', () => { const v = +fsl.value; fslv.textContent = v ? `${v.toLocaleString('en-US')} Souls` : 'gold only'; fsl.style.accentColor = v ? '#4fd67a' : '#ff6b6b'; });
-      fsl.addEventListener('change', () => lsSet('sfo.fragSouls', +fsl.value));
-    }
-    // minimum gain: type any whole % from 1 to 100, or step by 5 with the buttons
-    const gainSave = (gl, v) => { v = Math.max(1, Math.min(100, Math.round(+v) || 1)); gl.value = v; lsSet(gl.dataset.gain === 'souls' ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', v); };
-    box.querySelectorAll('[data-gain]').forEach((gl) => gl.addEventListener('change', () => gainSave(gl, gl.value)));
-    box.querySelectorAll('[data-gstep]').forEach((b) => b.addEventListener('click', () => {
-      const gl = box.querySelector(`[data-gain="${b.dataset.gstep}"]`);
-      gainSave(gl, (+gl.value || 0) + +b.dataset.d);
-    }));
-    onSw('partyroles', (v) => lsSet('sfOtim.partyKeepRoles', v));
-    box.querySelectorAll('select[data-tpl]').forEach((sel) => sel.addEventListener('change', () => {
-      const tp = [0, 1, 2].map((i) => (box.querySelector(`select[data-tpl="${i}"]`) || {}).value || 'any');
-      lsSet(TPL_KEY, tp); PARTY = null; ADV_PARTY_SIG = ''; FUTURE = null; render(); // the next check plans with the new roles
-    }));
-    onSw('partyweapon', (v) => lsSet('sfOtim.partyEqualWeapon', v));
-    onSw('advswap', (v) => advSet('swap', v));
-    onSw('bmauto', (v) => { lsSet('sfOtim.bmAuto', v); render(); });
-    onSw('advon', (v) => { advSet('on', v); render(); });
-    onSw('advquests', (v) => { advSet('quests', v); if (!v) advSet('quest', null); });
-    onSw('advwheel', (v) => { advSet('wheelFree', v); render(); });
-    onSw('advmailswap', (v) => { advSet('mailSwap', v); if (!v) { swapPublishOff(); advSet('swapPut', false); } render(); });
-    box.querySelectorAll('[data-gv]').forEach((b) => { b.onclick = () => { lsSet('sfOtim.growView', b.dataset.gv); box.querySelectorAll('[data-gv]').forEach((x) => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); }); renderAdv(); }; });
-    box.querySelector('[data-act="adv"]').onclick = () => advisorCycle(true);
-    { const u = box.querySelector('[data-act="undo"]'); if (u) u.onclick = doUndo; }
-    // switching tabs only flips visibility (no re-render), then re-checks the fit
-    box.querySelectorAll('[data-tab]').forEach((t) => { t.onclick = () => {
-      const id = t.dataset.tab; lsSet('sfOtim.tab', id);
-      box.querySelectorAll('[data-tab]').forEach((x) => { const on = x === t; x.classList.toggle('on', on); x.setAttribute('aria-selected', on); });
-      box.querySelectorAll('[data-pane]').forEach((p) => { p.style.display = p.dataset.pane === id ? '' : 'none'; });
-      placeAround(); fitPanel();
-    }; });
-    box.querySelector('[data-act="all"]').onclick = doAll;
-    box.querySelector('[data-act="cl"]').onclick = doClean;
-    box.querySelector('[data-act="bs"]').onclick = doBossSim;
-    box.querySelector('[data-act="pt"]').onclick = doPartyPlan;
-    box.querySelector('[data-act="fm"]').onclick = doFarmSim;
-    box.querySelector('[data-act="sl"]').onclick = doSellPlan;
-    box.querySelector('[data-act="x"]').onclick = () => { box.style.display = 'none'; tac.style.display = 'none'; posStat(); };
-    box.querySelector('[data-act="bm"]').onclick = async () => {
+    const act = (k, fn) => { const b = box.querySelector(`[data-act="${k}"]`); if (b) b.onclick = fn; };
+    const goTab = (id) => { lsSet('sfOtim.tab', id); render(); placeAround(); };
+    box.querySelectorAll('[data-tab]').forEach((t) => { t.onclick = () => goTab(t.dataset.tab); });
+    box.querySelectorAll('[data-goto]').forEach((b) => { b.onclick = () => { if (b.dataset.grp) lsSet('sfo.autoOpen', b.dataset.grp); goTab(b.dataset.goto); }; });
+    act('x', () => { box.style.display = 'none'; tac.style.display = 'none'; posStat(); });
+    act('pause', () => { toggleAuto(); render(); });
+    act('userstab', () => { if (tab === 'users') { goTab('home'); return; } USERS = null; USERS_ERR = ''; goTab('users'); cloudUsers().then((u) => { USERS = u; }, (e) => { USERS_ERR = e.message; }).then(() => { if (lsGet('sfOtim.tab', '') === 'users') render(); }); });
+    act('users', () => { USERS = null; render(); cloudUsers().then((u) => { USERS = u; USERS_ERR = ''; }, (e) => { USERS_ERR = e.message; }).then(() => render()); });
+    act('all', doAll); act('cl', doClean); act('adv', () => advisorCycle(true)); act('undo', doUndo);
+    act('pt', doPartyPlan); act('sl', doSellPlan);
+    act('bm', async () => {
       if (BUSY) return;
       BUSY = true;
       try {
@@ -3356,148 +3414,49 @@
         if (CAMP_BY_US) { await leaveCamp(); CAMP_BY_US = false; }
         bmScan(true);
       } finally { BUSY = false; }
-    };
-    renderParty(); renderBm(); renderSell(); renderBoss(); renderFarm(); renderAdv();
+    });
+    // switches: saved at once (and sent to the online copy); a switch's options appear or hide under it
+    box.querySelectorAll('input[data-set]').forEach((el) => el.addEventListener('change', () => {
+      const id = el.dataset.set, v = el.checked;
+      settingSet(SET_BY[id][1], v);
+      if (id === 'gear') LAST_SIG = '';
+      if (id === 'forge' && v) setTimeout(forgeTick, 2000);
+      if (id === 'quests' && !v) advSet('quest', null);
+      if (id === 'mailSwap' && !v) { swapPublishOff(); advSet('swapPut', false); }
+      setBtn(); render(); fitPanel();
+    }));
+    // one section open at a time (keeps the panel short), remembered
+    box.querySelectorAll('details[data-grp]').forEach((d) => d.addEventListener('toggle', () => {
+      if (d.open) { lsSet('sfo.autoOpen', d.dataset.grp); box.querySelectorAll('details[data-grp]').forEach((x) => { if (x !== d && x.open) x.open = false; }); }
+      else if (lsGet('sfo.autoOpen', '') === d.dataset.grp) lsSet('sfo.autoOpen', '');
+      fitPanel();
+    }));
+    { const f = box.querySelector('details[data-fold="roles"]'); if (f) f.addEventListener('toggle', () => { lsSet('sfo.rolesOpen', f.open); fitPanel(); }); }
+    box.querySelectorAll('input[data-slide]').forEach((sl) => {
+      const k = sl.dataset.slide, out = box.querySelector(`[data-v="${k}"]`);
+      const txt = (x) => (k === 'sfo.upSouls' ? `${x.toLocaleString('en-US')} Souls` : !x ? (k === 'sfo.soulsDay' ? 'never' : 'gold only') : k === 'sfo.soulsDay' ? `${x.toLocaleString('en-US')} a day` : `${x.toLocaleString('en-US')} Souls`);
+      sl.addEventListener('input', () => { out.textContent = txt(+sl.value); });
+      sl.addEventListener('change', () => settingSet(k, +sl.value));
+    });
+    // least gain: any whole % from 1 to 100, or ±5 with the buttons
+    const gainSave = (gl, v) => { v = Math.max(1, Math.min(100, Math.round(+v) || 1)); gl.value = v; settingSet(gl.dataset.gain === 'souls' ? 'sfo.bmMinGainSouls' : 'sfo.bmMinGainGold', v); };
+    box.querySelectorAll('[data-gain]').forEach((gl) => gl.addEventListener('change', () => gainSave(gl, gl.value)));
+    box.querySelectorAll('[data-gstep]').forEach((b) => b.addEventListener('click', (e) => { e.preventDefault(); const gl = box.querySelector(`[data-gain="${b.dataset.gstep}"]`); gainSave(gl, (+gl.value || 0) + +b.dataset.d); }));
+    box.querySelectorAll('select[data-uid]').forEach((sel) => sel.addEventListener('change', () => {
+      const r = loadRoles(); if (sel.value) r[sel.dataset.uid] = sel.value; else delete r[sel.dataset.uid]; settingSet(LS.roles, r); resetPlan();
+    }));
+    box.querySelectorAll('select[data-tpl]').forEach((sel) => sel.addEventListener('change', () => {
+      settingSet(TPL_KEY, [0, 1, 2].map((i) => (box.querySelector(`select[data-tpl="${i}"]`) || {}).value || 'any'));
+      PARTY = null; ADV_PARTY_SIG = ''; FUTURE = null; render(); // the next check plans with the new roles
+    }));
+    box.querySelectorAll('[data-hv]').forEach((b) => { b.onclick = () => { lsSet('sfo.heroView', b.dataset.hv); render(); fitPanel(); }; });
+    box.querySelectorAll('[data-wv]').forEach((b) => { b.onclick = () => { lsSet('sfo.worldView', b.dataset.wv); render(); fitPanel(); }; });
+    if (tab === 'heroes' && heroV === 'party') renderParty();
+    if (tab === 'market') { renderBm(); renderSell(); }
+    if (tab === 'world' || (tab === 'heroes' && heroV !== 'party')) renderAdv();
     if (!refit) fitPanel();
   }
   const skName = (id) => esc((GAME.SK[id] && GAME.SK[id].name) || id);
-  const ptsTxt = (p) => Object.entries(p).map(([id, n]) => `${skName(id)} ${n}`).join(', ') || 'none';
-  function skillHtml(sk) {
-    let h = '';
-    if (sk.freePlan) {
-      h += `<div>Free points (${sk.free}): <b>${Object.entries(sk.freePlan).map(([id, n]) => `+${n} ${skName(id)}`).join(', ')}</b>
-        <span class="muted">· damage/s ${fmt(sk.dpsBefore)} → ${fmt(sk.dpsKeep)} (free, included in Apply)</span></div>`;
-    }
-    if (sk.reset) {
-      const r = sk.reset;
-      h += `<div>Redistribute points: ${ptsTxt(sk.keep)} → <b>${ptsTxt(r.pts)}</b><br>
-        <span class="muted">damage/s ${fmt(sk.dpsKeep)} → ${fmt(r.dpsAfter)} · team ${fmt(r.teamBefore)} → ${fmt(r.teamAfter)} ${pct(r.teamBefore, r.teamAfter)}
-        · effective HP ${fmt(r.ehpBefore)} → ${fmt(r.ehpAfter)}</span>
-        <button data-reset="${sk.hero}">Reset (${r.cost.toLocaleString('en-US')} 🪙) and apply</button></div>`;
-    }
-    if (!h) h = `<div class="muted">Skill points already optimal: ${ptsTxt(sk.cur)}.</div>`;
-    return h;
-  }
-
-  function showPlan(plan) {
-    const save = liveSave();
-    const tB = plan.before.reduce((a, r) => a + r.m.dps, 0), tA = plan.after.reduce((a, r) => a + r.m.dps, 0);
-    let html = `<div class="hero"><b>Team damage</b> ${fmt(tB)} → ${fmt(tA)} /s ${pct(tB, tA)}
-      <span class="muted">· focus ${plan.focus === 'chefe' ? 'boss' : 'hunt'}</span><br>
-      <span class="muted">Monsters in ${esc((GAME.MAPS[plan.mapId] || {}).name || plan.mapId)}: ${plan.mix.slice().sort((a, b) => b.w - a.w)
-    .map((m) => `${esc(m.el)} ${Math.round(m.w * 100)}%`).join(' · ') || '—'}</span></div>`;
-    save.heroes.forEach((h, i) => {
-      if (!plan.before[i]) return;
-      const b = plan.before[i], a = plan.after[i];
-      const ch = plan.changes.filter((c) => c.hero === i);
-      const parts = a.m.parts.filter((p) => p.dps > 0).sort((x, y) => y.dps - x.dps)
-        .map((p) => `${esc(p.name)} ${Math.round(100 * p.dps / a.m.dps)}%`).join(' · ');
-      html += `<div class="hero"><b>${esc(h.name)}</b> <span class="muted">· ${ROLE_NAME[plan.role[i]]}</span><br>
-        <span class="muted">Damage/s</span> ${fmt(b.m.dps)} → ${fmt(a.m.dps)} ${pct(b.m.dps, a.m.dps)}
-        &nbsp; <span class="muted">Survival</span> ${pct(b.m.surv, a.m.surv)}
-        &nbsp; <span class="muted">Effective HP</span> ${fmt(b.m.ehp)} → ${fmt(a.m.ehp)}
-        ${a.m.heal || b.m.heal ? `&nbsp; <span class="muted">Heal/s</span> ${fmt(b.m.heal)} → ${fmt(a.m.heal)} ${pct(b.m.heal, a.m.heal)}` : ''}<br>
-        <span class="muted">Predicted damage: ${parts}</span><br>
-        <span class="muted">${a.st.magic ? 'MATK' : 'ATK'} ${b.st.magic ? b.st.matk : b.st.atk}→${a.st.magic ? a.st.matk : a.st.atk} · DEF ${b.st.def}→${a.st.def} · HP ${b.st.maxHp}→${a.st.maxHp} · Crit ${(b.st.crit * 100).toFixed(0)}→${(a.st.crit * 100).toFixed(0)}% · Eva ${(b.st.evade * 100).toFixed(0)}→${(a.st.evade * 100).toFixed(0)}% · SP/s ${b.m.sp.regen.toFixed(1)}→${a.m.sp.regen.toFixed(1)}</span>`;
-      if (ch.length) {
-        html += '<ul>' + ch.map((c) => `<li>${SLOT_NAME[c.slot]}: ${itemName(c.from)} → <b>${itemName(c.to)}</b>${c.to ? ` <span class="muted">(${c.source === 'bag' ? 'from the bag' : 'from ' + esc(c.source)})</span>` : ''}</li>`).join('') + '</ul>';
-      } else if (plan.role[i] !== 'off') html += '<div class="muted">Already wearing the best available gear.</div>';
-      const sk = (plan.skills || []).find((k) => k.hero === i);
-      if (sk) html += skillHtml(sk);
-      html += '</div>';
-    });
-    box.querySelector('.res').innerHTML = html;
-    box.querySelectorAll('[data-reset]').forEach((b) => { b.onclick = () => doReset(+b.dataset.reset); });
-  }
-
-  function showForge(fp) {
-    const save = liveSave();
-    const tB = fp.before.reduce((a, r) => a + r.m.dps, 0), tA = fp.after.reduce((a, r) => a + r.m.dps, 0);
-    let html = `<div class="hero"><b>Forge plan</b> · team damage ${fmt(tB)} → ${fmt(tA)} /s ${pct(tB, tA)}<br>
-      <span class="muted">Spends ${fp.spend.gold.toLocaleString('en-US')} gold · ~${Math.round(fp.spend.ore)} ore${fp.spend.oreBuy ? ` (buys ~${fp.spend.oreBuy} at the Blacksmith, already in the gold)` : ''} · ${fp.spend.gems} gem(s)${fp.spend.dust ? ` · ${fp.spend.dust} Dust (protected refine)` : ''} · ${fp.spend.mats} map material(s)</span></div>`;
-    save.heroes.forEach((h, i) => {
-      const b = fp.before[i], a = fp.after[i];
-      const sw = fp.swaps.filter((c) => c.hero === i);
-      const acts = fp.acts.filter((c) => c.hero === i);
-      if (!sw.length && !acts.length) return;
-      // summary per item: highest target refine/★ and whether it gets elevated
-      const per = {};
-      for (const c of acts) {
-        const k = c.slot; per[k] = per[k] || { name: c.name, refine: null, stars: null, elev: null };
-        if (c.kind === 'refine') per[k].refine = Math.max(per[k].refine || 0, c.to);
-        if (c.kind === 'ascend') per[k].stars = Math.max(per[k].stars || 0, c.to);
-        if (c.kind === 'elevate') per[k].elev = c.to;
-      }
-      html += `<div class="hero"><b>${esc(h.name)}</b> <span class="muted">· damage/s ${fmt(b.m.dps)} → ${fmt(a.m.dps)} ${pct(b.m.dps, a.m.dps)} · effective HP ${fmt(b.m.ehp)} → ${fmt(a.m.ehp)}</span><ul>`
-        + sw.map((c) => `<li>${SLOT_NAME[c.slot]}: ${itemName(c.from)} → <b>${itemName(c.to)}</b></li>`).join('')
-        + Object.entries(per).map(([k, p]) => `<li>${SLOT_NAME[k]} ${esc(p.name)}: ${[p.stars ? `★${p.stars}` : '', p.refine ? `+${p.refine}` : '', p.elev ? `elevate → ${esc(p.elev)}` : ''].filter(Boolean).join(' · ')}</li>`).join('')
-        + '</ul></div>';
-    });
-    if (!fp.acts.length && !fp.swaps.length) html += '<div class="muted">Nothing worth the gold right now.</div>';
-    box.querySelector('.forge').innerHTML = html;
-  }
-  async function doForgePlan() {
-    if (BUSY) return;
-    try {
-      await loadGame(setStatus);
-      setStatus('Planning the forge…');
-      await sleep(20);
-      FORGE = planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'));
-      render();
-      const rn = reforgeNext(liveSave());
-      const tb = (await planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'))).best;
-      setStatus((tb ? `Transfer: ${transferTxt(tb)}. ` : 'Transfer: none worth it right now. ') + (FORGE.acts.length || FORGE.swaps.length ? 'Review the forge plan and click Run (spends gold).' : 'No forging is worth it right now.')
-        + (rn ? ` Reforge: best item is ${rn.hero}'s ${rn.name} (expected gain +${(rn.exp * 100).toFixed(2)}% per attempt, ${rn.cost.dust} Dust + ${rn.cost.gold} gold).` : ' Reforge: nothing is worth the Dust right now.'));
-    } catch (e) { console.error(e); setStatus('Error: ' + e.message); }
-  }
-  async function doForgeRun() {
-    if (!FORGE || BUSY) return;
-    const fresh = planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'));
-    const key = (fp) => fp.swaps.map((c) => c.uid).join(',') + '#' + fp.acts.map((a) => a.kind + a.uid + a.to).join(',');
-    if (key(fresh) !== key(FORGE)) { FORGE = fresh; render(); setStatus('The game changed since the plan. Plan updated: review it and click Run again.'); return; }
-    if (!(await askOk(`Run the forge? Spends ${FORGE.spend.gold.toLocaleString('en-US')} gold (includes ~${FORGE.spend.oreBuy || 0} ore bought), ~${Math.round(FORGE.spend.ore)} ore, ${FORGE.spend.gems} gem(s)${FORGE.spend.dust ? ` and ~${FORGE.spend.dust} Dust` : ''}. This can't be undone.`))) return;
-    BUSY = true;
-    try {
-      const r = await runForge(FORGE, setStatus);
-      FORGE = null; PLAN = null;
-      render();
-      const fmsg = `Forge: ${forgeDone(r.done)}.` + (r.errs.length ? ' Skipped: ' + r.errs.join(' · ') : '');
-      setStatus(fmsg); notify(fmsg); closeBox();
-    } catch (e) { console.error(e); setStatus('Forge stopped: ' + e.message); } finally { BUSY = false; }
-  }
-
-  async function doTransfer() {
-    if (BUSY) return;
-    try {
-      await loadGame(setStatus);
-      setStatus('Calculating transfers…');
-      await sleep(20);
-      const pt = await planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca'));
-      if (!pt.best) { setStatus(`Transfer: none improves the team right now (${pt.tested} tested).`); return; }
-      if (!(await askOk(`Transfer? ${transferTxt(pt.best)}. The source item goes back to +0. It's free, but it can't be undone.`))) return;
-      BUSY = true;
-      const r = await runTransfer(setStatus);
-      PLAN = null; FORGE = null; render();
-      const tmsg = `Transfer: ${r.done.length ? r.done.join(' · ') : 'nothing done'}` + (r.errs.length ? ' · skipped: ' + r.errs.join(' · ') : '');
-      setStatus(tmsg); if (r.done.length) { notify(tmsg); closeBox(); }
-    } catch (e) { console.error(e); setStatus('Transfer stopped: ' + e.message); } finally { BUSY = false; }
-  }
-
-  async function doReforge() {
-    if (BUSY) return;
-    try {
-      await loadGame(setStatus);
-      const rn = reforgeNext(liveSave());
-      if (!rn) { setStatus('Reforge: nothing is worth the Dust right now.'); return; }
-      const b = reforgeBudget(liveSave());
-      if (!(await askOk(`Reforge up to ${CFG.reforgeMaxPerRun} times? Starts with ${rn.hero}'s ${rn.name} (${rn.cost.dust} Dust + ${rn.cost.gold} gold each). You have ${Math.max(0, b.dust)} Dust to spend. It only keeps the new roll if the team improves.`))) return;
-      BUSY = true;
-      const r = await runReforge(setStatus);
-      PLAN = null; FORGE = null; render();
-      setStatus(reforgeMsg(r)); if (r.tries) { notify(reforgeMsg(r)); closeBox(); }
-    } catch (e) { console.error(e); setStatus('Reforge stopped: ' + e.message); } finally { BUSY = false; }
-  }
-
   async function doClean() {
     if (BUSY) return;
     try {
@@ -3517,85 +3476,12 @@
     } catch (e) { console.error(e); setStatus('Cleanup stopped: ' + e.message); } finally { BUSY = false; }
   }
 
-  async function doReset(i) {
-    if (BUSY) return;
-    const fresh = runOptimize();
-    const sk = (fresh.skills || []).find((k) => k.hero === i);
-    const h = liveSave().heroes[i];
-    if (!sk || !sk.reset) { PLAN = fresh; render(); setStatus('The points changed and the reset is no longer worth it.'); return; }
-    if (!(await askOk(`Reset ${h.name}'s points for ${sk.reset.cost.toLocaleString('en-US')} gold and assign: ${Object.entries(sk.reset.pts).map(([id, n]) => GAME.SK[id].name + ' ' + n).join(', ')}?`))) return;
-    BUSY = true;
-    try {
-      await applyReset(sk, setStatus);
-      PLAN = runOptimize();
-      render();
-      setStatus(`${h.name}: points redistributed.`);
-    } catch (e) {
-      console.error(e);
-      setStatus('Reset failed: ' + e.message);
-    } finally { BUSY = false; }
-  }
-
   const runOptimize = () => {
     const save = liveSave(), roles = loadRoles(), focus = lsGet(LS.focus, 'caca');
     const plan = optimize(save, roles, focus);
     plan.skills = optimizeSkills(save, roles, focus, plan.final);
     return plan;
   };
-  const hasWork = (p) => p.changes.length > 0 || (p.skills || []).some((k) => k.freePlan);
-
-  async function analyze() {
-    if (BUSY) return;
-    const an = box.querySelector('[data-act="an"]');
-    an.disabled = true;
-    try {
-      await loadGame(setStatus);
-      setStatus('Calculating…');
-      await sleep(20);
-      const t0 = performance.now();
-      PLAN = runOptimize();
-      const ms = Math.round(performance.now() - t0);
-      render();
-      setStatus(hasWork(PLAN)
-        ? `${PLAN.changes.length} swap(s) suggested · ${PLAN.evals} combinations tested in ${ms} ms. Click Apply.`
-        : `Nothing to improve with what's in the bag (${PLAN.evals} combinations tested).`);
-    } catch (e) {
-      console.error(e);
-      setStatus('Error: ' + e.message);
-    } finally { an.disabled = false; }
-  }
-
-  async function doApply() {
-    if (!PLAN || BUSY) return;
-    // the game changes all the time (drops, you moving things): recompute with the current state
-    const fresh = runOptimize();
-    if (planKey(fresh) !== planKey(PLAN)) {
-      PLAN = fresh;
-      render();
-      setStatus(hasWork(fresh)
-        ? 'The gear/bag changed since the analysis. Plan updated above: review it and click Apply again.'
-        : 'The gear/bag changed and now there is nothing to improve.');
-      return;
-    }
-    BUSY = true;
-    box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-    try {
-      const skipped = await apply(PLAN, setStatus);
-      skipped.push(...await applyFreeSkills(runOptimize(), setStatus));
-      const left = runOptimize();
-      PLAN = hasWork(left) || left.skills.some((k) => k.reset) ? left : null;
-      render();
-      let msg = skipped.length ? `Applied with ${skipped.length} skip(s): ${skipped.join(' · ')}.` : 'Done! Gear optimized.';
-      if (hasWork(left)) msg += ` There are still ${left.changes.length} possible swap(s): click Apply again.`;
-      setStatus(msg);
-      if (!skipped.length || !hasWork(left)) { notify(msg); closeBox(); }
-    } catch (e) {
-      console.error(e);
-      PLAN = null;
-      render();
-      setStatus('Stopped: ' + e.message);
-    } finally { BUSY = false; }
-  }
 
   // ----------------------------------------------------------- automatic
   let LAST_SIG = '';
@@ -3736,7 +3622,7 @@
       // done: go back to the hunt if the script opened the Camp (or if you clicked Improve all)
       // while passing through the Camp: opens Mara for a few seconds so the game downloads the Black Market listings
       // only when the party is already there: no trip just for a look
-      if (lsGet('sfOtim.bmAuto', true) && atTownOrCamp()) { try { await bmPeek(); } catch (e) { /* carry on */ } }
+      if (setOn('market') && atTownOrCamp()) { try { await bmPeek(); } catch (e) { /* carry on */ } }
       if (CAMP_BY_US || manual) { try { await leaveCamp(); } catch (e) { /* carry on */ } }
       CAMP_BY_US = false;
       await townBatchEnd();
@@ -3955,22 +3841,6 @@
     return SIM;
   }
   // distributions of T points among the skills (step s; the last one takes the rest), plus the current one
-  function skillGrid(ids, T, cap, cur) {
-    const s = Math.max(1, Math.ceil(T / 4));
-    const out = [];
-    const rec = (i, left, acc) => {
-      if (i === ids.length - 1) { if (left <= cap(ids[i])) out.push({ ...acc, [ids[i]]: left }); return; }
-      for (let v = 0; v <= Math.min(left, cap(ids[i])); v += s) rec(i + 1, left - v, { ...acc, [ids[i]]: v });
-      const top = Math.min(left, cap(ids[i]));
-      if (top % s) rec(i + 1, left - top, { ...acc, [ids[i]]: top });
-    };
-    rec(0, T, {});
-    out.push({ ...cur });
-    const key = (p) => ids.map((x) => p[x] || 0).join(',');
-    const seen = new Set();
-    return out.filter((p) => { const k = key(p); if (seen.has(k)) return false; seen.add(k); return true; })
-      .map((p) => Object.fromEntries(Object.entries(p).filter(([, v]) => v > 0)));
-  }
   // Hero chests per hour, as an expectation (chests are too rare to count in a few simulated hunts): the game rolls
   // 0.02% × min(6, 1 + level/10) on every kill, ×10 on a stage-5 boss. Uses the simulated kills and boss kills.
   const chestPerKill = (lvl) => 2e-4 * Math.min(6, 1 + (lvl || 1) / 10);
@@ -3985,115 +3855,6 @@
   // the panel's 'Hero chests in hunting' switch (on: your 50/50 rule; off at the official launch: XP only, the fastest way to new maps and their gear)
   const chestW = () => (advCfg('chestFarm', true) ? CFG.chestWeight : 0);
   const balScore = (xph, chestH) => { const w = chestW(); return Math.max(0, xph || 0) ** (1 - w) * Math.max(1e-6, chestH || 0) ** w; };  /** One check at a time: they all load their party into the same simulators. */
-  function bossSkills(...a) { return simTurn(() => bossSkillsNow(...a)); }
-  async function bossSkillsNow(status) {
-    await loadGame(status);
-    status(`Preparing ${CFG.simWorkers} combat simulators…`);
-    const sim = await loadSim();
-    const save = JSON.parse(JSON.stringify(liveSave()));
-    const map = save.mapId;
-    const { SK, jn, Fn } = GAME;
-    const roles = loadRoles();
-    const SEEDS_FAST = Array.from({ length: CFG.simFastRuns }, (_, i) => 1000 + i * 7919);
-    const SEEDS = Array.from({ length: CFG.simRuns }, (_, i) => 1000 + i * 7919);
-    const pts = Object.fromEntries(save.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
-    await sim.setSave(save);
-    const run = (p, seeds) => sim.run(map, p, seeds);
-    const base = await run(pts, SEEDS);
-    const result = { map, base, heroes: [] };
-    for (const h of save.heroes) {
-      if (roleOf(h, roles) === 'off') continue;
-      const ids = jn(h).filter((x) => SK[x] && SK[x].maxLevel > 1);
-      const T = Fn(h);
-      if (!ids.length || !T) continue;
-      const cap = (x) => SK[x].maxLevel - 1;
-      const cur = pts[h.uid];
-      const cands = skillGrid(ids, T, cap, cur);
-      const scored = [];
-      for (let i = 0; i < cands.length; i++) {
-        status(`${h.name}: testing distributions against the boss… (${i + 1}/${cands.length})`);
-        scored.push({ p: cands[i], r: await run({ ...pts, [h.uid]: cands[i] }, SEEDS_FAST) });
-      }
-      scored.sort((a, b) => a.r.cost - b.r.cost);
-      // the top 3 with more fights, plus fine-tuning of ±1/±2 points on the best one
-      let best = null;
-      const curKey = JSON.stringify(cur);
-      const final = async (p) => { const r = await run({ ...pts, [h.uid]: p }, SEEDS); if (!best || r.cost < best.r.cost) best = { p, r }; return r; };
-      const curR = await final(cur);
-      for (const c of scored.slice(0, 3)) if (JSON.stringify(c.p) !== curKey) { status(`${h.name}: checking the best ones…`); await final(c.p); }
-      for (let step = 0; step < 3; step++) {
-        let moved = false;
-        for (const a of ids) for (const b of ids) {
-          if (a === b) continue;
-          for (const d of [2, 1]) {
-            const p = { ...best.p };
-            if ((p[a] || 0) < d || (p[b] || 0) + d > cap(b)) continue;
-            p[a] = (p[a] || 0) - d; p[b] = (p[b] || 0) + d;
-            const q = Object.fromEntries(Object.entries(p).filter(([, v]) => v > 0));
-            status(`${h.name}: fine-tuning…`);
-            const before = best.r.cost;
-            await final(q);
-            if (best.r.cost < before) { moved = true; break; }
-          }
-        }
-        if (!moved) break;
-      }
-      const better = best.r.cost < curR.cost * 0.95 && JSON.stringify(best.p) !== curKey;
-      if (better) pts[h.uid] = best.p; // the next heroes are tested with this change already in
-      result.heroes.push({ uid: h.uid, name: h.name, cur, curR, best: best.p, bestR: best.r, better,
-        resetCost: better ? await sim.call(`self.__sfoReset(${h.baseLevel})`) : 0 });
-    }
-    result.final = await run(pts, SEEDS);
-    return result;
-  }
-  const simTxt = (r) => `${r.wins}/${r.runs} wins · ${Math.round(r.sec)} s · ${r.deaths.toFixed(1)} deaths`;
-  const bossPts = (p) => Object.entries(p).map(([k, v]) => `${GAME.SK[k] ? GAME.SK[k].name : k} ${v}`).join(', ') || 'none';
-  let BOSS = null;
-  async function doBossSim() {
-    if (BUSY) return;
-    BUSY = true;
-    const out = box.querySelector('.bossres');
-    try {
-      BOSS = await bossSkills(setStatus);
-      renderBoss();
-      setStatus('Boss simulation done.');
-    } catch (e) { console.error(e); setStatus('Simulation stopped: ' + e.message); if (out) out.innerHTML = ''; } finally { BUSY = false; }
-  }
-  function renderBoss() {
-    const out = box.querySelector('.bossres');
-    if (!out || !BOSS) return;
-    const mapName = (GAME.MAPS[BOSS.map] || {}).name || BOSS.map;
-    const better = BOSS.heroes.some((h) => h.better);
-    let html = `<div class="card"><div class="ch"><b>${esc(mapName)} · stage 5 boss</b><span>${CFG.simRuns} fights per option</span></div>`
-      + `<dl class="kv"><dt>Now</dt><dd>${esc(simTxt(BOSS.base))}</dd>${better ? `<dt>With all changes</dt><dd class="up">${esc(simTxt(BOSS.final))}</dd>` : ''}</dl></div>`
-      + '<div class="card"><div class="rows">';
-    for (const h of BOSS.heroes) {
-      html += h.better
-        ? `<div class="r"><div class="m"><div><b>${esc(h.name)}</b> <span class="up">${esc(simTxt(h.bestR))}</span></div><div class="s" title="${esc(bossPts(h.cur))} → ${esc(bossPts(h.best))}">→ ${esc(bossPts(h.best))}</div></div>`
-          + `<button class="b sm pri" data-bossreset="${h.uid}" title="Resets ${esc(h.name)}'s points for ${h.resetCost.toLocaleString('en-US')} gold">Apply · ${h.resetCost.toLocaleString('en-US')} gold</button></div>`
-        : `<div class="r"><div class="m"><div><b>${esc(h.name)}</b> <span class="muted">already optimal</span></div><div class="s" title="${esc(bossPts(h.cur))}">${esc(bossPts(h.cur))}</div></div></div>`;
-    }
-    html += '</div></div>' + (better ? '<p class="lead">Nothing changed yet: each hero changes only when you click their Apply.</p>'
-      : `<div class="verdict">${ic('sparkles')}<span>Your skill points are already the best for this boss. Nothing was changed.</span></div>`);
-    out.innerHTML = html;
-    out.querySelectorAll('[data-bossreset]').forEach((b) => { b.onclick = () => doBossReset(+b.dataset.bossreset); });
-    fitPanel();
-  }  async function doBossReset(uid) {
-    if (BUSY || !BOSS) return;
-    const h = BOSS.heroes.find((x) => x.uid === uid);
-    const live = liveSave().heroes.find((x) => x.uid === uid);
-    if (!h || !live) return;
-    if (JSON.stringify(live.skillPts || {}) !== JSON.stringify(h.cur)) { setStatus('The points changed since the simulation; simulate again.'); return; }
-    if (!(await askOk(`Reset ${h.name}'s points for ${h.resetCost.toLocaleString('en-US')} gold and assign: ${bossPts(h.best)}?`))) return;
-    BUSY = true;
-    try {
-      await applyReset({ uid, reset: { pts: h.best } }, setStatus);
-      h.cur = h.best; h.better = false; renderBoss();
-      setStatus(`${h.name}: points redistributed for the boss.`);
-      notify(`${h.name}: ${bossPts(h.best)} (for the boss)`);
-    } catch (e) { console.error(e); setStatus('Reset stopped: ' + e.message); } finally { BUSY = false; }
-  }
-
   // ------------------------------------------------------------ Party planner
   /**
    * Tries every lineup built from the party + storage (save.roster) and ranks them, in two steps:
@@ -4499,148 +4260,6 @@
     } catch (e) { console.error(e); setStatus('Party change stopped: ' + e.message); } finally { BUSY = false; }
   }
 
-  // ------------------------------------------------------------ Farm/h (real hunting)
-  // Same idea as the boss, but measures XP/h while hunting: tests the current map's stage (unlocked ones only),
-  // boss/adds tactics and each hero's skill points. A party wipe ends the hunt
-  // (the rest of the time counts as zero), so a dangerous stage loses on its own.
-  /** One check at a time: they all load their party into the same simulators. */
-  function farmPlan(...a) { return simTurn(() => farmPlanNow(...a)); }
-  async function farmPlanNow(status) {
-    await loadGame(status);
-    status(`Preparing ${CFG.simWorkers} combat simulators…`);
-    const sim = await loadSim();
-    const save = JSON.parse(JSON.stringify(liveSave()));
-    const map = save.lastHuntMap || save.mapId;
-    if (!GAME.MAPS[map] || GAME.MAPS[map].town || GAME.MAPS[map].dungeon) throw new Error('go to a hunting map first');
-    const maxStage = Math.min(5, ((save.stageProgress || {})[map] || 0) + 1);
-    const { SK, jn, Fn } = GAME;
-    const roles = loadRoles();
-    const secs = CFG.farmSeconds;
-    const FAST = Array.from({ length: CFG.farmFastSeeds }, (_, i) => 2000 + i * 7919);
-    const FULL = Array.from({ length: CFG.farmSeeds }, (_, i) => 2000 + i * 7919);
-    await sim.setSave(save);
-    const ptsCur = Object.fromEntries(save.heroes.map((h) => [h.uid, { ...(h.skillPts || {}) }]));
-    const tacsOf = (mode) => (mode ? Object.fromEntries(save.heroes.map((h) => [h.uid, tacTarget(h, mode, roles) || fullTactics(h)])) : null);
-    const curMode = tacModeNow(save) || '';
-    const cur = { map, stage: save.stage && save.lastHuntMap === map ? save.stage : maxStage, pts: ptsCur, mode: curMode };
-    const opt = (o) => ({ map, stage: o.stage, pts: o.pts, tacs: tacsOf(o.mode) });
-    const base = (await sim.farmMany([opt(cur)], FULL, secs))[0];
-    // 1) stage × tactics
-    const combos = [];
-    const modes = tacPick() === 'meu' ? ['chefe', 'adds'] : [tacPick()]; // your Boss/Adds choice stands
-    for (let st = 1; st <= maxStage; st++) for (const m of modes) combos.push({ stage: st, pts: ptsCur, mode: m });
-    const r1 = await eta(status, `Testing ${combos.length} stage and tactic combinations…`, 'farm', combos.length * FAST.length, () => sim.farmMany(combos.map(opt), FAST, secs));
-    const top = combos.map((c, i) => ({ c, r: r1[i] })).sort((a, b) => b.r.xph - a.r.xph).slice(0, 3);
-    const r1b = await eta(status, 'Checking the best stages…', 'farm', top.length * FULL.length, () => sim.farmMany(top.map((t) => opt(t.c)), FULL, secs));
-    let best = top.map((t, i) => ({ c: t.c, r: r1b[i] })).sort((a, b) => b.r.xph - a.r.xph)[0];
-    if (best.r.xph < base.xph) best = { c: cur, r: base };
-    // 2) skill points, hero by hero, already on the best stage/tactic
-    const heroes = [];
-    let pts = { ...ptsCur };
-    for (const h of save.heroes) {
-      if (roleOf(h, roles) === 'off') continue;
-      const ids = jn(h).filter((x) => SK[x] && SK[x].maxLevel > 1);
-      const T = Fn(h);
-      if (!ids.length || !T) continue;
-      const cap = (x) => SK[x].maxLevel - 1;
-      const cands = skillGrid(ids, T, cap, ptsCur[h.uid]);
-
-      const mk = (p) => opt({ ...best.c, pts: { ...pts, [h.uid]: p } });
-      const rs = await eta(status, `${h.name}: testing ${cands.length} distributions while hunting…`, 'farm', cands.length * FAST.length, () => sim.farmMany(cands.map(mk), FAST, secs));
-      const ranked = cands.map((p, i) => ({ p, r: rs[i] })).sort((a, b) => b.r.xph - a.r.xph).slice(0, 3);
-      const rf = await eta(status, `${h.name}: checking the best ones…`, 'farm', ranked.length * FULL.length, () => sim.farmMany(ranked.map((x) => mk(x.p)), FULL, secs));
-      const win = ranked.map((x, i) => ({ p: x.p, r: rf[i] })).sort((a, b) => b.r.xph - a.r.xph)[0];
-      const better = win.r.xph > best.r.xph * (1 + CFG.farmMinGain) && JSON.stringify(win.p) !== JSON.stringify(ptsCur[h.uid]);
-      if (better) { pts = { ...pts, [h.uid]: win.p }; best = { c: { ...best.c, pts }, r: win.r }; }
-      heroes.push({ uid: h.uid, name: h.name, cur: ptsCur[h.uid], best: win.p, better,
-        spent: Object.values(ptsCur[h.uid] || {}).reduce((a, b) => a + b, 0),
-        resetCost: better ? await sim.call(`self.__sfoReset(${h.baseLevel})`) : 0 });
-    }
-    return { map, cur, base, best, heroes, maxStage, tacs: tacsOf(best.c.mode) };
-  }
-  const farmTxt = (r) => `${fmt(r.xph / Math.max(1, (liveSave().heroes || []).length))} XP/h per hero (as in the game's Report; ${fmt(r.xph)} for the whole team) · ${Math.round(r.killsH)} monsters/h · ${r.trophyH ? `~${r.trophyH.toFixed(2)} boss trophies/h` : 'no boss trophy'}${r.wipes ? ` · ⚠ party wiped in ${r.wipes}/${r.runs}` : ''}`;
-  const modeName = { chefe: '🎯 boss first', adds: '🧹 adds first', '': 'yours' };
-  let FARM = null;
-  async function doFarmSim() {
-    if (BUSY) return;
-    BUSY = true;
-    const out = box.querySelector('.farmres');
-    try {
-      FARM = await farmPlan(setStatus);
-      renderFarm();
-      setStatus('Farm/h done.');
-    } catch (e) { console.error(e); setStatus('Farm/h stopped: ' + e.message); if (out) out.innerHTML = ''; } finally { BUSY = false; }
-  }
-  function renderFarm() {
-    const out = box.querySelector('.farmres');
-    if (!out || !FARM) return;
-    const F = FARM, mapName = (GAME.MAPS[F.map] || {}).name || F.map;
-    const gain = F.base.xph ? F.best.r.xph / F.base.xph - 1 : 0;
-    const stageCh = F.best.c.stage !== F.cur.stage, modeCh = F.best.c.mode !== F.cur.mode;
-    const resets = F.heroes.filter((h) => h.better);
-    const per = (r) => fmt(r.xph / Math.max(1, (liveSave().heroes || []).length));
-    const worth = gain >= CFG.farmMinGain && (stageCh || modeCh || resets.length);
-    let html = `<div class="card"><div class="ch"><b>${esc(mapName)}</b><span>${CFG.farmSeconds / 60} min × ${CFG.farmSeeds} hunts per option</span></div>`
-      + `<dl class="kv"><dt>Now (stage ${F.cur.stage})</dt><dd>${per(F.base)} XP/h per hero</dd>`
-      + (worth ? `<dt>With the changes</dt><dd class="up">${per(F.best.r)} XP/h (+${Math.round(gain * 100)}%)</dd>` : '')
-      + `<dt>Monsters / boss trophies</dt><dd>${Math.round(F.best.r.killsH)}/h · ${F.best.r.trophyH ? F.best.r.trophyH.toFixed(2) + '/h' : 'none'}</dd>`
-      + (F.best.r.wipes || F.base.wipes ? `<dt>Party wiped</dt><dd class="down">${F.base.wipes}/${F.base.runs} now${worth ? ` · ${F.best.r.wipes}/${F.best.r.runs} with the changes` : ''}</dd>` : '') + '</dl></div>'
-      + '<div class="card"><div class="rows">'
-      + `<div class="r"><div class="m"><div><b>Stage</b></div></div><span>${stageCh ? `${F.cur.stage} → <b class="up">${F.best.c.stage}</b>` : `${F.cur.stage} <span class="muted">· best</span>`}</span></div>`
-      + `<div class="r"><div class="m"><div><b>Tactics</b></div></div><span>${modeCh ? `${esc(modeName[F.cur.mode] || 'yours')} → <b class="up">${esc(modeName[F.best.c.mode])}</b>` : `${esc(modeName[F.cur.mode] || 'yours')} <span class="muted">· best</span>`}</span></div>`;
-    for (const h of F.heroes) html += `<div class="r"><div class="m"><div><b>${esc(h.name)}</b>${h.better ? ` <span class="muted">${h.spent ? `reset ${h.resetCost.toLocaleString('en-US')} gold` : 'free points'}</span>` : ' <span class="muted">· best</span>'}</div>`
-      + `<div class="s" title="${esc(bossPts(h.better ? h.best : h.cur))}">${h.better ? '→ ' : ''}${esc(bossPts(h.better ? h.best : h.cur))}</div></div></div>`;
-    html += '</div></div>';
-    if (worth) {
-      const gold = resets.reduce((a, h) => a + (h.spent ? h.resetCost : 0), 0);
-      html += `<div class="acts"><button class="b pri" data-farmapply>${ic('play')}Apply${gold ? ` · ${gold.toLocaleString('en-US')} gold` : ''}</button></div>`;
-    } else html += `<div class="verdict">${ic('sparkles')}<span>Already the best for XP/h on this map. Nothing was changed.</span></div>`;
-    if (F.best.c.stage < 5) html += `<p class="lead">Boss trophies only drop on stage 5. ${info('When you want trophies instead of XP, hunt on stage 5: the optimizer keeps whatever stage you choose.')}</p>`;
-    out.innerHTML = html;
-    const b = out.querySelector('[data-farmapply]');
-    if (b) b.onclick = doFarmApply;
-    fitPanel();
-  }  async function doFarmApply() {
-    if (BUSY || !FARM) return;
-    const F = FARM, S = store(), save = liveSave();
-    if ((save.lastHuntMap || save.mapId) !== F.map) { setStatus('The map changed since the simulation; simulate again.'); return; }
-    for (const h of F.heroes) { const live = save.heroes.find((x) => x.uid === h.uid); if (h.better && (!live || JSON.stringify(live.skillPts || {}) !== JSON.stringify(h.cur))) { setStatus('The points changed since the simulation; simulate again.'); return; } }
-    const resets = F.heroes.filter((h) => h.better);
-    const gold = resets.reduce((a, h) => a + (h.spent ? h.resetCost : 0), 0);
-    if (gold && !(await askOk(`Reset points (${resets.map((h) => h.name).join(', ')}) for ${gold.toLocaleString('en-US')} gold and apply the Farm/h plan?`))) return;
-    BUSY = true;
-    const errs = [];
-    try {
-      if (F.best.c.mode !== F.cur.mode && F.best.c.mode) {
-        if (!lsGet(TAC_SAVED, null)) lsSet(TAC_SAVED, save.heroes.map((h) => ({ uid: h.uid, t: h.tactics || null })));
-        for (const h of save.heroes) {
-          const t = F.tacs && F.tacs[h.uid]; if (!t) continue;
-          setStatus(`${h.name}'s tactics…`);
-          const r = await S.getState().send({ type: 'setTactics', heroUid: h.uid, tactics: t });
-          if (r && r.error) errs.push(`${h.name}: ${r.error}`);
-          await sleep(150);
-        }
-        lsSet(LS.focus, F.best.c.mode === 'chefe' ? 'chefe' : 'caca');
-        paintTac();
-      }
-      for (const h of resets) {
-        if (h.spent) await applyReset({ uid: h.uid, reset: { pts: h.best } }, setStatus);
-        else { const r = await S.getState().send({ type: 'applySkillPlan', heroUid: h.uid, plan: h.best }); if (r && r.error) errs.push(`${h.name}: ${r.error}`); }
-        h.cur = h.best; h.better = false;
-      }
-      if (F.best.c.stage !== (liveSave().stage)) {
-        setStatus(`Going to stage ${F.best.c.stage}…`);
-        const r = await S.getState().send({ type: 'setStage', mapId: F.map, stage: F.best.c.stage });
-        if (r && r.error) errs.push('stage: ' + r.error);
-      }
-      F.cur = { ...F.best.c }; F.base = F.best.r;
-      renderFarm();
-      PLAN = null; LAST_SIG = '';
-      const msg = `Farm/h applied: stage ${F.best.c.stage}, ${modeName[F.best.c.mode] || 'previous tactics'}` + (errs.length ? ' · errors: ' + errs.join(' · ') : '');
-      setStatus(msg); notify(msg); forgeLogAdd(msg);
-    } catch (e) { console.error(e); setStatus('Farm/h stopped: ' + e.message); } finally { BUSY = false; }
-  }
-
   // ------------------------------------------------------------ Black Market (upgrades)
   // For each listed item: puts it in the bag of a copy of the save, runs the same gear optimizer and measures how much
   // the team improves. Cheap upgrades are bought on the spot (gold, or Souls listings within the day's Souls budget, set by the slider). No popup: the list shows
@@ -4825,7 +4444,7 @@
   }
   async function bmPlaceDone(pl) { if (pl.opened && CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* townWatch brings it back */ } CAMP_BY_US = false; } }
   async function fragBuy() {
-    if (FRAG_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
+    if (FRAG_BUYING || !setOn('market') || autoPaused()) return;
     const s = liveSave();
     if (!s) return;
     const want = fragBuyers(s);
@@ -4877,7 +4496,7 @@
    *  within the Souls a day the slider allows (soulsBudget). */
   let BM_BUYING = false;
   async function bmAutoBuy() {
-    if (BM_BUYING || !lsGet('sfOtim.bmAutoBuy', true) || autoPaused()) return;
+    if (BM_BUYING || !setOn('market') || autoPaused()) return;
     BM_BUYING = true;
     const pl = {};
     try {
@@ -4930,7 +4549,7 @@
     // list changes (you opened the Market) and, from time to time, the last list the game kept.
     let lastOffers = null, subbed = false, deb = 0;
     const tick = async () => {
-      if (!lsGet('sfOtim.bmAuto', true)) return;
+      if (!setOn('market')) return;
       if (BUSY || ADV_RUNNING) { whenFree('market', tick); return; }
       try { if (!GAME) await loadGame(() => {}); } catch (_) { return; }
       bmOffers();
@@ -4940,7 +4559,7 @@
           const d = st.data && st.data['bm.offers'];
           if (!d || d === lastOffers) return;
           lastOffers = d; clearTimeout(deb);
-          deb = setTimeout(() => { if (lsGet('sfOtim.bmAuto', true) && !BUSY) bmScan(false); }, 1500);
+          deb = setTimeout(() => { if (setOn('market') && !BUSY) bmScan(false); }, 1500);
         });
       }
       if (bmOffers()) bmScan(false);
@@ -5211,7 +4830,7 @@
     if (on && !held) { advSet('on', false); notify('Automatic play paused.'); }
     else {
       advSet('on', true);
-      if (s) { advSet('travel', { t: Date.now(), map: s.lastHuntMap || s.mapId, stage: s.stage }); advSet('travelSeen', null); } // ends the hold
+      if (s) { advSet('travelAt', { t: Date.now(), map: s.lastHuntMap || s.mapId, stage: s.stage }); advSet('travelSeen', null); } // ends the hold
       notify('Automatic play resumed: checking now.');
       setTimeout(() => advisorCycle(true), 200);
     }
@@ -5229,7 +4848,7 @@
     if (fm && lsGet(LS.focus, 'caca') !== fm && !BUSY) { lsSet(LS.focus, fm); PLAN = null; FORGE = null; LAST_SIG = ''; if (box.style.display !== 'none') render(); }
     tac.querySelector('[data-m="meu"]').style.display = lsGet(TAC_SAVED, null) ? '' : 'none';
     const want = tacPick();
-    if (save && want !== 'meu' && m !== want && !autoPaused() && !TAC_BUSY && !BUSY && !save.dungeon && Date.now() - TAC_FIX_AT > 60000) { TAC_FIX_AT = Date.now(); setTacticsMode(want, true); }
+    if (save && want !== 'meu' && setOn('tune') && m !== want && !autoPaused() && !TAC_BUSY && !BUSY && !save.dungeon && Date.now() - TAC_FIX_AT > 60000) { TAC_FIX_AT = Date.now(); setTacticsMode(want, true); }
     try { placeAround(); } catch (_) { /* not yet */ }
   };
   setInterval(paintTac, 5000);
@@ -5837,12 +5456,12 @@
     TRAVEL_AT = Date.now(); // the game resets its wipe counter on a move: not a wipe
     const r = await sendCmd({ type: 'setStage', mapId: a.map, stage: a.stage });
     if (r.error) return r.error;
-    advSet('travel', { t: Date.now(), map: a.map, stage: a.stage });
+    advSet('travelAt', { t: Date.now(), map: a.map, stage: a.stage });
     return null;
   }
   /** You moved the party yourself after our last trip: auto-travel leaves it alone for a few hours. */
   function travelHeldByUser(save) {
-    const last = advCfg('travel', null);
+    const last = advCfg('travelAt', null);
     if (!last) return false;
     const where = { map: save.lastHuntMap || save.mapId, stage: save.stage };
     if (where.map === last.map && where.stage === last.stage) return false;
@@ -6209,9 +5828,9 @@
     // daily quests: since the Dec 2026 update they start by themselves at midnight and pay as soon as the bar fills
     // (no board, no trip to town). Only a stale day is refreshed; doing them is the Advisor's quest step.
     let s = liveSave();
-    if (!s.board || s.board.day !== dayKey()) { await sendCmd({ type: 'boardRefresh' }); await sleep(400); s = liveSave(); }
+    if ((setLive('quests') || setOn('chores')) && (!s.board || s.board.day !== dayKey())) { await sendCmd({ type: 'boardRefresh' }); await sleep(400); s = liveSave(); }
     // season pass: free rewards (and premium ones only if the player bought it); chests and eggs wait for the player
-    if (s.pass && Date.now() - advCfg('passAt', 0) > 3600 * 1000) {
+    if (setOn('chores') && s.pass && Date.now() - advCfg('passAt', 0) > 3600 * 1000) {
       advSet('passAt', Date.now());
       const n0 = (s.pass.free || []).length + (s.pass.prem || []).length;
       const r = await sendCmd({ type: 'passClaim' });
@@ -6224,7 +5843,7 @@
     try { await freeSpin(parts); } catch (e) { log('wheel', e); }
     // Mara: collect what sold, then list items nobody can use (every 2 h, when a slot is free)
     const pr = (liveSave().blackMarket || {}).proceeds;
-    if (pr && (sumOf(pr) > 0 || (Array.isArray(pr) && pr.length))) {
+    if (setOn('chores') && pr && (sumOf(pr) > 0 || (Array.isArray(pr) && pr.length))) {
       if (await toTownOrCamp()) {
         const g0 = liveSave().gold, c0 = liveSave().cash || 0;
         const r = await sendCmd({ type: 'bmCollect' });
@@ -6233,12 +5852,13 @@
     }
     s = liveSave();
     const lim = s.vip ? 10 : 5, used = ((s.blackMarket || {}).listings || []).length;
-    if (Date.now() - advCfg('sellAt', 0) > CFG.bmEveryH * 3600 * 1000) { // full or not: repricing and swaps need the visit too
+    if (setOn('sell') && Date.now() - advCfg('sellAt', 0) > CFG.bmEveryH * 3600 * 1000) { // full or not: repricing and swaps need the visit too
       advSet('sellAt', Date.now());
       try { const m = await autoSell(say); if (m) parts.push(m); } catch (e) { parts.push('Selling skipped: ' + gameMsg(e.message)); }
     }
     // everything else a dedicated player does each day
-    for (const [name, fn] of [['Ladder fusion', ladderFuse], ['Pets', petCare], ['Combat setup', combatTune], ['Workshop', workshop], ['Ascension choice', ascendPicks], ['Skill books', skillBooks], ['Technique', technique], ['Evolution trial', trials]]) {
+    for (const [name, fn, sw] of [['Ladder fusion', ladderFuse, 'fuse'], ['Pets', petCare, 'fuse'], ['Combat setup', combatTune, 'tune'], ['Workshop', workshop, 'workshop'], ['Ascension choice', ascendPicks, 'upkeep'], ['Skill books', skillBooks, 'upkeep'], ['Technique', technique, 'upkeep'], ['Evolution trial', trials, 'upkeep']]) {
+      if (!setOn(sw)) continue;
       try { await fn(parts, say); } catch (e) { log(name, e); parts.push(`${name} skipped: ${gameMsg(e.message)}`); }
     }
   }
@@ -8061,6 +7681,7 @@
   async function advisorCycle(manual) {
     if (ADV_RUNNING || BUSY || pausedWhy()) { if (manual) setStatus('Busy with something else: try again in a moment.'); return; }
     const save = liveSave(); if (!save || save.dungeon) return;
+    if (!manual && !anyAuto()) return; // every switch off: nothing to plan or do (no simulations either)
     ADV_RUNNING = true; BUSY = true; window.__sfoWork = true; setBtn();
     townBatchStart();
     const say = manual ? setStatus : doing;
@@ -8073,7 +7694,7 @@
       // item swap between your accounts (when on): before the chores, so the cleanup knows what to leave for the others
       try { await mailSwapStep(parts, say); } catch (e) { parts.push('Item swap skipped: ' + gameMsg(e.message)); }
       // 0) chores: pass rewards, Mara's earnings and listings, the Depths
-      if (advCfg('chores', true)) {
+      { // each daily job follows its own switch (inside)
         try { await chores(parts, say); } catch (e) { parts.push('Chores skipped: ' + gameMsg(e.message)); }
         if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       }
@@ -8163,7 +7784,7 @@
         if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* carry on */ } CAMP_BY_US = false; }
       }
       // 1c) what move speed is worth for this party here (gear, traits and pets use it); a few minutes of sims
-      if (advCfg('moveCal', true) && !liveSave().dungeon) {
+      if (advCfg('moveCal', true) && setOn('travel') && !liveSave().dungeon) {
         try { const m = await calibrateMove(say, false); if (m && m.changed) parts.push(m.txt); } catch (e) { log('move speed', e); }
       }
       // 2) lineup: re-plans the party when heroes, storage or levels changed (new hero from a chest, egg, fusion…)
@@ -8475,7 +8096,7 @@
   //  - Spare Common gear: sold for gold when Dust is plentiful (the same rule as the bag cleanup), dismantled otherwise.
   //  - Keep copies for ★: on (copies feed ★).
   async function syncGameSettings(parts) {
-    const s = liveSave(); if (!s || !s.settings) return;
+    const s = liveSave(); if (!s || !s.settings || !(setOn('gear') || setOn('forge'))) return;
     const st = s.settings, dust = (s.materials || {}).po_de_forja || 0;
     const want = { autoSellMaterials: false, stayInTown: false, keepAscendCopies: true };
     if (st.autoSellCommon) want.dismantleCommon = dust < CFG.cleanSellDust;
@@ -8500,7 +8121,7 @@
   for (const ev of ['pointerdown', 'keydown', 'wheel']) window.addEventListener(ev, (e) => { if (e.isTrusted) USER_INPUT_AT = Date.now(); }, { capture: true, passive: true });
   async function townWatch() {
     const s = liveSave();
-    if (!s || autoPaused() || s.dungeon || !s.lastHuntMap) { TOWN_SINCE = 0; return; }
+    if (!s || !setOn('travel') || autoPaused() || s.dungeon || !s.lastHuntMap) { TOWN_SINCE = 0; return; }
     const idleThere = inTown() || store().getState().atCamp;
     if (!idleThere || ADV_RUNNING || BUSY || TAC_BUSY || TOWN_FIXING) { if (!idleThere) TOWN_SINCE = 0; return; }
     if (!TOWN_SINCE) TOWN_SINCE = Date.now();
@@ -8544,7 +8165,7 @@
       const r = await sendCmd({ type: 'setStage', mapId: back.map, stage: back.stage });
       if (!r.error) {
         advSet('quest', null); advSet('questFrom', null);
-        advSet('travel', { t: Date.now(), map: back.map, stage: back.stage });
+        advSet('travelAt', { t: Date.now(), map: back.map, stage: back.stage });
         const why = pick && (pick.map !== on.from.map || pick.stage !== on.from.stage) ? (pick.runePick ? " (today's Bond Rune spot)" : pick.fragPick ? " (today's class-fragment spot)" : pick === LEVEL_SPOT ? ' (the leveling spot)' : " (travel's newest pick)") : '';
         forgeLogAdd(`Daily quest done (${on.title}): ${pick ? 'to' : 'back to'} ${mapName(back.map)} ${back.stage}${why}`);
       }
@@ -8573,7 +8194,7 @@
       const r = await sendCmd({ type: 'setStage', mapId: back.map, stage: back.stage });
       if (!r.error) {
         advSet('rune', null);
-        advSet('travel', { t: Date.now(), map: back.map, stage: back.stage });
+        advSet('travelAt', { t: Date.now(), map: back.map, stage: back.stage });
         forgeLogAdd(`Bond Runes: today's 2 dropped. Back to ${back.lv ? 'the leveling spot' : 'the farm'}: ${mapName(back.map)} ${back.stage}`);
       }
     } catch (e) { log('rune watch', e); } finally { RUNE_BACKING = false; }
@@ -8586,7 +8207,7 @@
   let POT_BUSY = false;
   async function potionWatch() {
     const s = liveSave();
-    if (!s || POT_BUSY || BUSY || ADV_RUNNING || autoPaused() || pausedWhy() || s.dungeon) return;
+    if (!s || !setOn('potions') || POT_BUSY || BUSY || ADV_RUNNING || autoPaused() || pausedWhy() || s.dungeon) return;
     const hp = s.potions || 0, mp = s.manaPotions || 0;
     if (hp >= CFG.potLow && mp >= CFG.potLow) return;
     const needHp = Math.max(0, CFG.potFill - hp), needMp = Math.max(0, CFG.potFill - mp);
@@ -8605,7 +8226,7 @@
       const s3 = liveSave();
       const msg = `Potions restocked: ${bought.join(', ') || 'nothing bought'} (now ${s3.potions} health, ${s3.manaPotions} mana)`;
       forgeLogAdd(msg); doing(msg);
-      if (lsGet('sfOtim.bmAuto', true)) { try { await bmPeek(); } catch (_) { /* carry on */ } } // already at the Camp: a look at the market costs nothing
+      if (setOn('market')) { try { await bmPeek(); } catch (_) { /* carry on */ } } // already at the Camp: a look at the market costs nothing
     } catch (e) { forgeLogAdd('Potion restock skipped: ' + gameMsg(e.message)); }
     finally {
       if (CAMP_BY_US) { try { await leaveCamp(); } catch (_) { /* townWatch brings it back */ } CAMP_BY_US = false; }
@@ -8730,23 +8351,12 @@
   }
   // every start (a crash restart included) comes back with automatic play on and no travel hold
   advSet('on', true);
-  setTimeout(() => { const s = liveSave(); if (s) { advSet('travel', { t: Date.now(), map: s.lastHuntMap || s.mapId, stage: s.stage }); advSet('travelSeen', null); } }, 25000);
+  setTimeout(() => { const s = liveSave(); if (s) { advSet('travelAt', { t: Date.now(), map: s.lastHuntMap || s.mapId, stage: s.stage }); advSet('travelSeen', null); } }, 25000);
   // first full check 30 s after launch, then every 30 min (sooner when something changes, never closer than 10 min)
   setTimeout(() => { ADV_LAST_RUN = 0; advisorTick(); setInterval(advisorTick, CFG.advCheckSec * 1000); }, 30000);
 
   // ------------------------------------------------------------ panel views for the Advisor
-  const ADV_SW = {
-    travel: ['Auto-travel', "Goes to the next boss once it's beatable; until then, farms the spot with the best XP × hero chests (50/50)"],
-    runes: ['Bond Runes first', "Each day, until the day's 2 random Bond Runes drop, farms the safe stage 5 (xx-5) with the most boss kills (10% a kill from Mist on), preferring one where a needed class fragment drops; then straight back to the farm"],
-    chestFarm: ['Hero chests in hunting', 'On: hunting spots score XP × hero chests 50/50 (more heroes, more power), and pets go drops first. Off for the official launch: XP only, to reach new maps and their gear sooner, and pets go XP first. Sure-win bosses are always pushed'],
-    dungeons: ['Daily dungeons', `Fights every run at the richest difficulty (Normal 1×, Hard 2.5×, Inferno 6×) it wins ${Math.round(CFG.dungeonWinMin * 100)}%+ of the time in sims`],
-    fuse: ['Fuse automatically', `Heroes and pets, only at ${Math.round(CFG.fuseMinGain * 100)}%+ expected team gain`],
-    traits: ['Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one'],
-    worldBoss: ['World Boss', 'Uses every ticket (2 a day, up to 6 banked) with the strongest ready party, then the farming party goes back'],
-    chores: ['Daily chores', 'Free pass rewards, Mara earnings, lists items nobody can use, one Depths run a day. Souls only for cheap market upgrades'],
-  };
-  const ADV_SHORT = { travel: 'Auto-travel', runes: 'Runes first', chestFarm: 'Hero chests', dungeons: 'Dungeons', fuse: 'Auto fuse', traits: 'Trait Scrolls', worldBoss: 'World Boss', chores: 'Chores' };
-  const advHead = (...ks) => { ks = ks.filter((k) => k && ADV_SW[k]); return ks.length ? `<div class="card">${setsBox('v:' + ks.join('+'), ks.map((k) => ['adv:' + k, ADV_SW[k][0], ADV_SW[k][1], advCfg(k, true), !advCfg('on', true), ADV_SHORT[k]]))}</div>` : ''; };
+  const advHead = () => ''; // the Advisor's switches live in the Automation tab now
   const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
   const advEmpty = () => '<p class="lead">Not checked yet: click Check now.</p>';
   const bindAdvSw = (root) => root.querySelectorAll('[data-sw^="adv:"]').forEach((el) => { el.onchange = () => advSet(el.dataset.sw.slice(4), el.checked); });

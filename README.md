@@ -12,7 +12,14 @@ browser tab needed. Close the window and it keeps running in the system tray.
 
 Needs Windows 10 or 11 (the WebView2 engine is already part of Windows).
 
-**Heads-up:** the optimizer plays for you: it equips, forges, fuses, travels and spends gold (never Souls) on its own.
+**Settings:** a new account starts with every switch off. Open **Optimizer → Automation** and turn on only what you
+want; each switch takes effect at once and stays as you left it through updates. Your switches and sliders are also
+saved online for your account, so they follow it to any PC. What's kept online: those settings, your account name, the
+optimizer's version and a random id per PC. The app's creator can see which accounts use the app; nothing else from
+your account leaves your PC.
+
+**Heads-up:** with its switches on, the optimizer plays for you: it equips, forges, fuses, travels and spends gold (and
+Souls only within the limits you set) on its own.
 Check the game's rules on automation before using it on an account you care about.
 
 ## Updates
