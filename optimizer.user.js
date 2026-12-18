@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.102.2
+// @version      3.102.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.102.2'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.102.3'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3306,12 +3306,12 @@
     return h + `<p class="muted small foot">${ic('cloud')} ${cs} ${info("Kept online: these switches and sliders, your account name, the optimizer's version and a random id for this PC. The app's creator can see which accounts use the app. Nothing else from your account leaves this PC.")}</p>`;
   }
   // ---- the creator's view: who uses the app (shown only on a PC that holds the creator key)
-  let USERS = null, USERS_ERR = '';
+  let USERS = null, USERS_ERR = '', USERS_PG = null;
   function usersPane() {
     if (USERS_ERR) return `<div class="card warn"><b>Couldn't load the list</b><div class="muted">${esc(USERS_ERR)}</div></div>`;
     if (!USERS) return '<p class="lead">Loading…</p>';
     const day = 864e5, now = Date.now(), act = USERS.filter((u) => now - u.s < day).length, wk = USERS.filter((u) => now - u.s < 7 * day).length;
-    const pg = pager('users', USERS.length, Math.max(4, PER), () => render());
+    const pg = USERS_PG = pager('users', USERS.length, Math.max(4, PER), () => render());
     return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div><div class="rows">`
       + USERS.slice(pg.from, pg.to).map((u) => `<div class="r"><div class="m"><div><b>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}</div>`
         + `<div class="s">v${esc(u.o || '?')} · ${u.p || 1} PC${(u.p || 1) === 1 ? '' : 's'} · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`).join('')
@@ -3402,6 +3402,7 @@
     act('x', () => { box.style.display = 'none'; tac.style.display = 'none'; posStat(); });
     act('pause', () => { toggleAuto(); render(); });
     act('userstab', () => { if (tab === 'users') { goTab('home'); return; } USERS = null; USERS_ERR = ''; goTab('users'); cloudUsers().then((u) => { USERS = u; }, (e) => { USERS_ERR = e.message; }).then(() => { if (lsGet('sfOtim.tab', '') === 'users') render(); }); });
+    if (tab === 'users' && USERS_PG) USERS_PG.bind(box);
     act('users', () => { USERS = null; render(); cloudUsers().then((u) => { USERS = u; USERS_ERR = ''; }, (e) => { USERS_ERR = e.message; }).then(() => render()); });
     act('all', doAll); act('cl', doClean); act('adv', () => advisorCycle(true)); act('undo', doUndo);
     act('pt', doPartyPlan); act('sl', doSellPlan);
