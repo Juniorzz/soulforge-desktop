@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.133
+// @version      3.101.134
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.133'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.134'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6792,6 +6792,14 @@
     }
     return t;
   }
+  // your rule (Dec 17): once every hero of the strongest party (the party, minus a hero only there to level) is Immortal
+  // or rarer, Legendary fusions run raw (no Bond Runes) and the runes are saved for Immortal -> Arcane and up: a rune
+  // saves ~0.7 Legendary there but ~16 Legendaries' worth on Immortal -> Arcane. If a Legendary simulates better and
+  // joins the party again, runes go back to Legendary -> Immortal on their own
+  const legRaw = (save) => { const lv = advCfg('leveling', null), hs = (save.heroes || []).filter((h) => !lv || h.uid !== lv.uid);
+    return hs.length > 0 && hs.every((h) => (h.rarity || 0) > CFG.runeOnlyRarity); };
+  const noRunes = (save, r) => r <= CFG.runeOnlyRarity && legRaw(save); // no runes spent on this fusion
+  const rawOk = (save, r) => r < CFG.runeOnlyRarity || noRunes(save, r); // may run without runes
   const scrolls = (save) => (save.materials || {}).pergaminho_de_traco || 0;
   /** Heroes never offered for sacrifice: the party planner's finalists, plus every hero with a use here or on the
    *  maps ahead (heroUses). */
@@ -7013,7 +7021,7 @@
       const tGain = best.tGain > CFG.traitMinGain ? best.tGain : 0;
       // runes keep the partners when the rarity roll fails, but a failed protected fusion also drops the traits:
       // skip them only when the traits are the point (worth >= fuseMinGain on their own)
-      const protect = runes(save) >= need && (h.rarity >= CFG.runeOnlyRarity // Legendary+ partners: always protected
+      const protect = runes(save) >= need && !noRunes(save, h.rarity) && (h.rarity >= CFG.runeOnlyRarity // Legendary+ partners: always protected
         || (tGain < CFG.fuseMinGain && h.rarity >= runeTier(save))); // runes only for the rarest tier in reach
       const ev = p * gain + (protect ? p : 1) * tGain;
       const traitTxt = tGain ? best.pick.map((q) => { const d = pool.find((x) => x.uid === q.fromUid);
@@ -7078,7 +7086,7 @@
   // odds), so it's judged by its gain if it succeeds, like a protected one
   const cheapParts = (f) => !!(f.partners && f.partners.length && f.partners.every((p) => (p.baseLevel || 1) <= 1 && !invested(p)));
   const fuseWorthGain = (f) => (f.protect || cheapParts(f) ? (f.gain || 0) + (f.tGain || 0) : f.ev);
-  const fuseWorth = (f, save) => !f.need && f.partners && fuseWorthGain(f) >= CFG.fuseMinGain && (f.rarity < CFG.runeOnlyRarity || f.protect)
+  const fuseWorth = (f, save) => !f.need && f.partners && fuseWorthGain(f) >= CFG.fuseMinGain && (rawOk(save, f.rarity) || f.protect)
     && (f.protect || f.chance >= CFG.fuseAutoMinChance || (f.tGain || 0) >= CFG.fuseMinGain) && save.gold - f.cost >= CFG.forgeReserve;
   async function toTownOrCamp() {
     if (store().getState().atCamp || isTownNow()) return true;
@@ -7112,7 +7120,7 @@
       if (guard.has(uid)) throw new Error(`kept ${h.name}: your best ${role === 'tank' ? 'tank' : 'healer'}`);
       if (recent.has(uid)) throw new Error(`kept ${h.name}: played in the party in the last ${CFG.recentPartyH} h`);
       if ((role === 'tank' || role === 'heal') && all.filter((x) => roleOf(x, roles) === role && !uids.includes(x.uid)).length === 0) throw new Error(`kept ${h.name}: your last ${role === 'tank' ? 'tank' : 'healer'}`);
-      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h)) && !((runeProtected || h.rarity < CFG.runeOnlyRarity) && spareLast(h))) {
+      if (!all.some((o) => !uids.includes(o.uid) && replaces(o, h)) && !((runeProtected || rawOk(s, h.rarity)) && spareLast(h))) {
         const far = all.some((o) => !uids.includes(o.uid) && o.uid !== h.uid && o.subclassId === h.subclassId && o.rarity >= h.rarity);
         throw new Error(far ? `kept ${h.name} (Lv ${h.baseLevel}): every other ${RARITY(h.rarity)}+ of their class is more than ${CFG.levelGap} levels lower` : `kept ${h.name}: the last ${RARITY(h.rarity)}+ of their class`);
       }
@@ -7123,7 +7131,7 @@
   const pctTxt = (c) => (Number.isFinite(c) ? `${Math.round(c * 100)}% ` : ''); // 'missed the 35% roll', or 'missed the roll'
   async function doFuse(kind, f, status) {
     if (kind === 'hero') consumeGuard(f.partners.map((p) => p.uid), !!f.protect && f.rarity >= CFG.runeOnlyRarity, new Set((f.inherit || []).map((q) => q.fromUid)));
-    if (kind === 'hero' && f.rarity >= CFG.runeOnlyRarity && !f.protect) throw new Error(`kept ${f.name}'s partners: ${RARITY(f.rarity)} heroes are only fused with Bond Runes (${f.rarity + 1} needed)`);
+    if (kind === 'hero' && !rawOk(liveSave(), f.rarity) && !f.protect) throw new Error(`kept ${f.name}'s partners: ${RARITY(f.rarity)} heroes are only fused with Bond Runes (${f.rarity + 1} needed)`);
     if (!(await toTownOrCamp())) throw new Error("couldn't reach the town or the Camp");
     status(`Fusing ${f.name}…`);
     const cmd = kind === 'hero'
@@ -7334,7 +7342,7 @@
       for (const m of [...spare].sort((a, b) => pri(b) - pri(a) || isDps(b) - isDps(a) || a.rarity - b.rarity || carry.has(b.uid) - carry.has(a.uid) || b.baseLevel - a.baseLevel)) {
         if (partyR.has(m.rarity) && !carry.has(m.uid)) continue;
         // (a last-of-its-subclass Lv 1 Epic with no use counts as spare: spareLast; Legendary+ ones wait for Bond Runes below)
-        const ok = (p, skip) => hasTwin(save, p, skip) || (p.rarity < CFG.runeOnlyRarity && spareLast(p));
+        const ok = (p, skip) => hasTwin(save, p, skip) || (rawOk(save, p.rarity) && spareLast(p));
         let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !fusedNow.has(p.uid) && !forSale.has(p.uid) && !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && ok(p, new Set([m.uid]))); } catch (_) { continue; }
         // partners of one subclass can't use each other as the twin that stays
         { const picked = []; for (const p of pool.sort((a, b) => spareLast(a) - spareLast(b) || a.baseLevel - b.baseLevel)) if (ok(p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
@@ -7342,8 +7350,8 @@
         const cost = GAME.fuseCost(m.rarity), need = m.rarity + 1;
         if (save.gold - cost < CFG.forgeReserve) break;
         const partyNeed = Math.max(0, ...save.heroes.map((h) => h.rarity + 1));
-        const protect = (m.rarity >= runeTier(save) || m.rarity >= CFG.runeOnlyRarity) && runes(save) - need >= partyNeed;
-        if (m.rarity >= CFG.runeOnlyRarity && !protect) continue; // Legendary+ spares: only with Bond Runes to spare
+        const protect = !noRunes(save, m.rarity) && (m.rarity >= runeTier(save) || m.rarity >= CFG.runeOnlyRarity) && runes(save) - need >= partyNeed;
+        if (!rawOk(save, m.rarity) && !protect) continue; // Legendary+ spares: only with Bond Runes to spare (Legendary raw once the party is all Immortal+)
         f = { uid: m.uid, name: m.name, rarity: m.rarity, partners: [...pool].sort((a, b) => a.baseLevel - b.baseLevel).slice(0, 3), inherit: [], protect, cost };
         break;
       }
@@ -8921,7 +8929,7 @@
       const base = clone(s); base.dungeon = null; base.heroes.forEach((x) => { delete x.traitOffer; });
       const ta = performance.now(); const old = []; for (const o of odds) { const sv = clone(base); sv.heroes.find((x) => x.uid === uid).traits[slot] = clone(o.t); await sim.setSave(sv); old.push((await sim.farmMany([opt], sd, CFG.farmSeconds))[0]); }
       const tb = performance.now(); await sim.setSave(base); const nw = await sim.farmMany(odds.map((o) => { const tr = clone(h.traits); tr[slot] = clone(o.t); return { ...opt, mods: { traits: { [uid]: tr } } }; }), sd, CFG.farmSeconds); const tc = performance.now();
-      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), seedMedian: (...a) => seedMedian(...a), autoLineup: (...a) => autoLineup(...a),
+      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), seedMedian: (...a) => seedMedian(...a), legRaw: (...a) => legRaw(...a), rawOk: (...a) => rawOk(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();
