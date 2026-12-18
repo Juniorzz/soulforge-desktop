@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.4
+// @version      3.103.5
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.4'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.5'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -3771,10 +3771,10 @@
     // the game stops on a floor of its own (a won chain that ended). Floors gained per seed and the time it took.
     const dDp = opt1(/function ([\w$]+)\(e\)\{let t=e\.save;if\(!e\.partyFull\)return`[^`]*`;if\(t\.dungeon\)return`[^`]*`;[\w$]+\(t\);let n=t\.depthsFloor\+1/g);
     const depthsCode = dDp ? `
-      self.__SfoDS=${dDp[1]};self.__sfoDepths=(seeds,maxGain)=>{const out=[];for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.settings.autoDepths=true;const f0=s.depthsFloor||0;
+      self.__SfoDS=${dDp[1]};self.__sfoDepths=(seeds,maxGain)=>{const out=[];for(const sd of seeds){const s=structuredClone(self.__sfoSave);delete s.dungeon;s.settings.autoDepths=true;let f0=null;
         const p=new self.__SfoSimC(self.__sfoSeed(s,sd),{mapId:s.lastHuntMap,stage:s.stage||1,useMine:true,potions:s.potions,maxSeconds:1e9},sd,true);const g=p.game;const t0=g.save.playSeconds;
-        for(let k=0;k<maxGain;k++){const b=g.save.depthsFloor||0;if(b-f0>=maxGain)break;const err=self.__SfoDS(g);if(err)return{err:String(err)};let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
-        out.push({gain:(g.save.depthsFloor||0)-f0,sec:g.save.playSeconds-t0});}return out};` : '';
+        for(let k=0;k<maxGain;k++){if(f0!=null&&(g.save.depthsFloor||0)-f0>=maxGain)break;const err=self.__SfoDS(g);if(err)return{err:String(err)};const b=g.save.depthsFloor||0;if(f0==null)f0=b;let n=0;while(g.save.dungeon&&n<600000){g.step();n++;}if((g.save.depthsFloor||0)<=b)break;}
+        out.push({gain:(g.save.depthsFloor||0)-(f0||0),sec:g.save.playSeconds-t0,f0:f0||0});}return out};` : '';
     // the World Boss (since 12/15): the game's own start (its 60 s fight, the boss's skills, parts and the Breach), run
     // to the end with the fight left on Automatic (no hold, no part focus), like a real ticket. Damage and deaths per seed.
     const wbF = opt1(/function ([\w$]+)\(e,t\)\{let n=e\.save,r=[\w$]+\[t\];if\(!r\)return`World Boss desconhecido`/g);
@@ -5741,6 +5741,9 @@
       if (err) { c.err = err.err; continue; }
       const g = r.map((x) => x.gain).sort((a, b) => a - b);
       c.gains = g; c.median = g[Math.floor((g.length - 1) / 2)]; c.min = g[0]; c.sec = r.reduce((a, x) => a + x.sec, 0) / r.length;
+      // the floor the climb really starts from: a new Depths season (every 14 days) sends the floors back to 1, but the
+      // game only applies it when a climb starts (the sims read it there, Dec 18 fix: they measured from the old floor)
+      if (r[0] && Number.isFinite(r[0].f0)) c.from = r[0].f0;
     }
     await sim.setSave(liveSave());
     const ok = cands.filter((c) => c.gains);
@@ -5751,7 +5754,7 @@
     const cal = advCfg('depthsCal', 1), poor = advCfg('depthsPoor', 0);
     const need = CFG.depthsMinFloors * (poor >= 2 ? 2 : 1);
     for (const c of ok) c.expect = Math.floor(c.median * cal);
-    DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, cal, need, pick: ok[0] && ok[0].expect >= need ? ok[0] : null };
+    DEPTHS = { at: Date.now(), floor: ok[0] && ok[0].from != null ? ok[0].from : floor, best: save.depthsBest || 0, cands, cal, need, pick: ok[0] && ok[0].expect >= need ? ok[0] : null };
     return DEPTHS;
   }
   // gear of a planned lineup, as apply() changes
@@ -5812,8 +5815,10 @@
     // The Advisor doesn't run during a dungeon; the first cycle after it ends wraps up (depthsDone).
     await waitUntil(() => !!liveSave().dungeon, 10);
     const dg0 = liveSave().dungeon, dg = dg0 ? String(dg0.id || dg0.kind || '') : ''; // which run is ours (the 6 h cut checks it)
-    advSet('depthsRun', { t: Date.now(), day: dayKey(), dg, f0, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
-    parts.push(`Depths: climbing from floor ${f0 + 1}${swapped ? ` with ${c.name} (${c.names.join(', ')})` : ''}; sims cleared ${c.median >= CFG.depthsMaxGain ? `${CFG.depthsMaxGain}+` : c.median} floor${c.median > 1 ? 's' : ''}`);
+    // the floor it really starts from, read after the start: a new Depths season resets the floors right then
+    const fs = liveSave().dungeon ? liveSave().depthsFloor || 0 : f0;
+    advSet('depthsRun', { t: Date.now(), day: dayKey(), dg, f0: fs, back, swapped, name: c.cur ? '' : `${c.name}: ${c.names.join(', ')}`, median: c.median, simCap: c.median >= CFG.depthsMaxGain });
+    parts.push(`Depths: climbing from floor ${fs + 1}${fs < f0 ? ' (a new season: the floors started over)' : ''}${swapped ? ` with ${c.name} (${c.names.join(', ')})` : ''}; sims cleared ${c.median >= CFG.depthsMaxGain ? `${CFG.depthsMaxGain}+` : c.median} floor${c.median > 1 ? 's' : ''}`);
     CAMP_BY_US = false;
   }
   /** After a Depths run: the farming party back (if it was swapped), the result logged, the next look scheduled. */
