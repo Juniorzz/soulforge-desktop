@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.9
+// @version      3.103.10
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.9'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.10'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2878,6 +2878,12 @@
 .r.ugh{padding:9px 0 3px;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--sf-muted)}
 .r.ugi{padding-left:10px;border-left:2px solid var(--sf-accent)}
 .ugt{font-size:10.5px;padding:0 5px;border-radius:4px;border:1px solid var(--sf-line);color:var(--sf-accent2);vertical-align:1px}
+.usts{display:flex;gap:6px;margin:6px 0 2px}
+.ust{flex:1;text-align:center;padding:4px 2px;border:1px solid var(--sf-line);border-radius:6px;background:#0000001f}
+.ust b{display:block;font-size:16px;line-height:1.1}
+.ust span{font-size:10.5px;color:var(--sf-muted)}
+.ust.bad{border-color:var(--sf-bad)}.ust.bad b{color:var(--sf-bad)}
+.ust.dim b{color:var(--sf-muted)}
   #sfo .r .m > div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #sfo .r .s{color:var(--sf-muted);font-size:12px}
   #sfo .r.cur .m > div:first-child{color:var(--sf-accent)}
@@ -3357,19 +3363,24 @@
       const pcs = cnt(g, 'm'), nets = cnt(g, 'i'), tag = new Map();
       [...pcs].filter(([, n]) => n > 1).forEach(([m]) => tag.set(m, String.fromCharCode(65 + (pcL++ % 26))));
       const over = [...pcs.values()].some((n) => n > LAUNCH_MAX);
-      items.push({ hd: `Group ${k + 1} · ${g.length} accounts · ${pcs.size || '?'} PC${pcs.size === 1 ? '' : 's'} · ${nets.size || '?'} network${nets.size === 1 ? '' : 's'}`, over });
+      items.push({ hd: `Group ${k + 1} · ${g.length} accounts${pcs.size ? ` · ${pcs.size} PC${pcs.size === 1 ? '' : 's'}` : ''}`, over });
       g.sort((x, y) => String(x.m || '~').localeCompare(String(y.m || '~')) || (y.s || 0) - (x.s || 0))
         .forEach((u) => items.push({ u, pc: u.m && tag.get(u.m), over: !!u.m && pcs.get(u.m) > LAUNCH_MAX, grp: true }));
     });
-    if (linked.length && alone.length) items.push({ hd: `On their own · ${alone.length}` });
+    if (linked.length && alone.length) items.push({ hd: `Alone · ${alone.length}` });
     alone.forEach((u) => items.push({ u }));
     const pg = USERS_PG = pager('users', items.length, Math.max(4, PER), () => render());
-    const netTxt = `<div class="muted small">${pcN} PC${pcN === 1 ? '' : 's'} · ${netN} network${netN === 1 ? '' : 's'} · ${linked.length} shared group${linked.length === 1 ? '' : 's'} · launch limit ${LAUNCH_MAX} per PC (red: over it)${unseen ? ` · ${unseen} not on app 1.1.13 yet` : ''}</div>`;
+    // at a glance (your rule, Dec 18: numbers, not sentences): PCs, networks, shared groups; warnings only when they apply
+    const overN = linked.reduce((n, g) => n + [...cnt(g, 'm').values()].filter((c) => c > LAUNCH_MAX).length, 0);
+    const tile = (n, label, cls, tip) => `<div class="ust${cls ? ' ' + cls : ''}"${tip ? ` title="${tip}"` : ''}><b>${n}</b><span>${label}</span></div>`;
+    const netTxt = `<div class="usts">${tile(pcN, pcN === 1 ? 'PC' : 'PCs')}${tile(netN, netN === 1 ? 'network' : 'networks')}${tile(linked.length, 'shared', '', 'Groups of accounts on the same PC or connection')}`
+      + (overN ? tile(overN, 'over limit', 'bad', `PCs with more than ${LAUNCH_MAX} accounts (the launch limit)`) : '')
+      + (unseen ? tile(unseen, 'old app', 'dim', 'Accounts whose app is older than 1.1.13: their PC is not known yet') : '') + '</div>';
     const row = (it) => {
-      if (it.hd) return `<div class="r ugh"><b${it.over ? ' class="dn"' : ''}>${esc(it.hd)}${it.over ? ' · over the launch limit' : ''}</b></div>`;
+      if (it.hd) return `<div class="r ugh"><b${it.over ? ' class="dn"' : ''}>${esc(it.hd)}${it.over ? ' · over limit' : ''}</b></div>`;
       const u = it.u;
       return `<div class="r${it.grp ? ' ugi' : ''}"><div class="m"><div><b${it.over ? ' class="dn"' : ''}>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}${it.pc ? ` <span class="ugt">PC ${it.pc}</span>` : ''}</div>`
-        + `<div class="s">v${esc(u.o || '?')} · ${u.p || 1} PC${(u.p || 1) === 1 ? '' : 's'} used · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`;
+        + `<div class="s">v${esc(u.o || '?')}${(u.p || 1) > 1 ? ` · ${u.p} PCs` : ''} · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`;
     };
     return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div>${netTxt}<div class="rows">`
       + items.slice(pg.from, pg.to).map(row).join('')
