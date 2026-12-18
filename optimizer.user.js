@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.101.132
+// @version      3.101.133
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.101.132'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.101.133'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -841,6 +841,8 @@
     // the Trait Altar: how likely each trait tier is per hero rarity, and the Souls a roll costs (the reroll tool's odds)
     opt(/function ([\w$]+)\(e\)\{return e>=3\?\{comum:/g, 'trait tiers', (m) => { names.traitTiers = m[1]; });
     opt(/pergaminho_de_traco\?\?0,[\w$]+=([\w$]+)\[t\.rarity\]/g, 'trait roll cost', (m) => { names.traitCost = m[1]; });
+    // the Trait Seed's gold price for the 2nd trait, per hero rarity (Dec 17: Legendary 250M, Immortal 500M, Arcane+ 1B)
+    opt(/[\w$]+=`semente_de_traco`,([\w$]+)=\[[\d.e,]+\]/g, 'trait seed cost', (m) => { names.seedCost = m[1]; });
     // (Dec 16 update: the owned-pet set is built once first, `let n=X(e);return e.pets.filter(e=>…&&!n.has(…`)
     opt(/function ([\w$]+)\(e,t\)\{(?:let n=[\w$]+\(e\);)?return e\.pets\.filter\(([\w$])=>\2\.uid!==t\.uid&&\2\.rarity===t\.rarity&&!/g, 'pet partners', (m) => { names.petPartners = m[1]; });
     opt(/label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g, 'pet species', (m) => { names.SPECIES = m[1]; });
@@ -891,7 +893,7 @@
       normTac: names.normTac ? ev(names.normTac) : null,
     };
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
-    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'traitTiers', 'traitCost']) {
+    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'traitTiers', 'traitCost', 'seedCost']) {
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
     }
     log('formulas loaded', src, names);
@@ -7671,14 +7673,19 @@
       // Lv 35 everyone here is simulated evolved (+15% stats, the evolved skills), the stored heroes and the party alike,
       // so a hero who happens to be evolved already doesn't beat a rarer one who isn't yet. Only this copy changes
       if (L2 >= 35) for (const h of [...s.heroes, ...(s.roster || [])]) if (h.subclassId && !h.evolved) { h.evolved = true; delete h.equippedSkills; }
-      // your rule (Dec 17): the same goes for the 2nd trait. An empty slot (a Trait Seed grows it) counts as a typical
-      // roll, the median of its odds by team score, for the party and the rarer stored heroes alike, so a hero with two
-      // traits doesn't beat a rarer one only because the seed wasn't used yet. Only this copy changes
+      // the 2nd trait: an empty slot counts as a typical roll (the median of its odds by team score) only when this account
+      // can really grow it now: a Trait Seed in the bag and the gold the game charges for that rarity (your note, Dec 17:
+      // 250M Legendary, 500M Immortal, 1B Arcane+; not worth buying seeds for now). Seeds and gold are shared out in
+      // order (the party first, then the rarer stored heroes). Only this copy changes
       const R0 = loadRoles(), seeded = [];
+      let seeds = (live.materials || {}).semente_de_traco || 0, gold = Math.max(0, (live.gold || 0) - CFG.forgeReserve);
+      const seedGold = (h) => { const c = GAME.seedCost; return Array.isArray(c) && c[h.rarity] != null ? c[h.rarity] : null; };
       for (const h of [...s.heroes, ...(s.roster || []).filter((x) => rare.some((r) => r.uid === x.uid))]) {
-        if ((h.traits || []).length !== 1) continue;
+        if (seeds < 1 || (h.rarity || 0) < 3 || (h.traits || []).length !== 1) continue;
+        const g = seedGold(h);
+        if (g == null || !(g > 0) || g > gold) continue;
         const t = seedMedian(s, h, R0);
-        if (t) { h.traits = [...h.traits, clone(t)]; seeded.push(h.uid); }
+        if (t) { h.traits = [...h.traits, clone(t)]; seeded.push(h.uid); seeds--; gold -= g; }
       }
       const forge = lsGet(LS.autoForge, false);
       say(`Looking ahead: would a rarer hero be stronger at Lv ${L2}?`);
@@ -7698,7 +7705,7 @@
         && (!x.boss || !c.boss || x.boss.wins >= c.boss.wins) && x.inc.every((h) => !(block[h.uid] > Date.now()) && upOk(heroOf(h.uid))));
       const f = benefitOrder(ok, (x) => x.hunt.xph, (x) => x.inc.some((h) => isDps(heroOf(h.uid))))[0];
       if (f) pick = { f, gain: f.hunt.xph / c.hunt.xph - 1, why: `At Lv ${L2} this lineup simulates ${fmtK(f.hunt.xph)} XP/h vs ${fmtK(c.hunt.xph)} now (${f.inc.map((h) => `${h.name} is ${RARITY(rar(h.uid)).toLowerCase()}`).join(', ')})`
-        + (f.inc.some((h) => seeded.includes(h.uid)) ? ' · counting a typical Trait Seed roll for the empty 2nd trait' : '') };
+        + (f.inc.some((h) => seeded.includes(h.uid)) ? ' · counting a typical Trait Seed roll for the empty 2nd trait (a seed and its gold are on hand)' : '') };
     }
     FUTURE = { sig, pick, until: Date.now() + (pick ? 12 : 1) * 3600 * 1000 }; // a 'nobody' answer is re-checked hourly
     return pick;
