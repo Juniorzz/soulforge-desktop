@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.5
+// @version      3.103.6
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.5'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.6'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -5733,6 +5733,9 @@
         cands.push({ name: mix(f).replace(/heal/g, 'healer'), names: f.names, vs: { ...f.vs, depthsFloor: floor, depthsSeason: save.depthsSeason }, f });
       }
     }
+    // your rule (Dec 16, as for dungeons): no ready lineup without the leveling hero (its stand-in may be away on an
+    // expedition, or there's none): the party goes as it is, leveling hero included, and the sims decide if it climbs enough
+    if (!cands.length && curLow) cands.push({ name: 'current party', names: save.heroes.map((h) => h.name), vs: save, cur: true });
     if (!cands.length) { DEPTHS = { at: Date.now(), floor, best: save.depthsBest || 0, cands, cal: 1, need: 0, pick: null, why: 'a hero in the party is leveling' }; return DEPTHS; }
     for (const c of cands.slice(0, 1 + CFG.depthsLineups)) {
       await sim.setSave(c.vs);
