@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.102.4
+// @version      3.103.3
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.102.4'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.3'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -174,6 +174,8 @@
     cmdDelayMs: 150,
     guardMaxFails: 12,      // safety stop: this many game actions failing in a row pauses all automatic work
     guardMaxPerMin: 500,    // safety stop: more game actions than this in one minute = a runaway loop
+    expHours: 8, // expeditions: each run's length (4/8/12/24 h in the game; rewards grow with the hours, so 8 h keeps
+                 // heroes free for fusions often enough and lets the day's tickets cover most runs)
     transferMinGain: 0.002, // transfer: only done if the team improves ≥ ~0.2%
     reforgeDustReserve: 50, // reforge: Tempering Dust that is never spent
     reforgeMaxPerRun: 8,    // at most 8 reforges per round
@@ -308,6 +310,7 @@
     ['swap', 'sfOtim.adv.swap', 'heroes', 'Swap in stronger lineups', 'Uses the strongest party with a healer, and brings in heroes worth leveling', null],
     ['fuse', 'sfOtim.adv.fuse', 'heroes', 'Fuse heroes and pets', "Only at a real team gain. Bond Runes protect fusions at the party's lowest rarity and up", null],
     ['traits', 'sfOtim.adv.traits', 'heroes', 'Use Trait Scrolls', 'Rerolls the weakest trait and keeps the better one. Never spends Souls', null],
+    ['expeditions', 'sfOtim.adv.expeditions', 'heroes', 'Expeditions', "Keeps Bruna's slots busy with bench heroes no plan needs, collects what they bring back and spends Outpost points", null],
     ['upkeep', 'sfOtim.adv.upkeep', 'heroes', 'Books, techniques and trials', 'Skill Books on Immortal+, Technique Tomes, ascension choices and evolution trials', null],
     ['travel', 'sfOtim.adv.travel', 'hunt', 'Auto-travel', "Goes to the next boss once it's beatable; until then hunts the best spot. Takes the party back out of town when it sits there idle", null],
     ['chestFarm', 'sfOtim.adv.chestFarm', 'hunt', 'Hero chests in hunting', 'Spots score XP × hero chests 50/50. Off: XP only, to reach new maps sooner', 'travel'],
@@ -325,7 +328,7 @@
   ];
   const SET_GROUPS = [['gear', 'Gear & forge'], ['heroes', 'Heroes'], ['hunt', 'Hunting & travel'], ['daily', 'Daily content'], ['market', 'Market & Souls'], ['accounts', 'Accounts']];
   // other choices that follow the account too (sliders, roles, the Boss / Adds pick)
-  const SET_EXTRA = ['sfo.soulsDay', 'sfo.upSouls', 'sfo.fragSouls', 'sfo.bmMinGainGold', 'sfo.bmMinGainSouls', 'sfOtim.roles', 'sfo.partyTemplate', 'sfOtim.tacPick'];
+  const SET_EXTRA = ['sfo.soulsDay', 'sfo.upSouls', 'sfo.fragSouls', 'sfo.bmMinGainGold', 'sfo.bmMinGainSouls', 'sfOtim.roles', 'sfo.partyTemplate', 'sfOtim.tacPick', 'sfo.expFocus'];
   const SET_BY = Object.fromEntries(SET.map((r) => [r[0], r]));
   /** A switch's value (every switch is stored explicitly once the settings are set up, see below). */
   const setOn = (id) => !!lsGet(SET_BY[id][1], false);
@@ -681,7 +684,7 @@
       const front = s.unlockedMaps[s.unlockedMaps.length - 1];
       if (!elevMats(front).length) return 'the newest map shows no materials';
       // a map material you hold in bulk that no map is known to give = the game renamed or moved materials
-      const stray = Object.entries(s.materials || {}).filter(([k, n]) => n >= 100 && !ELEV_SKIP.has(k) && !known.has(k) && !/^(runa|pergaminho|tomo|bau|ovo|livro|fragmento_classe|trofeu)/.test(k));
+      const stray = Object.entries(s.materials || {}).filter(([k, n]) => n >= 100 && !ELEV_SKIP.has(k) && !known.has(k) && !/^(runa|pergaminho|tomo|bau|ovo|livro|fragmento_classe|trofeu|bilhete)/.test(k));
       return stray.length ? 'held but unknown: ' + stray.map(([k]) => k).join(', ') : null;
     });
     await t('forge plan', () => { const fp = planForge(s, roles, focus); return Number.isFinite(fp.gain) ? null : 'gain is not a number'; });
@@ -694,6 +697,18 @@
       if (!(Array.isArray(GAME.Ne) && GAME.Ne.length >= 7 && GAME.Ne.every((x) => typeof x === 'string'))) return 'rarity names unreadable';
       const c = GAME.fuseCost(2);
       return typeof GAME.fuseCost === 'function' && Number.isFinite(c) && c > 0 ? null : 'cost unreadable';
+    });
+    // expeditions: the game's preview must read a team's power against the map's recommended power
+    await t('expeditions', () => {
+      const miss = ['expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks'].filter((k) => typeof GAME[k] === 'undefined');
+      if (miss.length) return 'not found: ' + miss.join(', ');
+      if (!Array.isArray(GAME.expTracks) || !GAME.expTracks.includes('safety')) return 'Outpost upgrades unreadable';
+      if (!GAME.expSlots(s)) return null; // not open on this account yet
+      const ms = GAME.expMissions(s), h = (s.roster || [])[0];
+      if (!Array.isArray(ms) || !ms.length) return 'no missions';
+      if (!h) return null;
+      const pv = GAME.expPrev(s, { mapId: ms[0], focus: 'xp', hours: CFG.expHours, heroUids: [h.uid] });
+      return typeof pv === 'string' || (pv && Number.isFinite(pv.power) && Number.isFinite(pv.recommended) && pv.base && Number.isFinite(pv.base.xp)) ? null : 'preview unreadable';
     });
     // the reroll tool reads the game's trait tiers and roll cost; each party hero's odds must add up to one roll
     await t('trait reroll odds', () => {
@@ -963,6 +978,12 @@
     opt(/label:([\w$]+)\[r\.speciesId\]\?\.name\?\?`pet`/g, 'pet species', (m) => { names.SPECIES = m[1]; });
     // what a pet gives at a rarity (farm bonuses; combat from Legendary)
     opt(/function ([\w$]+)\(e,t\)\{let n=[\w$]+\[e\],r=\{\};if\(!n\)return r;for\(let\[e,i\]of Object\.entries\(n\.util\)\)/g, 'pet bonuses', (m) => { names.petStats = m[1]; });
+    // Expeditions (Dec 18): the game's own preview (power vs the recommended power, odds, rewards), slots, open
+    // missions, and the Outpost's unspent points and upgrade tracks
+    opt(/function ([\w$]+)\(e,t\)\{if\(![\w$]+\(e\)\)return`Vença o Boss do mapa 5 para abrir as expedições`;/g, 'expedition preview', (m) => { names.expPrev = m[1]; });
+    opt(/function ([\w$]+)\(e\)\{let t=[\w$]+\.filter\(t=>[\w$]+\(e,t\)\)\.length;return t\?t\+ \+!!e\.vip:0\}/g, 'expedition slots', (m) => { names.expSlots = m[1]; });
+    opt(/([\w$]+)=e=>[\w$]+\(e\)\?[\w$]+\.filter\(\(t,n\)=>[\w$]+\(e,n\)\):\[\]/g, 'expedition missions', (m) => { names.expMissions = m[1]; });
+    opt(/([\w$]+)=e=>\{let t=e\.expeditions;return t\?Math\.max\(0,t\.postLevel-([\w$]+)\.reduce/g, 'outpost points', (m) => { names.expPts = m[1]; names.expTracks = m[2]; });
     const mReq = pick(/function ([\w$]+)\(e,t\)\{let n=([\w$]+)\[t\.defId\];return n\?e\.baseLevel<n\.reqLevel/g, 'item requirements');
     names.req = mReq[1]; names.B = mReq[2];
 
@@ -1008,7 +1029,7 @@
       normTac: names.normTac ? ev(names.normTac) : null,
     };
     // optional growth hooks (each one can be missing after a game update; its feature then just hides)
-    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'traitTiers', 'traitCost', 'seedCost']) {
+    for (const k of ['tr', 'fuseHero', 'fusePity', 'fusePet', 'fuseCost', 'xferResult', 'xferCheck', 'xferCost', 'inherit', 'traitsOf', 'inheritMax', 'TRAITS', 'heroPartners', 'petPartners', 'SPECIES', 'petStats', 'traitTiers', 'traitCost', 'seedCost', 'expPrev', 'expSlots', 'expMissions', 'expPts', 'expTracks']) {
       if (names[k]) { try { GAME[k] = ev(names[k]); } catch (e) { console.warn('[Optimizer] hook', k, e.message); } }
     }
     log('formulas loaded', src, names);
@@ -2163,7 +2184,8 @@
     // Wearers: the party, the reserve heroes still useful on the next maps, and every hero who has ever played in the
     // party (their best piece per slot stays, so they come back geared: that piece or a better one)
     const useful = usesKeep(), ever = everParty();
-    const wearers = [...save.heroes, ...(save.roster || []).filter((h) => useful.has(h.uid) || ever.has(h.uid))];
+    // (heroes away on an expedition too: their kept piece waits for them)
+    const wearers = [...save.heroes, ...[...(save.roster || []), ...awayHeroes(save)].filter((h) => useful.has(h.uid) || ever.has(h.uid))];
     const slotOf = (x) => (B[x.defId] || {}).slot, clsOf = (x) => (B[x.defId] || {}).classId;
     const worn = [...save.heroes.flatMap((h) => SLOTS.map((sl) => h.equipment[sl]).filter(Boolean)), ...items.filter((x) => keep.has(x.uid))];
     // a reserve hero (bare slots) needs only the single best piece per slot of their class: rarest, then newest tier,
@@ -3299,7 +3321,7 @@
     for (const [g, name] of SET_GROUPS) {
       const rows = SET.filter((r) => r[2] === g), top = rows.filter((r) => !r[5]), n = rows.filter((r) => setOn(r[0]) && (!r[5] || setLive(r[5]))).length;
       h += `<details class="grp" data-grp="${g}"${open === g ? ' open' : ''}><summary><b>${esc(name)}</b><span class="cnt${n ? ' on' : ''}">${n ? `${n} of ${rows.length} on` : 'off'}</span><span class="chev">${ic('chevronDown')}</span></summary><div class="body">`
-        + top.map((r) => autoRow(r, 0) + autoKids(r[0], 0) + (r[0] === 'market' && setOn('market') ? soulsBody() : '') + (r[0] === 'mailSwap' && setOn('mailSwap') && SWAP_INFO ? `<p class="muted small sub">${esc(SWAP_INFO)}</p>` : '')).join('')
+        + top.map((r) => autoRow(r, 0) + autoKids(r[0], 0) + (r[0] === 'market' && setOn('market') ? soulsBody() : '') + (r[0] === 'expeditions' && setOn('expeditions') ? expBody() : '') + (r[0] === 'mailSwap' && setOn('mailSwap') && SWAP_INFO ? `<p class="muted small sub">${esc(SWAP_INFO)}</p>` : '')).join('')
         + '</div></details>';
     }
     const cs = CLOUD_STATE === 'synced' ? 'Saved online: these settings follow this account to every PC.' : CLOUD_STATE === 'offline' ? "Saved on this PC (the online copy couldn't be reached; it retries every hour)." : 'Saved on this PC; the online copy syncs shortly.';
@@ -3353,7 +3375,7 @@
         + (rep || ql.length ? `<div class="card"><div class="ch"><b>Today</b>${rep ? `<span title="Team strength: the optimizer's score of the party. +100% = twice as strong.">last ${Math.round(rep.hrs)} h</span>` : ''}</div><dl class="kv">`
           + (rep ? `<dt>Gold</dt><dd class="${rep.gold >= 0 ? 'up' : 'down'}">${rep.gold >= 0 ? '+' : ''}${rep.gold.toLocaleString('en-US')}</dd><dt>Levels</dt><dd>${rep.lv >= 0 ? '+' : ''}${rep.lv}</dd>` : '')
           + (ql.length ? `<dt>Daily quests</dt><dd title="${esc(ql.map((q) => `${q.done ? '✓' : '○'} ${q.title} ${q.have}/${q.target}`).join('\n'))}">${ql.filter((q) => q.done).length} of ${ql.length} done${on && !ql.find((q) => q.id === on.id && q.done) ? ` · <span class="up">on it</span>` : ''}</dd>` : '')
-          + `<dt>Switches</dt><dd>${SET.filter((r) => !r[5]).length - offN} of ${SET.filter((r) => !r[5]).length} on</dd></dl></div>` : '')
+          + expLine(save) + `<dt>Switches</dt><dd>${SET.filter((r) => !r[5]).length - offN} of ${SET.filter((r) => !r[5]).length} on</dd></dl></div>` : '')
         + (FORGE_LOG.length ? `<div class="card log"><div class="ch"><b>Recent activity</b></div>${FORGE_LOG.slice(0, Math.max(2, PER - 2)).map((l) => `<div title="${esc(l)}">${esc(l)}</div>`).join('')}</div>` : ''));
     }
     // ---- Automation
@@ -3451,6 +3473,7 @@
       PARTY = null; ADV_PARTY_SIG = ''; FUTURE = null; render(); // the next check plans with the new roles
     }));
     box.querySelectorAll('[data-hv]').forEach((b) => { b.onclick = () => { lsSet('sfo.heroView', b.dataset.hv); render(); fitPanel(); }; });
+    box.querySelectorAll('[data-expf]').forEach((b) => { b.onclick = () => { settingSet('sfo.expFocus', b.dataset.expf); render(); fitPanel(); }; });
     box.querySelectorAll('[data-wv]').forEach((b) => { b.onclick = () => { lsSet('sfo.worldView', b.dataset.wv); render(); fitPanel(); }; });
     if (tab === 'heroes' && heroV === 'party') renderParty();
     if (tab === 'market') { renderBm(); renderSell(); }
@@ -5859,10 +5882,157 @@
       try { const m = await autoSell(say); if (m) parts.push(m); } catch (e) { parts.push('Selling skipped: ' + gameMsg(e.message)); }
     }
     // everything else a dedicated player does each day
-    for (const [name, fn, sw] of [['Ladder fusion', ladderFuse, 'fuse'], ['Pets', petCare, 'fuse'], ['Combat setup', combatTune, 'tune'], ['Workshop', workshop, 'workshop'], ['Ascension choice', ascendPicks, 'upkeep'], ['Skill books', skillBooks, 'upkeep'], ['Technique', technique, 'upkeep'], ['Evolution trial', trials, 'upkeep']]) {
+    for (const [name, fn, sw] of [['Ladder fusion', ladderFuse, 'fuse'], ['Pets', petCare, 'fuse'], ['Expeditions', expRun, 'expeditions'], ['Combat setup', combatTune, 'tune'], ['Workshop', workshop, 'workshop'], ['Ascension choice', ascendPicks, 'upkeep'], ['Skill books', skillBooks, 'upkeep'], ['Technique', technique, 'upkeep'], ['Evolution trial', trials, 'upkeep']]) {
       if (!setOn(sw)) continue;
       try { await fn(parts, say); } catch (e) { log(name, e); parts.push(`${name} skipped: ${gameMsg(e.message)}`); }
     }
+  }
+
+  // ------------------------------------------------------------ expeditions
+  // Bruna, the Scout (Dec 18 update): 1-3 bench heroes go to a beaten map for some hours and come back with XP (always:
+  // full with the Hero training focus, 5% otherwise) plus gold or loot. The game's own preview decides everything here:
+  // a team goes only where its power reaches the map's recommended power (a sure success), to the map that pays most.
+  // Heroes a plan needs stay home: the next party swap, trait carriers, heroes listed for sale, and the 3 spares of
+  // each party hero's rarity a fusion of that hero would use (ladder fusions run before this in a check, so what's
+  // left of the bench isn't fusable now). Bench heroes can't be equipped (the game equips party heroes only): they go
+  // with what they wear. Finished runs are collected (their slot stays taken until then); chests and eggs only land in
+  // your stock, unopened.
+  function awayHeroes(s) { return ((s && s.expeditions && s.expeditions.runs) || []).flatMap((r) => r.heroes || []); }
+  const EXP_FOCUS = { xp: 'Hero training', gold: 'Gold', loot: 'Loot' };
+  const expFocus = () => (EXP_FOCUS[lsGet('sfo.expFocus', 'xp')] ? lsGet('sfo.expFocus', 'xp') : 'xp');
+  const EXP_TICKET = /^bilhete_expedicao_([1-4])_([1-6])$/, TICKET_PCT = [0, 25, 40, 60, 75, 90, 100];
+  const TICKET_FUSE_GOLD = (region, rarity) => [0, 1e5, 4e5, 16e5, 6e6, 2e7][rarity] * [1, 3, 8, 20][region - 1];
+  const expReady = () => !!(GAME && GAME.expPrev && GAME.expSlots && GAME.expMissions);
+  const expRuns = (s) => (s && s.expeditions && s.expeditions.runs) || [];
+  function expDue(s) {
+    if (!expReady() || !GAME.expSlots(s)) return false;
+    if (expRuns(s).some((r) => r.result)) return true;
+    if (GAME.expPts && GAME.expPts(s) > 0 && Date.now() > advCfg('expPostNext', 0)) return true;
+    return expRuns(s).length < GAME.expSlots(s) && Date.now() > advCfg('expNext', 0);
+  }
+  const expTickets = (s) => Object.entries(s.materials || {}).map(([id, n]) => { const m = EXP_TICKET.exec(id); return m && n > 0 ? { id, n, region: +m[1], rarity: +m[2] } : null; }).filter(Boolean);
+  async function expRun(parts, say, dry) { // dry: only lists the teams it would send (tests)
+    if ((!dry && !setOn('expeditions')) || !expReady()) return;
+    let s = liveSave(); if (!s) return;
+    const slots = GAME.expSlots(s); if (!slots) return;
+    // 1) finished runs: collect (the heroes and their XP are already back; gold, materials, items, chests and eggs wait)
+    for (const run of dry ? [] : expRuns(s).filter((r) => r.result)) {
+      const res = clone(run.result);
+      say('Collecting an expedition…');
+      const r = await sendCmd({ type: 'expCollect', id: run.id });
+      if (r.error) { parts.push('Expedition not collected: ' + gameMsg(r.error)); continue; }
+      const mats = Object.values(res.materials || {}).reduce((a, n) => a + n, 0);
+      const bits = [res.xp ? `+${res.xp.toLocaleString('en-US')} XP each` : '', res.gold ? `+${res.gold.toLocaleString('en-US')} gold` : '',
+        (res.items || []).length ? `${res.items.length} item${res.items.length === 1 ? '' : 's'}` : '', mats ? `${mats} material${mats === 1 ? '' : 's'}` : '',
+        res.chests ? `+${res.chests} hero chest${res.chests === 1 ? '' : 's'}` : '', res.eggs ? `+${res.eggs} pet egg${res.eggs === 1 ? '' : 's'}` : ''].filter(Boolean);
+      const waits = expRuns(liveSave()).some((x) => x.id === run.id);
+      parts.push(`Expedition ${res.win ? 'back' : 'failed'} from ${mapName(run.mapId)}: ${bits.join(', ') || 'nothing'}${waits ? ' (the bag is full: the rest waits at Bruna)' : ''}`);
+    }
+    // 2) Outpost points: safety first (lower recommended power: harder, richer maps for the same team), then speed
+    // (every reward sooner), then the focus, luck and the rest
+    if (!dry && GAME.expPts && GAME.expTracks && GAME.expPts(liveSave()) > 0) {
+      const order = ['safety', 'speed', expFocus(), 'luck', ...GAME.expTracks].filter((t, i, a) => GAME.expTracks.includes(t) && a.indexOf(t) === i);
+      const got = {};
+      for (let k = 0; k < 60 && GAME.expPts(liveSave()) > 0; k++) {
+        const post = (liveSave().expeditions || {}).post || {}, tr = order.find((t) => (post[t] || 0) < 10);
+        if (!tr) break;
+        const r = await sendCmd({ type: 'postSpend', track: tr });
+        if (r.error) { advSet('expPostNext', Date.now() + 6 * 3600e3); break; }
+        got[tr] = (got[tr] || 0) + 1;
+      }
+      if (Object.keys(got).length) parts.push('Outpost upgrades: ' + Object.entries(got).map(([t, n]) => `${t} +${n}`).join(', '));
+    }
+    // 3) free slots: send teams
+    s = liveSave();
+    let free = slots - expRuns(s).length;
+    const focus = expFocus(), H = CFG.expHours;
+    if (free > 0) {
+      const party = new Set(s.heroes.map((h) => h.uid)), carry = carrySet(), forSale = new Set(lsGet('sfo.bmHeroOurs', []).map((e) => e.uid));
+      const next = new Set(PARTY && PARTY.finals && PARTY.finals[1] ? (PARTY.finals[1].inc || []).map((h) => h.uid) : []);
+      const home = new Set();
+      for (const ph of s.heroes) {
+        if (ph.rarity >= 6) continue;
+        (s.roster || []).filter((h) => h.rarity === ph.rarity && !home.has(h.uid) && !carry.has(h.uid)).sort((a, b) => a.baseLevel - b.baseLevel || a.uid - b.uid).slice(0, 3).forEach((h) => home.add(h.uid));
+      }
+      // Hero training: heroes the party planner wants leveled first, then your tank/healer backups, then the rarest and
+      // highest level. Gold / Loot: the strongest (highest level) first, to reach the richest maps
+      const wanted = new Set(PARTY ? PARTY.finals.flatMap((f) => f.inc || []).map((h) => h.uid) : []), guards = new Set(roleGuards());
+      const pri = (h) => (focus === 'xp' ? [wanted.has(h.uid) ? 1 : 0, guards.has(h.uid) ? 1 : 0, h.rarity, h.baseLevel] : [h.baseLevel, h.rarity]);
+      let cands = (s.roster || []).filter((h) => !party.has(h.uid) && !carry.has(h.uid) && !forSale.has(h.uid) && !next.has(h.uid) && !home.has(h.uid));
+      cands.sort((a, b) => { const p = pri(a), q = pri(b); for (let i = 0; i < p.length; i++) if (p[i] !== q[i]) return q[i] - p[i]; return a.uid - b.uid; });
+      const missions = GAME.expMissions(s) || [], sent = [];
+      // the best sure map for a team (per hero for Hero training, per team for Gold / Loot)
+      const bestMap = (uids) => {
+        let best = null;
+        for (const mapId of missions) {
+          let pv; try { pv = GAME.expPrev(liveSave(), { mapId, focus, hours: H, heroUids: uids }); } catch (_) { continue; }
+          if (!pv || typeof pv === 'string' || !(pv.r >= 1)) continue; // only a sure success
+          const b = pv.base || {}, v = (focus === 'xp' ? b.xp : focus === 'gold' ? b.gold : pv.level) * pv.winShare * (pv.mul ? pv.mul.mul : 1);
+          if (Number.isFinite(v) && (!best || v > best.v)) best = { mapId, pv, v };
+        }
+        return best;
+      };
+      const picks = [];
+      while (picks.length < free && cands.length) {
+        // a team per lead hero (the first six in line and the three highest levels): the two closest to its level (a team's map is capped by its
+        // lowest level), one, or alone. The richest team goes first (Hero training: XP × heroes), and so on per slot
+        let pick = null;
+        const leads = [...new Set([...cands.slice(0, 6), ...cands.slice().sort((x, y) => y.baseLevel - x.baseLevel).slice(0, 3)])]; // + the 3 highest levels
+        for (const a of leads) {
+          const near = cands.filter((x) => x !== a).sort((x, y) => Math.abs(x.baseLevel - a.baseLevel) - Math.abs(y.baseLevel - a.baseLevel) || y.baseLevel - x.baseLevel);
+          for (const team of [[a, ...near.slice(0, 2)], [a, ...near.slice(0, 1)], [a]]) {
+            const b = bestMap(team.map((h) => h.uid)); if (!b) continue;
+            const score = focus === 'xp' ? b.v * team.length : b.v;
+            if (!pick || score > pick.score) pick = { team, best: b, score };
+          }
+        }
+        if (!pick) break; // the rest is too weak for every open map: they stay home
+        picks.push(pick);
+        cands = cands.filter((h) => !pick.team.some((x) => x.uid === h.uid));
+      }
+      // tickets go to the richest runs only: a run worth less than half the best one (this pass, or the best of the
+      // last day while that team is out) goes without, and the ticket waits for a richer run
+      const top = Math.max(0, ...picks.map((x) => x.score)), mem = advCfg('expBest', null);
+      const bar = 0.5 * Math.max(top, mem && Date.now() - mem.t < 24 * 3600e3 ? mem.v : 0);
+      if (top > 0 && !dry && (!mem || top >= mem.v || Date.now() - mem.t >= 24 * 3600e3)) advSet('expBest', { v: top, t: Date.now() });
+      for (const pick of picks.sort((x, y) => y.score - x.score)) {
+        const team = pick.team, uids = team.map((h) => h.uid), best = pick.best;
+        // the ticket: the biggest bonus this map takes (its own region or a later one), from the earliest region
+        const idx = Math.max(0, Math.round((best.pv.level - 3) / 5)), reg = Math.max(1, Math.min(4, Math.floor(idx / 5) + 1));
+        const tk = pick.score >= bar ? expTickets(liveSave()).filter((t) => t.region >= reg).sort((a, b) => b.rarity - a.rarity || a.region - b.region)[0] : null;
+        const r = dry ? {} : await sendCmd({ type: 'expSend', mapId: best.mapId, focus, hours: H, heroUids: uids, ...(tk ? { ticket: tk.id } : {}) });
+        if (r.error) { parts.push('Expedition not sent: ' + gameMsg(r.error)); break; }
+        sent.push(`${team.map((h) => h.name).join(', ')} → ${mapName(best.mapId)}${tk ? ` (ticket +${TICKET_PCT[tk.rarity]}%)` : ''}${dry ? ` [L${team.map((h) => h.baseLevel).join('/')}, map Lv ${best.pv.level}, ${Math.round(best.v).toLocaleString('en-US')} ${focus === 'xp' ? 'XP each' : focus}, power ${best.pv.power}/${best.pv.recommended}]` : ''}`);
+        free--;
+      }
+      if (sent.length) parts.push(`Expeditions (${EXP_FOCUS[focus]}, ${H} h): ${sent.join('; ')}`);
+      if (free > 0 && !dry) advSet('expNext', Date.now() + 30 * 60000); // nobody left to send: look again in 30 min
+    }
+    // 4) tickets beyond what two days of runs can use: three of a kind fuse into one of the next rarity. Using all three
+    // always gives more bonus in total than the fused one, so only a surplus fuses
+    const cap = slots * Math.ceil(48 / H);
+    for (let k = 0; k < (dry ? 0 : 10); k++) {
+      const tks = expTickets(liveSave()), total = tks.reduce((a, t) => a + t.n, 0);
+      if (total <= cap) break;
+      const f = tks.filter((t) => t.n >= 3 && t.rarity < 6).sort((a, b) => a.rarity - b.rarity || a.region - b.region)[0];
+      if (!f || liveSave().gold - TICKET_FUSE_GOLD(f.region, f.rarity) < CFG.forgeReserve) break;
+      const r = await sendCmd({ type: 'ticketFuse', id: f.id });
+      if (r.error) break;
+      parts.push(`Expedition tickets: 3 fused into one of the next rarity (more than ${cap} on hand)`);
+    }
+  }
+  /** Home's one-line expedition status. */
+  function expLine(s) {
+    if (!setOn('expeditions') || !expReady()) return '';
+    const n = GAME.expSlots(s); if (!n) return '<dt>Expeditions</dt><dd class="muted">open after the map 5 Boss</dd>';
+    const runs = expRuns(s), out = runs.filter((r) => !r.result), soon = out.length ? Math.min(...out.map((r) => r.endAt)) : 0;
+    const mins = soon ? Math.max(0, Math.round((soon - Date.now()) / 60000)) : 0;
+    return `<dt>Expeditions</dt><dd>${out.length} of ${n} out${soon ? ` · next back in ${mins >= 60 ? Math.floor(mins / 60) + ' h ' : ''}${mins % 60} min` : ''}</dd>`;
+  }
+  function expBody() {
+    const f = expFocus();
+    return `<div class="sub"><div class="seg">${Object.entries(EXP_FOCUS).map(([k, l]) => `<button data-expf="${k}" class="${f === k ? 'on' : ''}" aria-pressed="${f === k}">${l}</button>`).join('')}</div>`
+      + `<div class="muted small">${f === 'xp' ? 'Each hero gets the full XP. Heroes the party planner wants leveled go first.' : f === 'gold' ? 'Gold from the map; the heroes still get 5% of the XP.' : "Items and the map's materials, and a small chance of a hero chest or pet egg."} Runs of ${CFG.expHours} h, only where the team's power is enough to succeed for sure.</div></div>`;
   }
 
   const WHEEL_PRIZE = { dust: 'Temper Dust', stones: 'Ascension Stones', egg: 'Pet Egg', skillBook: 'Skill Book', ore: 'Temper Ore', traitSeed: 'Trait Seed', rune: 'Bond Rune', chest: 'Hero Chest', traitScroll: 'Trait Scroll', tome: 'Technique Tome', chestPlus: 'Reinforced Chest', eggPlus: 'Reinforced Egg' };
@@ -6456,7 +6626,7 @@
     lsSet(SEEN_KEY, m);
     // every hero who has ever played in the party (never expires; heroes no longer owned drop out): the cleanup keeps
     // their best gear ready for when they come back (your call, Dec 14)
-    const own = new Set([...s.heroes, ...(s.roster || [])].map((h) => h.uid));
+    const own = new Set([...s.heroes, ...(s.roster || []), ...awayHeroes(s)].map((h) => h.uid)); // on an expedition = still yours
     const ever = new Set(lsGet(EVER_KEY, []).filter((u) => own.has(u)));
     for (const k of Object.keys(m)) if (own.has(+k)) ever.add(+k);
     for (const k of (lsGet('sfOtim.undo', null) || {}).party || []) if (own.has(k)) ever.add(k); // the lineup a swap replaced
@@ -8343,6 +8513,13 @@
         setTimeout(() => location.reload(), 1500);
       }
     }
+    // expeditions between checks: a finished run is collected and its slot refilled within a minute or so (light: the
+    // game's preview only, with the last plans)
+    if (setOn('expeditions') && !BUSY && !ADV_RUNNING && !PUSH_BUSY && expDue(s)) {
+      BUSY = true; window.__sfoWork = true;
+      const parts = [];
+      expRun(parts, () => {}).catch((e) => log('expeditions', e)).finally(() => { BUSY = false; window.__sfoWork = false; parts.forEach((p) => forgeLogAdd(p)); });
+    }
     const now = Date.now();
     const changed = advSig(s) !== ADV_LAST_SIG;
     const due = now - Math.max(ADV_LAST_RUN, advCfg('lastRun', 0)) > CFG.advFullEverySec * 1000;
@@ -8548,7 +8725,7 @@
       const base = clone(s); base.dungeon = null; base.heroes.forEach((x) => { delete x.traitOffer; });
       const ta = performance.now(); const old = []; for (const o of odds) { const sv = clone(base); sv.heroes.find((x) => x.uid === uid).traits[slot] = clone(o.t); await sim.setSave(sv); old.push((await sim.farmMany([opt], sd, CFG.farmSeconds))[0]); }
       const tb = performance.now(); await sim.setSave(base); const nw = await sim.farmMany(odds.map((o) => { const tr = clone(h.traits); tr[slot] = clone(o.t); return { ...opt, mods: { traits: { [uid]: tr } } }; }), sd, CFG.farmSeconds); const tc = performance.now();
-      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), seedMedian: (...a) => seedMedian(...a), legRaw: (...a) => legRaw(...a), rawOk: (...a) => rawOk(...a), partyMin: (...a) => partyMin(...a), autoLineup: (...a) => autoLineup(...a),
+      return { oldMs: Math.round(tb - ta), newMs: Math.round(tc - tb), same: odds.every((o, i) => JSON.stringify(old[i]) === JSON.stringify(nw[i])), rows: odds.map((o, i) => [traitName(o.t), old[i].xp, nw[i].xp, old[i].kills, nw[i].kills]) }; }, traitOdds: (uid, slot) => { const h = liveSave().heroes.find((x) => x.uid === uid); return h && traitOdds(h, slot || 0); }, traitLab: (uid, slot) => traitLabRun(uid, slot || 0, () => {}), traitLabRows: () => { const L = traitLabRows(); return L && { top: L.top.map((r) => [traitName(r.t), +(r.g * 100).toFixed(1), +(r.p * 100).toFixed(2), r.full]), pHit: L.pHit, cost: L.cost, n: L.rows.length }; }, heroListOnce: (n, p, f) => heroListOnce(n, p, f), heroSales: () => lsGet('sfo.bmHeroOurs', []), fragPartners: () => FRAG_PARTNERS, fragName: (id) => fragName(id), dgLeft: () => dgLeft(), petRank: (launch) => { const k = 'sfOtim.adv.chestFarm', was = localStorage.getItem(k); try { if (launch != null) localStorage.setItem(k, JSON.stringify(!launch)); return (liveSave().pets || []).map((p) => [petName(p), p.rarity, +petOne(p).toFixed(3)]).sort((x, y) => y[2] - x[2]).slice(0, 8); } finally { if (was == null) localStorage.removeItem(k); else localStorage.setItem(k, was); } }, dgKey: () => dgKey(liveSave()), bm:() => BM && { at: BM.at, seen: BM.seen, none: BM.none || null, list: BM.list.map((x) => ({ item: String(itemName(x.o.item)).replace(/<[^>]+>/g, ''), hero: x.hero, slot: x.slot, gain: +(x.gain * 100).toFixed(1), price: x.o.price, cur: x.o.currency })) }, bmScan: () => bmScan(false), wbTickets: () => wbTickets(liveSave()), allOffers: () => bmOffers(), G: () => GAME, st: () => store().getState(), notify: (m) => notify(m), tuneDry: (say) => simTurn(() => combatTuneNow(liveSave().lastHuntMap, say || (() => {}))), combatTune, tw: () => ({ input: USER_INPUT_AT, since: TOWN_SINCE, fixing: TOWN_FIXING, busy: BUSY, adv: ADV_RUNNING, tac: TAC_BUSY, inTown: inTown(), paused: autoPaused(), started: STARTED_AT }), levelSpot: () => { LEVEL_SPOT = null; return levelSpot(() => {}); },  workshop: (p, dry) => workshop(p || [], () => {}, dry), itemGains: (s, it) => itemGains(s, it), books: () => simTurn(() => bookPlanNow(() => {})), heroUses: (s) => heroUses(s || (() => {})), expDry: async () => { const p = []; await expRun(p, () => {}, true); return p; }, uses: () => USES, planGrow: (sv) => planGrow(sv), send: (c) => sendCmd(c), guard: () => ({ ...GUARD, why: pausedWhy() }), chores: (...a) => chores(...a), ensureCamp: () => ensureCamp(), leaveCamp: () => leaveCamp(), bmOpen: () => bmOpen(), bmClose: (f) => bmClose(f), gameMsg: (m) => gameMsg(m), futurePick: (...a) => futurePick(...a), seedMedian: (...a) => seedMedian(...a), legRaw: (...a) => legRaw(...a), rawOk: (...a) => rawOk(...a), partyMin: (...a) => partyMin(...a), autoLineup: (...a) => autoLineup(...a),
     planTravel, planDungeons, planGrow, advisorCycle, reportDay, reportSnap, priceRecord, undoAvail, teamValue, advSig, renderAdv,
     get ADV() { return { TRAVEL, DGN, GROW }; }, partyPlan: () => PARTY, planParty, loadSim, liveSave,  notify, planClean: () => planClean(liveSave(), loadRoles()), transferDeep: () => planTransferDeep(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planForgeOn: (sv, ref) => planForge(sv, loadRoles(), lsGet(LS.focus, 'caca'), ref), planTransfer: () => planTransfer(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), planTransferShallow: () => planTransferShallow(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), optimize, optimizeSkills, teamScore, roleOf, game: () => GAME, forgeTick, selfTest, gearTarget, forgeLog: () => lsGet('sfOtim.forgeLog', []), runOptimize, planForge: () => planForge(liveSave(), loadRoles(), lsGet(LS.focus, 'caca')), loadGame, CFG };
 })();

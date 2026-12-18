@@ -144,6 +144,23 @@ Game messages show in English, through the game's own dictionary.
   - This check runs only when your heroes change, and takes about half a minute.
   - Fusions that still lack partners no longer hold heroes back from other uses.
 
+### Expeditions (3.103)
+
+The **Expeditions** switch (Automation, Heroes) keeps Bruna's slots busy with bench heroes:
+- **Who goes:** bench heroes no plan needs. Staying home: the heroes the party planner is about to bring in, trait
+  carriers, heroes listed for sale, and the 3 spares of each party hero's rarity that its fusion would use. A fusion
+  that needs a hero who is out waits for that hero, one run (8 h) at most.
+- **Where:** the game's own preview scores each team on every open map. A team goes only where its power reaches
+  the map's recommended power, so it can't fail, and to the map that pays most. Teams are heroes close in level,
+  because a team's map is capped by its lowest level.
+- **Focus:** Hero training (the default: each hero gets the full XP, and heroes the planner wants leveled go first),
+  Gold, or Loot.
+- **Tickets** go only to the richest runs. Three of a kind are fused only when there are more than two days of runs
+  can use, because three tickets used one by one give more bonus than the fused one.
+- **Outpost points:** safety first (harder maps for the same team), then speed, then the focus, then luck.
+- Finished runs are collected so the slot frees up. Chests and eggs only land in your stock, unopened.
+- Bench heroes can't be equipped (the game equips party heroes only), so they go with the gear they wear.
+
 ### Faster party checks (3.81)
 
 - **Measured:** each check scores every possible party per map (about 4,300 on a 33-hero account) on the game page's thread, about 130 ms each; two thirds of that is the game's own hero-stats function. Caching that function was measured and rejected: only 15.5% of its inputs repeat, and the lookup cost more than it saved.
