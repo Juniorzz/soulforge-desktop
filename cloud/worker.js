@@ -6,6 +6,10 @@
 // the name alone. The listing shown to the creator comes from each key's small metadata (one KV list call).
 //
 // Variables (Settings → Variables and Secrets): CREATOR_HASH = SHA-256 hex of the creator key (only the hash is here).
+//
+// Network code: accounts playing from the same internet connection get the same code, so the creator can see them
+// together. It is a salted one-way hash of the connection's IP address (IPv6: its /64 network), cut to 12 characters:
+// the IP itself is never stored and can't be recovered from the code.
 
 const ORIGINS = ['https://jogar.soulforgeidle.com', 'https://play.soulforgeidle.com', 'https://soulforgeidle.com'];
 const MAX_BODY = 16384;
@@ -23,6 +27,12 @@ const cors = (req) => {
 const json = (req, body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...cors(req) } });
 const hex = async (s) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, '0')).join('');
 const short = (v, n) => String(v == null ? '' : v).slice(0, n);
+const netCode = async (req, env) => {
+  let ip = req.headers.get('CF-Connecting-IP') || '';
+  if (ip.includes(':')) ip = ip.split(':').slice(0, 4).join(':'); // IPv6: a home's devices share the first 64 bits
+  return ip ? (await hex('sf-net|' + (env.CREATOR_HASH || '') + '|' + ip)).slice(0, 12) : '';
+};
+const SEEN_EVERY = 3 * 3600e3; // a read refreshes "last seen" at most this often (KV writes are limited per day)
 
 export default {
   async fetch(req, env) {
@@ -49,7 +59,13 @@ export default {
     if (!m) return json(req, { error: 'not found' }, 404);
     const k = 'a:' + m[1];
     if (req.method === 'GET') {
-      const v = await env.SF.get(k, 'json');
+      const { value, metadata } = await env.SF.getWithMetadata(k, 'text');
+      const v = value ? JSON.parse(value) : null;
+      // the hourly read keeps the network code and "last seen" current without a write every hour
+      if (v && metadata) {
+        const net = await netCode(req, env), now = Date.now();
+        if (metadata.i !== net || now - (metadata.s || 0) > SEEN_EVERY) await env.SF.put(k, value, { metadata: { ...metadata, i: net, s: now } });
+      }
       return json(req, v ? { cfg: v.cfg || null, at: v.at || 0 } : { cfg: null, at: 0 });
     }
     if (req.method === 'PUT') {
@@ -69,8 +85,9 @@ export default {
         at: newer ? +b.at || now : old.at || 0,
         first: old.first || now,
         pcs: pcs.slice(-20),
+        mc: /^[0-9a-f]{24}$/.test(b.mc || '') ? b.mc : old.mc || '', // the app's per-PC id (all accounts on that PC share it)
       };
-      const meta = { n: short(b.name, 32), o: short(b.opt, 16), a: short(b.app, 16), s: now, f: v.first, p: v.pcs.length };
+      const meta = { n: short(b.name, 32), o: short(b.opt, 16), a: short(b.app, 16), s: now, f: v.first, p: v.pcs.length, i: await netCode(req, env), m: /^[0-9a-f]{24}$/.test(b.mc || '') ? b.mc : old.mc || '' };
       await env.SF.put(k, JSON.stringify(v), { metadata: meta });
       return json(req, { ok: true, cfg: v.cfg, at: v.at });
     }

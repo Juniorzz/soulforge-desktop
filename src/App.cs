@@ -134,6 +134,31 @@ namespace SoulForgeDesktop
         // Outside AppData on purpose: Windows redirects AppData writes of apps started from packaged apps (e.g. launched
         // from inside another app) into that app's private copy, so a shortcut and such a launch saw different logins.
         static readonly string RootData = InitRoot();
+        // One random id per PC, shared by every account on it (each account's browser profile is separate, so the
+        // optimizer can't make one itself). It is only a random code: nothing about the PC is in it. The optimizer
+        // sends it with the account's settings, so the app's creator can count accounts per PC.
+        static string machineId;
+        public static string MachineId()
+        {
+            if (machineId != null) return machineId;
+            string f = Path.Combine(RootData, "machine.id");
+            for (int i = 0; i < 3 && machineId == null; i++)
+            {
+                try
+                {
+                    string t = File.Exists(f) ? File.ReadAllText(f).Trim() : "";
+                    if (Regex.IsMatch(t, "^[0-9a-f]{24}$")) { machineId = t; break; }
+                    var b = new byte[12];
+                    using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider()) rng.GetBytes(b);
+                    string id = BitConverter.ToString(b).Replace("-", "").ToLowerInvariant();
+                    using (var w = new FileStream(f, FileMode.CreateNew, FileAccess.Write)) { var d = Encoding.ASCII.GetBytes(id); w.Write(d, 0, d.Length); }
+                    machineId = id;
+                }
+                catch (IOException) { Thread.Sleep(100); } // another account wrote it first: read theirs
+                catch { break; }
+            }
+            return machineId ?? "";
+        }
         static string InitRoot()
         {
             string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".soulforge-desktop");
@@ -633,6 +658,7 @@ namespace SoulForgeDesktop
                 // which must NOT get the optimizer again. Runs at DOMContentLoaded, like Tampermonkey's document-idle.
                 string wrapped =
                     "(function(){if(window.top!==window||location.hostname!=='jogar.soulforgeidle.com')return;" +
+                    "window.__sfdMachine='" + Program.MachineId() + "';" +
                     "var run=function(){try{\n" + user + "\n}catch(e){try{window.chrome.webview.postMessage(JSON.stringify({fatal:String(e)}))}catch(_){}}};" +
                     "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run,{once:true});else run();})();";
                 scriptId = await c.AddScriptToExecuteOnDocumentCreatedAsync(wrapped);

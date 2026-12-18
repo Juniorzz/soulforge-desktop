@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.6
+// @version      3.103.9
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.6'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.9'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -396,14 +396,16 @@
         if (j && j.cfg && (+j.at || 0) > at) {
           for (const [k, v] of Object.entries(j.cfg)) if (SET_KEYS.has(k)) lsSet(k, v);
           lsSet('sfo.settingsAt', +j.at);
-          CLOUD_STATE = 'synced';
           try { setBtn(); if (box.style.display !== 'none') render(); } catch (_) { /* panel not built yet */ }
-          if (Date.now() - (+lsGet('sfo.cloudAt', 0) || 0) < 12 * 3600e3) return; // the mark is fresh: no write needed
         }
+        if (j) CLOUD_STATE = 'synced';
+        // nothing newer here than online, and the "still playing" mark is under 12 h old: no write (the read itself
+        // keeps "last seen" current on the server; KV writes are limited per day)
+        if (j && j.cfg && (+j.at || 0) >= (+lsGet('sfo.settingsAt', 0) || 0) && Date.now() - (+lsGet('sfo.cloudAt', 0) || 0) < 12 * 3600e3 && lsGet('sfo.cloudMc', '') === (window.__sfdMachine || '')) return;
       }
       const s = liveSave();
-      const r = await fetch(`${CLOUD}/a/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cfg: settingsSnap(), at, name: s && s.playerName, opt: VERSION, pc: pcId() }) });
-      if (r.ok) { lsSet('sfo.cloudAt', Date.now()); CLOUD_STATE = 'synced'; } else CLOUD_STATE = 'offline';
+      const r = await fetch(`${CLOUD}/a/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cfg: settingsSnap(), at, name: s && s.playerName, opt: VERSION, pc: pcId(), mc: window.__sfdMachine || '' }) });
+      if (r.ok) { lsSet('sfo.cloudAt', Date.now()); lsSet('sfo.cloudMc', window.__sfdMachine || ''); CLOUD_STATE = 'synced'; } else CLOUD_STATE = 'offline';
     } catch (_) { CLOUD_STATE = 'offline'; }
   }
   // first sync once the save is in, then a look for changes every hour and the "still playing" mark every 12 h
@@ -2873,6 +2875,9 @@
   #sfo .r{padding:7px 0;display:flex;gap:10px;align-items:center}
   #sfo .r + .r{border-top:1px solid #ffffff0f}
   #sfo .r .m{flex:1;min-width:0}
+.r.ugh{padding:9px 0 3px;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--sf-muted)}
+.r.ugi{padding-left:10px;border-left:2px solid var(--sf-accent)}
+.ugt{font-size:10.5px;padding:0 5px;border-radius:4px;border:1px solid var(--sf-line);color:var(--sf-accent2);vertical-align:1px}
   #sfo .r .m > div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #sfo .r .s{color:var(--sf-muted);font-size:12px}
   #sfo .r.cur .m > div:first-child{color:var(--sf-accent)}
@@ -3326,7 +3331,7 @@
         + '</div></details>';
     }
     const cs = CLOUD_STATE === 'synced' ? 'Saved online: these settings follow this account to every PC.' : CLOUD_STATE === 'offline' ? "Saved on this PC (the online copy couldn't be reached; it retries every hour)." : 'Saved on this PC; the online copy syncs shortly.';
-    return h + `<p class="muted small foot">${ic('cloud')} ${cs} ${info("Kept online: these switches and sliders, your account name, the optimizer's version and a random id for this PC. The app's creator can see which accounts use the app. Nothing else from your account leaves this PC.")}</p>`;
+    return h + `<p class="muted small foot">${ic('cloud')} ${cs} ${info("Kept online: these switches and sliders, your account name, the optimizer's version, a random id for this PC (shared by the accounts on it) and a scrambled code of your internet connection (not your IP address: it can't be turned back into one). The app's creator can see which accounts use the app and which share a PC or a connection. Nothing else from your account leaves this PC.")}</p>`;
   }
   // ---- the creator's view: who uses the app (shown only on a PC that holds the creator key)
   let USERS = null, USERS_ERR = '', USERS_PG = null;
@@ -3334,10 +3339,40 @@
     if (USERS_ERR) return `<div class="card warn"><b>Couldn't load the list</b><div class="muted">${esc(USERS_ERR)}</div></div>`;
     if (!USERS) return '<p class="lead">Loading…</p>';
     const day = 864e5, now = Date.now(), act = USERS.filter((u) => now - u.s < day).length, wk = USERS.filter((u) => now - u.s < 7 * day).length;
-    const pg = USERS_PG = pager('users', USERS.length, Math.max(4, PER), () => render());
-    return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div><div class="rows">`
-      + USERS.slice(pg.from, pg.to).map((u) => `<div class="r"><div class="m"><div><b>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}</div>`
-        + `<div class="s">v${esc(u.o || '?')} · ${u.p || 1} PC${(u.p || 1) === 1 ? '' : 's'} · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`).join('')
+    // accounts on the same PC (the app's random per-PC id) or the same internet connection (the server keeps only a
+    // scrambled code of it, never the IP) are linked; each linked set is listed together under a header. The game's
+    // limit at launch: 2 accounts per PC (beta: 4); a PC over it shows in red.
+    const LAUNCH_MAX = 2, root = new Map(), find = (u) => { while (root.get(u) !== u) u = root.get(u); return u; };
+    USERS.forEach((u) => root.set(u, u));
+    for (const key of ['m', 'i']) { const first = new Map(); for (const u of USERS) if (u[key]) { if (first.has(u[key])) root.set(find(u), find(first.get(u[key]))); else first.set(u[key], u); } }
+    const sets = new Map(); for (const u of USERS) { const r = find(u); sets.set(r, [...(sets.get(r) || []), u]); }
+    const cnt = (g, key) => { const m = new Map(); for (const u of g) if (u[key]) m.set(u[key], (m.get(u[key]) || 0) + 1); return m; };
+    const linked = [...sets.values()].filter((g) => g.length > 1).sort((x, y) => y.length - x.length);
+    const alone = [...sets.values()].filter((g) => g.length === 1).map((g) => g[0]);
+    const pcN = new Set(USERS.map((u) => u.m).filter(Boolean)).size, netN = new Set(USERS.map((u) => u.i).filter(Boolean)).size;
+    const unseen = USERS.filter((u) => !u.m).length;
+    // rows in order: each group's header, then its accounts (same PC next to each other), then the accounts on their own
+    const items = []; let pcL = 0;
+    linked.forEach((g, k) => {
+      const pcs = cnt(g, 'm'), nets = cnt(g, 'i'), tag = new Map();
+      [...pcs].filter(([, n]) => n > 1).forEach(([m]) => tag.set(m, String.fromCharCode(65 + (pcL++ % 26))));
+      const over = [...pcs.values()].some((n) => n > LAUNCH_MAX);
+      items.push({ hd: `Group ${k + 1} · ${g.length} accounts · ${pcs.size || '?'} PC${pcs.size === 1 ? '' : 's'} · ${nets.size || '?'} network${nets.size === 1 ? '' : 's'}`, over });
+      g.sort((x, y) => String(x.m || '~').localeCompare(String(y.m || '~')) || (y.s || 0) - (x.s || 0))
+        .forEach((u) => items.push({ u, pc: u.m && tag.get(u.m), over: !!u.m && pcs.get(u.m) > LAUNCH_MAX, grp: true }));
+    });
+    if (linked.length && alone.length) items.push({ hd: `On their own · ${alone.length}` });
+    alone.forEach((u) => items.push({ u }));
+    const pg = USERS_PG = pager('users', items.length, Math.max(4, PER), () => render());
+    const netTxt = `<div class="muted small">${pcN} PC${pcN === 1 ? '' : 's'} · ${netN} network${netN === 1 ? '' : 's'} · ${linked.length} shared group${linked.length === 1 ? '' : 's'} · launch limit ${LAUNCH_MAX} per PC (red: over it)${unseen ? ` · ${unseen} not on app 1.1.13 yet` : ''}</div>`;
+    const row = (it) => {
+      if (it.hd) return `<div class="r ugh"><b${it.over ? ' class="dn"' : ''}>${esc(it.hd)}${it.over ? ' · over the launch limit' : ''}</b></div>`;
+      const u = it.u;
+      return `<div class="r${it.grp ? ' ugi' : ''}"><div class="m"><div><b${it.over ? ' class="dn"' : ''}>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}${it.pc ? ` <span class="ugt">PC ${it.pc}</span>` : ''}</div>`
+        + `<div class="s">v${esc(u.o || '?')} · ${u.p || 1} PC${(u.p || 1) === 1 ? '' : 's'} used · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`;
+    };
+    return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div>${netTxt}<div class="rows">`
+      + items.slice(pg.from, pg.to).map(row).join('')
       + `</div>${pg.html}</div><div class="acts"><button class="b" data-act="users">${ic('refresh')}Refresh</button></div>`;
   }
 
