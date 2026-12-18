@@ -153,8 +153,9 @@ The **Expeditions** switch (Automation, Heroes) keeps Bruna's slots busy with be
 - **Where:** the game's own preview scores each team on every open map. A team goes only where its power reaches
   the map's recommended power, so it can't fail, and to the map that pays most. Teams are heroes close in level,
   because a team's map is capped by its lowest level.
-- **Focus:** Hero training (the default: each hero gets the full XP, and heroes the planner wants leveled go first),
-  Gold, or Loot.
+- **Focus:** Auto (the default) sends teams with a hero worth leveling (one the party planner wants, a tank/healer
+  backup, or Lv 20+) on Hero training, and the rest of the bench, fusion fodder whose XP would be lost, on Loot. Or
+  one focus for all: Hero training (each hero gets the full XP), Gold, or Loot. Gold pays little next to hunting.
 - **Tickets** go only to the richest runs. Three of a kind are fused only when there are more than two days of runs
   can use, because three tickets used one by one give more bonus than the fused one.
 - **Outpost points:** safety first (harder maps for the same team), then speed, then the focus, then luck.

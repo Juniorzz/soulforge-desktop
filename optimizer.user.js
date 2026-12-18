@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.3
+// @version      3.103.4
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.3'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.4'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -174,6 +174,7 @@
     cmdDelayMs: 150,
     guardMaxFails: 12,      // safety stop: this many game actions failing in a row pauses all automatic work
     guardMaxPerMin: 500,    // safety stop: more game actions than this in one minute = a runaway loop
+    expWorthLv: 20, // expeditions on Auto: a bench hero at this level or higher is worth leveling (someone leveled it)
     expHours: 8, // expeditions: each run's length (4/8/12/24 h in the game; rewards grow with the hours, so 8 h keeps
                  // heroes free for fusions often enough and lets the day's tickets cover most runs)
     transferMinGain: 0.002, // transfer: only done if the team improves ≥ ~0.2%
@@ -5898,8 +5899,8 @@
   // with what they wear. Finished runs are collected (their slot stays taken until then); chests and eggs only land in
   // your stock, unopened.
   function awayHeroes(s) { return ((s && s.expeditions && s.expeditions.runs) || []).flatMap((r) => r.heroes || []); }
-  const EXP_FOCUS = { xp: 'Hero training', gold: 'Gold', loot: 'Loot' };
-  const expFocus = () => (EXP_FOCUS[lsGet('sfo.expFocus', 'xp')] ? lsGet('sfo.expFocus', 'xp') : 'xp');
+  const EXP_FOCUS = { auto: 'Auto', xp: 'Hero training', gold: 'Gold', loot: 'Loot' };
+  const expFocus = () => (EXP_FOCUS[lsGet('sfo.expFocus', 'auto')] ? lsGet('sfo.expFocus', 'auto') : 'auto');
   const EXP_TICKET = /^bilhete_expedicao_([1-4])_([1-6])$/, TICKET_PCT = [0, 25, 40, 60, 75, 90, 100];
   const TICKET_FUSE_GOLD = (region, rarity) => [0, 1e5, 4e5, 16e5, 6e6, 2e7][rarity] * [1, 3, 8, 20][region - 1];
   const expReady = () => !!(GAME && GAME.expPrev && GAME.expSlots && GAME.expMissions);
@@ -5942,10 +5943,11 @@
       }
       if (Object.keys(got).length) parts.push('Outpost upgrades: ' + Object.entries(got).map(([t, n]) => `${t} +${n}`).join(', '));
     }
-    // 3) free slots: send teams
+    // 3) free slots: send teams (a dry run plans as if every team were home: a copy of the save)
     s = liveSave();
+    if (dry) { s = clone(s); for (const r of expRuns(s)) s.roster.push(...(r.heroes || [])); if (s.expeditions) s.expeditions.runs = []; }
     let free = slots - expRuns(s).length;
-    const focus = expFocus(), H = CFG.expHours;
+    const mode = expFocus(), H = CFG.expHours;
     if (free > 0) {
       const party = new Set(s.heroes.map((h) => h.uid)), carry = carrySet(), forSale = new Set(lsGet('sfo.bmHeroOurs', []).map((e) => e.uid));
       const next = new Set(PARTY && PARTY.finals && PARTY.finals[1] ? (PARTY.finals[1].inc || []).map((h) => h.uid) : []);
@@ -5954,58 +5956,69 @@
         if (ph.rarity >= 6) continue;
         (s.roster || []).filter((h) => h.rarity === ph.rarity && !home.has(h.uid) && !carry.has(h.uid)).sort((a, b) => a.baseLevel - b.baseLevel || a.uid - b.uid).slice(0, 3).forEach((h) => home.add(h.uid));
       }
-      // Hero training: heroes the party planner wants leveled first, then your tank/healer backups, then the rarest and
-      // highest level. Gold / Loot: the strongest (highest level) first, to reach the richest maps
       const wanted = new Set(PARTY ? PARTY.finals.flatMap((f) => f.inc || []).map((h) => h.uid) : []), guards = new Set(roleGuards());
-      const pri = (h) => (focus === 'xp' ? [wanted.has(h.uid) ? 1 : 0, guards.has(h.uid) ? 1 : 0, h.rarity, h.baseLevel] : [h.baseLevel, h.rarity]);
+      // worth leveling: a hero the party planner wants, a tank/healer backup, or one already leveled (someone uses it).
+      // The rest of the bench is fusion fodder: XP on it is lost when it's used up (Legendary+ are never XP donors)
+      const worth = (h) => wanted.has(h.uid) || guards.has(h.uid) || h.baseLevel >= CFG.expWorthLv;
       let cands = (s.roster || []).filter((h) => !party.has(h.uid) && !carry.has(h.uid) && !forSale.has(h.uid) && !next.has(h.uid) && !home.has(h.uid));
-      cands.sort((a, b) => { const p = pri(a), q = pri(b); for (let i = 0; i < p.length; i++) if (p[i] !== q[i]) return q[i] - p[i]; return a.uid - b.uid; });
       const missions = GAME.expMissions(s) || [], sent = [];
       // the best sure map for a team (per hero for Hero training, per team for Gold / Loot)
-      const bestMap = (uids) => {
+      const bestMap = (uids, focus) => {
         let best = null;
         for (const mapId of missions) {
-          let pv; try { pv = GAME.expPrev(liveSave(), { mapId, focus, hours: H, heroUids: uids }); } catch (_) { continue; }
+          let pv; try { pv = GAME.expPrev(dry ? s : liveSave(), { mapId, focus, hours: H, heroUids: uids }); } catch (_) { continue; }
           if (!pv || typeof pv === 'string' || !(pv.r >= 1)) continue; // only a sure success
           const b = pv.base || {}, v = (focus === 'xp' ? b.xp : focus === 'gold' ? b.gold : pv.level) * pv.winShare * (pv.mul ? pv.mul.mul : 1);
           if (Number.isFinite(v) && (!best || v > best.v)) best = { mapId, pv, v };
         }
         return best;
       };
+      // Auto: Hero training for teams led by a hero worth leveling first, then Loot (the deepest sure map: the newest
+      // items and materials) for the rest. Otherwise the one focus you picked
+      const phases = mode === 'auto' ? [['xp', worth], ['loot', () => true]] : [[mode, () => true]];
       const picks = [];
-      while (picks.length < free && cands.length) {
-        // a team per lead hero (the first six in line and the three highest levels): the two closest to its level (a team's map is capped by its
-        // lowest level), one, or alone. The richest team goes first (Hero training: XP × heroes), and so on per slot
-        let pick = null;
-        const leads = [...new Set([...cands.slice(0, 6), ...cands.slice().sort((x, y) => y.baseLevel - x.baseLevel).slice(0, 3)])]; // + the 3 highest levels
-        for (const a of leads) {
-          const near = cands.filter((x) => x !== a).sort((x, y) => Math.abs(x.baseLevel - a.baseLevel) - Math.abs(y.baseLevel - a.baseLevel) || y.baseLevel - x.baseLevel);
-          for (const team of [[a, ...near.slice(0, 2)], [a, ...near.slice(0, 1)], [a]]) {
-            const b = bestMap(team.map((h) => h.uid)); if (!b) continue;
-            const score = focus === 'xp' ? b.v * team.length : b.v;
-            if (!pick || score > pick.score) pick = { team, best: b, score };
+      for (const [focus, leadOk] of phases) {
+        // Hero training: heroes the party planner wants leveled first, then your tank/healer backups, then the rarest
+        // and highest level. Gold / Loot: the strongest (highest level) first, to reach the richest maps
+        const pri = (h) => (focus === 'xp' ? [wanted.has(h.uid) ? 1 : 0, guards.has(h.uid) ? 1 : 0, h.rarity, h.baseLevel] : [h.baseLevel, h.rarity]);
+        cands.sort((a, b) => { const p = pri(a), q = pri(b); for (let i = 0; i < p.length; i++) if (p[i] !== q[i]) return q[i] - p[i]; return a.uid - b.uid; });
+        while (picks.length < free && cands.some(leadOk)) {
+          // a team per lead hero (the first six in line and the three highest levels): the two closest to its level (a
+          // team's map is capped by its lowest level), one, or alone. The richest team goes first (Hero training: XP ×
+          // the heroes it's worth on; on Auto only heroes worth leveling count), and so on per slot
+          const ok = cands.filter(leadOk);
+          const leads = [...new Set([...ok.slice(0, 6), ...ok.slice().sort((x, y) => y.baseLevel - x.baseLevel).slice(0, 3)])];
+          let pick = null;
+          for (const a of leads) {
+            const near = cands.filter((x) => x !== a).sort((x, y) => Math.abs(x.baseLevel - a.baseLevel) - Math.abs(y.baseLevel - a.baseLevel) || y.baseLevel - x.baseLevel);
+            for (const team of [[a, ...near.slice(0, 2)], [a, ...near.slice(0, 1)], [a]]) {
+              const b = bestMap(team.map((h) => h.uid), focus); if (!b) continue;
+              const score = focus === 'xp' ? b.v * team.filter((h) => mode !== 'auto' || worth(h)).length : b.v;
+              if (!pick || score > pick.score) pick = { team, best: b, score, focus };
+            }
           }
+          if (!pick) break; // the rest is too weak for every open map: they stay home
+          picks.push(pick);
+          cands = cands.filter((h) => !pick.team.some((x) => x.uid === h.uid));
         }
-        if (!pick) break; // the rest is too weak for every open map: they stay home
-        picks.push(pick);
-        cands = cands.filter((h) => !pick.team.some((x) => x.uid === h.uid));
       }
-      // tickets go to the richest runs only: a run worth less than half the best one (this pass, or the best of the
-      // last day while that team is out) goes without, and the ticket waits for a richer run
-      const top = Math.max(0, ...picks.map((x) => x.score)), mem = advCfg('expBest', null);
+      // tickets go to the richest runs of the first focus only (on Auto: Hero training): a run worth less than half the
+      // best one (this pass, or the best of the last day while that team is out) goes without, and waits for a richer run
+      const tf = phases[0][0], tp = picks.filter((x) => x.focus === tf), top = Math.max(0, ...tp.map((x) => x.score));
+      let mem = advCfg('expBest', null); if (mem && mem.f && mem.f !== tf) mem = null;
       const bar = 0.5 * Math.max(top, mem && Date.now() - mem.t < 24 * 3600e3 ? mem.v : 0);
-      if (top > 0 && !dry && (!mem || top >= mem.v || Date.now() - mem.t >= 24 * 3600e3)) advSet('expBest', { v: top, t: Date.now() });
-      for (const pick of picks.sort((x, y) => y.score - x.score)) {
-        const team = pick.team, uids = team.map((h) => h.uid), best = pick.best;
+      if (top > 0 && !dry && (!mem || top >= mem.v || Date.now() - mem.t >= 24 * 3600e3)) advSet('expBest', { v: top, t: Date.now(), f: tf });
+      for (const pick of picks.sort((x, y) => (y.focus === tf) - (x.focus === tf) || y.score - x.score)) {
+        const team = pick.team, uids = team.map((h) => h.uid), best = pick.best, focus = pick.focus;
         // the ticket: the biggest bonus this map takes (its own region or a later one), from the earliest region
         const idx = Math.max(0, Math.round((best.pv.level - 3) / 5)), reg = Math.max(1, Math.min(4, Math.floor(idx / 5) + 1));
-        const tk = pick.score >= bar ? expTickets(liveSave()).filter((t) => t.region >= reg).sort((a, b) => b.rarity - a.rarity || a.region - b.region)[0] : null;
+        const tk = focus === tf && pick.score >= bar ? expTickets(liveSave()).filter((t) => t.region >= reg).sort((a, b) => b.rarity - a.rarity || a.region - b.region)[0] : null;
         const r = dry ? {} : await sendCmd({ type: 'expSend', mapId: best.mapId, focus, hours: H, heroUids: uids, ...(tk ? { ticket: tk.id } : {}) });
         if (r.error) { parts.push('Expedition not sent: ' + gameMsg(r.error)); break; }
-        sent.push(`${team.map((h) => h.name).join(', ')} → ${mapName(best.mapId)}${tk ? ` (ticket +${TICKET_PCT[tk.rarity]}%)` : ''}${dry ? ` [L${team.map((h) => h.baseLevel).join('/')}, map Lv ${best.pv.level}, ${Math.round(best.v).toLocaleString('en-US')} ${focus === 'xp' ? 'XP each' : focus}, power ${best.pv.power}/${best.pv.recommended}]` : ''}`);
+        sent.push(`${team.map((h) => h.name).join(', ')} → ${mapName(best.mapId)} (${EXP_FOCUS[focus]}${tk ? `, ticket +${TICKET_PCT[tk.rarity]}%` : ''})${dry ? ` [L${team.map((h) => h.baseLevel).join('/')}, map Lv ${best.pv.level}, ${Math.round(best.v).toLocaleString('en-US')} ${focus === 'xp' ? 'XP each' : focus}, power ${best.pv.power}/${best.pv.recommended}]` : ''}`);
         free--;
       }
-      if (sent.length) parts.push(`Expeditions (${EXP_FOCUS[focus]}, ${H} h): ${sent.join('; ')}`);
+      if (sent.length) parts.push(`Expeditions (${H} h): ${sent.join('; ')}`);
       if (free > 0 && !dry) advSet('expNext', Date.now() + 30 * 60000); // nobody left to send: look again in 30 min
     }
     // 4) tickets beyond what two days of runs can use: three of a kind fuse into one of the next rarity. Using all three
@@ -6032,7 +6045,7 @@
   function expBody() {
     const f = expFocus();
     return `<div class="sub"><div class="seg">${Object.entries(EXP_FOCUS).map(([k, l]) => `<button data-expf="${k}" class="${f === k ? 'on' : ''}" aria-pressed="${f === k}">${l}</button>`).join('')}</div>`
-      + `<div class="muted small">${f === 'xp' ? 'Each hero gets the full XP. Heroes the party planner wants leveled go first.' : f === 'gold' ? 'Gold from the map; the heroes still get 5% of the XP.' : "Items and the map's materials, and a small chance of a hero chest or pet egg."} Runs of ${CFG.expHours} h, only where the team's power is enough to succeed for sure.</div></div>`;
+      + `<div class="muted small">${f === 'auto' ? `Hero training for teams with a hero worth leveling (one the party planner wants, a tank/healer backup, or Lv ${CFG.expWorthLv}+), Loot for the rest of the bench (fusion fodder, whose XP would be lost).` : f === 'xp' ? 'Each hero gets the full XP. Heroes the party planner wants leveled go first.' : f === 'gold' ? 'Gold from the map; the heroes still get 5% of the XP.' : "Items and the map's materials, and a small chance of a hero chest or pet egg."} Runs of ${CFG.expHours} h, only where the team's power is enough to succeed for sure.</div></div>`;
   }
 
   const WHEEL_PRIZE = { dust: 'Temper Dust', stones: 'Ascension Stones', egg: 'Pet Egg', skillBook: 'Skill Book', ore: 'Temper Ore', traitSeed: 'Trait Seed', rune: 'Bond Rune', chest: 'Hero Chest', traitScroll: 'Trait Scroll', tome: 'Technique Tome', chestPlus: 'Reinforced Chest', eggPlus: 'Reinforced Egg' };
