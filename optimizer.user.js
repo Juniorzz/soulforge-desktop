@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.10
+// @version      3.103.11
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.10'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.11'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -2875,9 +2875,11 @@
   #sfo .r{padding:7px 0;display:flex;gap:10px;align-items:center}
   #sfo .r + .r{border-top:1px solid #ffffff0f}
   #sfo .r .m{flex:1;min-width:0}
-.r.ugh{padding:9px 0 3px;font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--sf-muted)}
-.r.ugi{padding-left:10px;border-left:2px solid var(--sf-accent)}
-.ugt{font-size:10.5px;padding:0 5px;border-radius:4px;border:1px solid var(--sf-line);color:var(--sf-accent2);vertical-align:1px}
+.ub{margin-top:8px;border:1px solid var(--sf-line);border-radius:8px;background:#0000001f;overflow:hidden}
+.ub-h{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:6px 10px;background:#ffffff08;border-bottom:1px solid var(--sf-line)}
+.ub-h b{font-size:12.5px;color:var(--sf-accent2)}.ub-h span{font-size:11px;color:var(--sf-muted)}
+.ub-r{display:flex;gap:10px;align-items:center;padding:6px 10px}.ub-r+.ub-r{border-top:1px solid #ffffff0a}.ub-r .m{flex:1;min-width:0}.ub-r .s{font-size:11px;color:var(--sf-muted)}
+.ugt{font-size:10.5px;padding:0 5px;border-radius:4px;border:1px solid var(--sf-line);color:var(--sf-accent2);vertical-align:1px}.ugt.bad{border-color:var(--sf-bad);color:var(--sf-bad)}.ub b.dn{color:var(--sf-bad)}
 .usts{display:flex;gap:6px;margin:6px 0 2px}
 .ust{flex:1;text-align:center;padding:4px 2px;border:1px solid var(--sf-line);border-radius:6px;background:#0000001f}
 .ust b{display:block;font-size:16px;line-height:1.1}
@@ -3345,46 +3347,37 @@
     if (USERS_ERR) return `<div class="card warn"><b>Couldn't load the list</b><div class="muted">${esc(USERS_ERR)}</div></div>`;
     if (!USERS) return '<p class="lead">Loading…</p>';
     const day = 864e5, now = Date.now(), act = USERS.filter((u) => now - u.s < day).length, wk = USERS.filter((u) => now - u.s < 7 * day).length;
-    // accounts on the same PC (the app's random per-PC id) or the same internet connection (the server keeps only a
-    // scrambled code of it, never the IP) are linked; each linked set is listed together under a header. The game's
-    // limit at launch: 2 accounts per PC (beta: 4); a PC over it shows in red.
-    const LAUNCH_MAX = 2, root = new Map(), find = (u) => { while (root.get(u) !== u) u = root.get(u); return u; };
-    USERS.forEach((u) => root.set(u, u));
-    for (const key of ['m', 'i']) { const first = new Map(); for (const u of USERS) if (u[key]) { if (first.has(u[key])) root.set(find(u), find(first.get(u[key]))); else first.set(u[key], u); } }
-    const sets = new Map(); for (const u of USERS) { const r = find(u); sets.set(r, [...(sets.get(r) || []), u]); }
-    const cnt = (g, key) => { const m = new Map(); for (const u of g) if (u[key]) m.set(u[key], (m.get(u[key]) || 0) + 1); return m; };
-    const linked = [...sets.values()].filter((g) => g.length > 1).sort((x, y) => y.length - x.length);
-    const alone = [...sets.values()].filter((g) => g.length === 1).map((g) => g[0]);
-    const pcN = new Set(USERS.map((u) => u.m).filter(Boolean)).size, netN = new Set(USERS.map((u) => u.i).filter(Boolean)).size;
-    const unseen = USERS.filter((u) => !u.m).length;
-    // rows in order: each group's header, then its accounts (same PC next to each other), then the accounts on their own
-    const items = []; let pcL = 0;
-    linked.forEach((g, k) => {
-      const pcs = cnt(g, 'm'), nets = cnt(g, 'i'), tag = new Map();
-      [...pcs].filter(([, n]) => n > 1).forEach(([m]) => tag.set(m, String.fromCharCode(65 + (pcL++ % 26))));
-      const over = [...pcs.values()].some((n) => n > LAUNCH_MAX);
-      items.push({ hd: `Group ${k + 1} · ${g.length} accounts${pcs.size ? ` · ${pcs.size} PC${pcs.size === 1 ? '' : 's'}` : ''}`, over });
-      g.sort((x, y) => String(x.m || '~').localeCompare(String(y.m || '~')) || (y.s || 0) - (x.s || 0))
-        .forEach((u) => items.push({ u, pc: u.m && tag.get(u.m), over: !!u.m && pcs.get(u.m) > LAUNCH_MAX, grp: true }));
-    });
-    if (linked.length && alone.length) items.push({ hd: `Alone · ${alone.length}` });
-    alone.forEach((u) => items.push({ u }));
-    const pg = USERS_PG = pager('users', items.length, Math.max(4, PER), () => render());
-    // at a glance (your rule, Dec 18: numbers, not sentences): PCs, networks, shared groups; warnings only when they apply
-    const overN = linked.reduce((n, g) => n + [...cnt(g, 'm').values()].filter((c) => c > LAUNCH_MAX).length, 0);
+    // one block per internet connection (the server keeps only a scrambled code of it, never the IP); inside it, each
+    // account with its PC (the app's random per-PC id), numbered within that connection. Your layout (Dec 18): blocks,
+    // not summary lines. The game's limit at launch: 2 accounts per PC (beta: 4); a PC over it shows in red.
+    const LAUNCH_MAX = 2, nets = new Map();
+    for (const u of USERS) { const k = u.i || ''; nets.set(k, [...(nets.get(k) || []), u]); }
+    const blocks = [...nets].map(([k, us]) => {
+      const pcs = [...new Set(us.map((u) => u.m).filter(Boolean))], pcNo = new Map(pcs.map((m, j) => [m, j + 1]));
+      const perPc = new Map(); for (const u of us) if (u.m) perPc.set(u.m, (perPc.get(u.m) || 0) + 1);
+      us.sort((x, y) => (pcNo.get(x.m) || 99) - (pcNo.get(y.m) || 99) || (y.s || 0) - (x.s || 0));
+      return { k, us, pcs: pcs.length, pcNo, over: (u) => !!u.m && perPc.get(u.m) > LAUNCH_MAX, anyOver: [...perPc.values()].some((n) => n > LAUNCH_MAX), last: Math.max(...us.map((u) => u.s || 0)) };
+    }).sort((a, b) => !a.k - !b.k || b.us.length - a.us.length || b.last - a.last);
+    let no = 0; blocks.forEach((b) => { b.title = b.k ? `Network ${++no}` : 'Network not known yet'; });
+    // pages hold whole blocks (a block is never cut in two), up to about one panel's worth of rows
+    const room = Math.max(4, PER), pages = [];
+    for (const b of blocks) { const last = pages[pages.length - 1]; if (last && last.rows + b.us.length <= room) { last.bs.push(b); last.rows += b.us.length; } else pages.push({ bs: [b], rows: b.us.length }); }
+    const pg = USERS_PG = pager('users', pages.length, 1, () => render());
+    const pgHtml = pg.html.replace(/<span>[^<]*<\/span>/, `<span>Page ${pg.from + 1} of ${pages.length}</span>`);
+    // at a glance (your rule, Dec 18: numbers, not sentences); warnings only when they apply
+    const pcN = new Set(USERS.map((u) => u.m).filter(Boolean)).size, netN = blocks.filter((b) => b.k).length;
+    const shared = blocks.filter((b) => b.k && b.us.length > 1).length, overN = blocks.filter((b) => b.anyOver).length, unseen = USERS.filter((u) => !u.m).length;
     const tile = (n, label, cls, tip) => `<div class="ust${cls ? ' ' + cls : ''}"${tip ? ` title="${tip}"` : ''}><b>${n}</b><span>${label}</span></div>`;
-    const netTxt = `<div class="usts">${tile(pcN, pcN === 1 ? 'PC' : 'PCs')}${tile(netN, netN === 1 ? 'network' : 'networks')}${tile(linked.length, 'shared', '', 'Groups of accounts on the same PC or connection')}`
-      + (overN ? tile(overN, 'over limit', 'bad', `PCs with more than ${LAUNCH_MAX} accounts (the launch limit)`) : '')
+    const tiles = `<div class="usts">${tile(pcN, pcN === 1 ? 'PC' : 'PCs')}${tile(netN, netN === 1 ? 'network' : 'networks')}${tile(shared, 'shared', '', 'Networks with more than one account')}`
+      + (overN ? tile(overN, 'over limit', 'bad', `Networks with a PC running more than ${LAUNCH_MAX} accounts (the launch limit)`) : '')
       + (unseen ? tile(unseen, 'old app', 'dim', 'Accounts whose app is older than 1.1.13: their PC is not known yet') : '') + '</div>';
-    const row = (it) => {
-      if (it.hd) return `<div class="r ugh"><b${it.over ? ' class="dn"' : ''}>${esc(it.hd)}${it.over ? ' · over limit' : ''}</b></div>`;
-      const u = it.u;
-      return `<div class="r${it.grp ? ' ugi' : ''}"><div class="m"><div><b${it.over ? ' class="dn"' : ''}>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}${it.pc ? ` <span class="ugt">PC ${it.pc}</span>` : ''}</div>`
-        + `<div class="s">v${esc(u.o || '?')}${(u.p || 1) > 1 ? ` · ${u.p} PCs` : ''} · since ${new Date(u.f).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</div></div><span class="muted">${ago(u.s)}</span></div>`;
-    };
-    return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div>${netTxt}<div class="rows">`
-      + items.slice(pg.from, pg.to).map(row).join('')
-      + `</div>${pg.html}</div><div class="acts"><button class="b" data-act="users">${ic('refresh')}Refresh</button></div>`;
+    const row = (b, u) => `<div class="ub-r"><div class="m"><div><b${b.over(u) ? ' class="dn"' : ''}>${esc(u.n || '?')}</b>${now - u.s < day ? ' <span class="dot on" aria-label="active today"></span>' : ''}`
+      + ` <span class="ugt${b.over(u) ? ' bad' : ''}">${u.m ? `PC ${b.pcNo.get(u.m)}` : 'PC ?'}</span></div>`
+      + `<div class="s">v${esc(u.o || '?')}${(u.p || 1) > 1 ? ` · used on ${u.p} PCs` : ''}</div></div><span class="muted">${ago(u.s)}</span></div>`;
+    const block = (b) => `<div class="ub"><div class="ub-h"><b${b.anyOver ? ' class="dn"' : ''}>${b.title}</b><span>${b.us.length} account${b.us.length === 1 ? '' : 's'}${b.pcs ? ` · ${b.pcs} PC${b.pcs === 1 ? '' : 's'}` : ''}${b.anyOver ? ' · over limit' : ''}</span></div>${b.us.map((u) => row(b, u)).join('')}</div>`;
+    return `<div class="card"><div class="ch"><b>${USERS.length} account${USERS.length === 1 ? '' : 's'}</b><span>${act} today · ${wk} this week</span></div>${tiles}`
+      + (pages[pg.from] || { bs: [] }).bs.map(block).join('')
+      + `${pgHtml}</div><div class="acts"><button class="b" data-act="users">${ic('refresh')}Refresh</button></div>`;
   }
 
   function render(refit) {
