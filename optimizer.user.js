@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Soulforge — Gear Optimizer
 // @namespace    soulforge-otimizador
-// @version      3.103.11
+// @version      3.103.12
 // @description  Optimizes your team in Soulforge Idle: gear, skill points, transfer, refine, ascension, elevation, reforge and bag cleanup, based on a combat simulation. Can run on its own. Guide: LEIA-ME.md
 // @match        https://jogar.soulforgeidle.com/*
 // @grant        none
@@ -38,7 +38,7 @@
   'use strict';
 
   // ---------------------------------------------------------------- config
-  const VERSION = '3.103.11'; // same as @version at the top (the game check uses it)
+  const VERSION = '3.103.12'; // same as @version at the top (the game check uses it)
   // Game render off: the game's drawing loop runs on requestAnimationFrame; while off, frames are held (none drawn) and CSS animations pause,
   // exactly like a hidden window, and the game keeps playing in its worker. Turning it back on runs them at once.
   const RENDER_KEY = 'sfOtim.renderOff';
@@ -6715,7 +6715,21 @@
     }
     return [...bySub.values()];
   };
-  const keepUids = () => new Set([...plannerKeep(), ...usesKeep(), ...roleGuards(), ...recentParty()]);
+  // your test (Dec 19, your account only, no switch in the panel): the Swordsman's Glacial Draw simulates 2-3x ahead
+  // of every other class, so one Swordsman is fused up to Immortal and then levels in the party, as a real test of the
+  // sims. On while advCfg swordPush.on; the chosen copy (rarest, then highest level) is never fodder or an XP donor
+  const SWP_SUB = 'lamina_do_ocaso', SWP_RAR = 4;
+  const pushFocus = (s = liveSave()) => {
+    const P0 = advCfg('swordPush', null); if (!P0 || !P0.on || !s) return null;
+    const all = [...s.heroes, ...(s.roster || [])];
+    let h = P0.uid != null ? all.find((x) => x.uid === P0.uid && x.subclassId === SWP_SUB) : null;
+    if (!h) {
+      h = all.filter((x) => x.subclassId === SWP_SUB).sort((a, b) => b.rarity - a.rarity || b.baseLevel - a.baseLevel)[0] || null;
+      if (h) advSet('swordPush', { ...P0, uid: h.uid, name: h.name });
+    }
+    return h;
+  };
+  const keepUids = () => { const pf = pushFocus(); return new Set([...plannerKeep(), ...usesKeep(), ...roleGuards(), ...recentParty(), ...(pf ? [pf.uid] : [])]); };
   // who the last "who has a use" answer protects. It may be older than the roster (it's kept across restarts and
   // fusions don't wait for a new one): any hero it didn't judge, or whose rarity changed since, counts as useful
   function usesKeep() {
@@ -6901,7 +6915,8 @@
     if (GAME.xferResult && GAME.xferCost && GAME.xferCheck) {
       // stored heroes the planner wants, plus the hero now leveling in the party
       const lev = advCfg('leveling', null);
-      const wanted = [...(PARTY ? PARTY.finals.filter((f) => f.sims.length).flatMap((f) => f.inc) : []), ...(lev ? [{ uid: lev.uid }] : [])];
+      const pf = pushFocus(save); // the Swordsman test's copy, once Immortal, takes spare heroes' training too
+      const wanted = [...(PARTY ? PARTY.finals.filter((f) => f.sims.length).flatMap((f) => f.inc) : []), ...(lev ? [{ uid: lev.uid }] : []), ...(pf && pf.rarity >= SWP_RAR ? [{ uid: pf.uid }] : [])];
       const recvs = [...new Set(wanted.map((x) => x.uid))].map((u) => (save.roster || []).find((r) => r.uid === u) || save.heroes.find((r) => r.uid === u)).filter(Boolean);
       // a donor is used up (only 30% of its XP arrives), so only one whose option you'd still have: another hero
       // of the same subclass (same element and kit) at least as rare stays in the roster
@@ -7179,6 +7194,26 @@
     // a hero fused up in this pass isn't judged at its new rarity yet: it may climb again as the main, but is never
     // fodder before the next pass has checked it (useful heroes and trait carriers are judged there)
     const fusedNow = new Set(), forSale = new Set(lsGet('sfo.bmHeroOurs', []).map((e) => e.uid)); // for sale: never fodder
+    // the Swordsman test first: its copy climbs to Immortal with spare partners, under the same rune rules as the ladder
+    // (all-Immortal party: Legendary fusions run raw, runes stay for Immortal -> Arcane)
+    for (let k = 0; k < CFG.ladderPerCycle; k++) {
+      const save = liveSave(), m = pushFocus(save);
+      if (!m || m.rarity >= SWP_RAR) break;
+      const keep = keepUids(), party = new Set(save.heroes.map((h) => h.uid)), carry = carrySet();
+      const ok = (p, skip) => hasTwin(save, p, skip) || (rawOk(save, p.rarity) && spareLast(p));
+      let pool = []; try { pool = GAME.heroPartners(save, m).filter((p) => !forSale.has(p.uid) && !keep.has(p.uid) && !party.has(p.uid) && !carry.has(p.uid) && ok(p, new Set([m.uid]))); } catch (_) { break; }
+      { const picked = []; for (const p of pool.sort((a, b) => spareLast(a) - spareLast(b) || a.baseLevel - b.baseLevel)) if (ok(p, new Set([m.uid, ...picked.map((x) => x.uid)]))) picked.push(p); pool = picked; }
+      if (pool.length < 3) break;
+      const cost = GAME.fuseCost(m.rarity), need = m.rarity + 1;
+      if (save.gold - cost < CFG.forgeReserve) break;
+      const partyNeed = Math.max(0, ...save.heroes.map((h) => h.rarity + 1));
+      const protect = !noRunes(save, m.rarity) && (m.rarity >= runeTier(save) || m.rarity >= CFG.runeOnlyRarity) && runes(save) - need >= partyNeed;
+      if (!rawOk(save, m.rarity) && !protect) break;
+      say(`Swordsman test: fusing ${m.name}…`);
+      try { parts.push('Swordsman test: ' + await doFuse('hero', { uid: m.uid, name: m.name, rarity: m.rarity, partners: pool.slice(0, 3), inherit: [], protect, cost }, say)); }
+      catch (e) { parts.push('Swordsman test fusion skipped: ' + gameMsg(e.message)); break; }
+      PARTY = null; ADV_PARTY_SIG = ''; USES = null;
+    }
     for (let k = 0; k < CFG.ladderPerCycle; k++) {
       const save = liveSave(), keep = keepUids(), party = new Set(save.heroes.map((h) => h.uid));
       const top = Math.max(...save.heroes.map((h) => h.rarity));
@@ -7638,7 +7673,7 @@
       const r = roleOf(h, R0); if (r !== 'tank' && r !== 'heal') return true;
       return [...live.heroes, ...(live.roster || [])].every((x) => x.uid === u || roleOf(x, R0) !== r || (x.rarity || 0) < (h.rarity || 0));
     };
-    if (L && L.why !== 'roles' && L.why !== 'support' && aheadCopy(L.uid)) {
+    if (L && L.why !== 'roles' && L.why !== 'support' && L.why !== 'push' && aheadCopy(L.uid)) {
       const o = aheadCopy(L.uid);
       advSet('leveling', null);
       parts.push(`${L.name} stops leveling: ${o.name} (Lv ${o.baseLevel}) is the same class and rarity and already far ahead, so it plays instead`);
@@ -7651,14 +7686,14 @@
     }
     {
       const sr = survivorRole(live, loadRoles()), lr = L && roleOf(heroBy(L.uid) || {}, loadRoles());
-      if (L && L.why !== 'roles' && sr && (lr === 'tank' || lr === 'heal') && lr !== sr) {
+      if (L && L.why !== 'roles' && L.why !== 'push' && sr && (lr === 'tank' || lr === 'heal') && lr !== sr) {
         advSet('leveling', null);
         parts.push(`${L.name} stops leveling in the party: it carries a ${sr === 'heal' ? 'healer' : 'tank'} instead, and the strongest lineup comes back`);
         L = null;
       }
     }
     const isSupport = (x) => x.why === 'support' || (!x.why && ['tank', 'heal'].includes(roleOf(live.heroes.find((h) => h.uid === x.uid) || {}, loadRoles())));
-    if (L && fragPhase && L.why !== 'roles') {
+    if (L && fragPhase && L.why !== 'roles' && L.why !== 'push') {
       advSet('leveling', null);
       if (isSupport(L)) advSet('supportPaused', { uid: L.uid, name: L.name, t: Date.now() });
       else advSet('futurePaused', { uid: L.uid, name: L.name, target: L.target, t: Date.now() });
@@ -7703,6 +7738,20 @@
       parts.push(`New lineup: ${swapText(f)} (${note}; ${hero.name} levels up from Lv ${lv} to ${target} while playing)`);
       return { uid: want[0], name: hero.name };
     };
+    // the Swordsman test: once Immortal, it joins once in place of the party's lowest-level damage dealer (the sims'
+    // pick, Dec 19: Ninja 17768) and levels by playing, held like any leveling hero. Only when nobody else is leveling;
+    // after that the planner judges it like everyone else (it's never forced back in)
+    {
+      const m = pushFocus(live), P0 = advCfg('swordPush', null) || {};
+      if (m && m.rarity >= SWP_RAR && !L && !P0.joined && (live.roster || []).some((h) => h.uid === m.uid) && !live.heroes.some((h) => h.subclassId === SWP_SUB)) {
+        const out = live.heroes.filter((h) => !['tank', 'heal'].includes(roleOf(h, roles))).sort((a, b) => a.baseLevel - b.baseLevel)[0];
+        if (out) {
+          advSet('swordPush', { ...P0, joined: Date.now(), out: out.name });
+          const f = { inc: [{ uid: m.uid, name: m.name }], out: [{ uid: out.uid, name: out.name }], pets: out.petUid != null ? [{ to: m.uid, petUid: out.petUid }] : [], sims: [{ name: m.name }] };
+          return join(f, 'the Swordsman test', 'push');
+        }
+      }
+    }
     // 1. your party roles (Party tab): a party that doesn't have them gets the best lineup that does, even if it
     // hunts slower (you asked for it). Checked lineups first (real hunt and boss), then the fast score.
     if (tpl && !fitsTemplate(live.heroes, roles, tpl)) {
